@@ -1,6 +1,8 @@
 # Hardware
 */* VIDEO_CARDS: -* amdgpu radeonsi nvidia
 */* INPUT_DEVICES: wacom
+# Avoid pulling legacy xf86-video-ati (keep radeonsi for mesa only)
+x11-base/xorg-drivers -video_cards_radeonsi
 
 # Kernel & Boot
 sys-apps/systemd boot
