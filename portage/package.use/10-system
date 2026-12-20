@@ -1,0 +1,17 @@
+# Hardware
+*/* VIDEO_CARDS: -* amdgpu radeonsi nvidia
+*/* INPUT_DEVICES: wacom
+
+# Kernel & Boot
+sys-apps/systemd boot
+sys-kernel/installkernel dracut systemd-boot
+sys-kernel/xanmod-sources zfs
+
+# Desktop & Audio
+kde-plasma/plasma-meta sddm wacom
+media-video/pipewire extra
+
+# Input Method (Fcitx5 + Rime)
+app-i18n/rime-data extra
+app-i18n/rime-ice tencent lua
+app-i18n/librime-lua LUA_SINGLE_TARGET: -* lua5-4

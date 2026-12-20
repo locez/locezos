@@ -1,0 +1,19 @@
+# Overlay defaults
+*/*::locez ~amd64
+
+# Live ebuilds (::locez)
+app-misc/bilihud **
+app-i18n/rime-ice **
+media-plugins/kotonoha **
+
+# User-selected ~amd64 packages (::gentoo)
+app-mobilephone/scrcpy ~amd64
+app-shells/zoxide ~amd64
+games-util/lutris ~amd64
+gui-wm/gamescope ~amd64
+media-fonts/lxgw-wenkai ~amd64
+media-libs/nv-codec-headers ~amd64
+media-libs/nvidia-vaapi-driver ~amd64
+media-video/obs-studio ~amd64
+net-im/telegram-desktop-bin ~amd64
+net-misc/sunshine ~amd64

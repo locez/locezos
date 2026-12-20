@@ -1,0 +1,18 @@
+# bilihud
+app-arch/brotli python
+dev-python/pyqt6 multimedia
+
+# obs-studio
+media-video/ffmpeg opus
+
+# sunshine -> libayatana-appindicator
+dev-libs/libdbusmenu gtk3
+
+# ghostty / pango / sdl3-ttf
+media-libs/freetype harfbuzz
+
+# samba
+net-libs/ngtcp2 gnutls
+
+# xf86-video-ati (移除 x11-drivers/xf86-video-ati 后可删)
+x11-libs/libdrm video_cards_radeon
