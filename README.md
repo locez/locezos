@@ -5,14 +5,21 @@ Declarative, NixOS-style multi-host Gentoo Portage configuration using native Po
 ## Architecture
 
 - `metadata/layout.conf` & `profiles/repo_name`: turns this Git repository into a native Portage profile repository synced to `/var/db/repos/gentoo-config`.
-- `profiles/mixins/`: cross-architecture composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
-  - `common`: shared shell/CLI/Portage tools (`fish`, `helix`, `vim`, `tmux`, `ripgrep`, `fd`, `git`, `uv`, `eix`, `tsshd`, `magpie-bin`)
-  - `k8s`: `kubectl`, `helm` (with `~arm64` keywords for ARM64 hosts)
-  - `dev`: dev/container/embedded toolchain (`docker`, `qemu`, `rust-bin`, `pkgdev`, `mold`, `crossdev`, `distcc`, CLI utilities)
-  - `desktop-plasma`: KDE Plasma Wayland, PipeWire, Fcitx5 + Rime, fonts, browsers, OBS, Sunshine
-  - `gaming`: Steam, Lutris, Gamescope, Minecraft, Proton + full 32-bit `abi_x86_32` multilib list
-  - `cn-apps`: QQ, WeChat, Telegram, QQMusic, Bilihud + `bwrap` sandbox rules
-- `profiles/hosts/<host>/`: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware `CPU_FLAGS_*`/`VIDEO_CARDS`/`INPUT_DEVICES`, host-only packages & masks):
+- `profiles/mixins/`: cross-architecture, domain-focused composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
+  - `base`: core OS, Gentoo & shell essentials (`sudo`, `fish`, `vim`, `helix`, `tmux`, `git`, `ripgrep`, `fd`, `htop`, `fastfetch`, `eix`, `uv`, `tsshd`)
+  - `tools`: everyday interactive shell & network utilities (`bat`, `eza`, `dust`, `btop`, `jq`, `tree`, `fzf`, `starship`, `atuin`, `zoxide`, `yadm`, `mosh`)
+  - `gentoo-dev`: Gentoo maintenance & overlay tooling (`gentoolkit`, `genlop`, `cpuid2cpuflags`, `smart-live-rebuild`, `pkgdev`, `pkgcheck`, `pycargoebuild`, `mold`)
+  - `dev`: general languages, git helpers & debugging (`rust-bin` USE, `openjdk-bin`, `luarocks`, `git-delta`, `github-cli`, `strace`, `bbe`)
+  - `ai`: AI coding agents & local gateway (`antigravity-cli`, `grok-cli`, `herdr`, `herdr-core`, `magpie-bin`)
+  - `containers`: Docker, QEMU & Kubernetes CLI (`kubectl`, `helm` with `~arm64` keywords)
+  - `embedded`: mobile, serial, device-tree & cross-compilation (`android-tools`, `scrcpy`, `usbmuxd`, `minicom`, `dtc`, `u-boot-tools`, `crossdev`, `distcc`)
+  - `desktop-plasma`: KDE Plasma Wayland, terminals, fonts, browsers, PipeWire & remote desktop
+  - `input`: desktop input methods & UX (Fcitx5 + Rime)
+  - `im`: instant messaging clients (`telegram-desktop-bin`, `tencent-qq`, `wechat`)
+  - `media`: music, video playback & lyrics overlay (`mpv`, `yt-dlp`, `cider`, `qqmusic`, `kotonoha`)
+  - `streaming`: OBS, Sunshine game streaming & `bilihud` danmaku HUD
+  - `gaming`: Steam, Lutris, Gamescope, Minecraft, Proton + 32-bit `abi_x86_32` multilib list
+- `profiles/hosts/<host>/`: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware `CPU_FLAGS_*`/`VIDEO_CARDS`/`INPUT_DEVICES`, host-only packages & masks; individual packages inherited from mixins can be excluded via `-cat/pkg` in `packages`):
   - `gentoo`: x86_64 workstation (Ryzen 9 9950X3D + RTX 5070 Ti + Radeon 610M + ZFS + XanMod)
   - `mortis`: ARM64 server/SBC (RK3588 Cortex-A76/A55 + distcc + K8s/network stack)
 - `hosts/`: thin `/etc/portage` layer for settings outside Portage Profile spec (`make.conf`, `repos.conf/`, `*/*::locez` wildcard keywords, `package.env`/`env/`, empty `zz-autounmask` inboxes).
@@ -25,9 +32,6 @@ make apply-dry
 make backup
 make apply
 make check
-
-# After switching to profile-managed @profile, clean redundant entries from @world:
-# (Optional: keep cross-aarch64-* or ad-hoc trial packages in /var/lib/portage/world)
 ```
 
 ## Notes

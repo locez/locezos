@@ -1,0 +1,3 @@
+app-i18n/rime-data extra
+app-i18n/rime-ice tencent lua
+app-i18n/librime-lua -lua_single_target_lua5-1 lua_single_target_lua5-4

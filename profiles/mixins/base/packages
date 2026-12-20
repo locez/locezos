@@ -7,7 +7,6 @@ app-misc/tmux
 app-portage/eix
 app-shells/fish
 dev-python/uv
-dev-util/magpie-bin
 dev-vcs/git
 net-misc/tsshd
 sys-apps/fd

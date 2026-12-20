@@ -1,0 +1,15 @@
+app-admin/yadm
+app-misc/jq
+app-shells/atuin
+app-shells/fzf
+app-shells/starship
+app-shells/zoxide
+app-text/tree
+net-analyzer/traceroute
+net-dns/bind
+net-misc/mosh
+net-misc/telnet-bsd
+sys-apps/bat
+sys-apps/eza
+sys-block/dust
+sys-process/btop

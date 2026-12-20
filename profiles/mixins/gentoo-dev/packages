@@ -1,0 +1,8 @@
+app-portage/cpuid2cpuflags
+app-portage/genlop
+app-portage/gentoolkit
+app-portage/pycargoebuild
+app-portage/smart-live-rebuild
+dev-util/pkgcheck
+dev-util/pkgdev
+sys-devel/mold

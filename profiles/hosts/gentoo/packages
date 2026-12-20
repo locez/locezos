@@ -1,4 +1,5 @@
 app-admin/eclean-kernel
+gui-wm/denial-bin
 media-libs/nvidia-vaapi-driver
 sci-ml/llama-cpp
 sys-apps/hwinfo

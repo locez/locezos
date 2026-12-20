@@ -1,0 +1,8 @@
+media-video/obs-studio websocket browser
+net-misc/sunshine x265 trayicon svt-av1
+
+# Required by obs-studio / sunshine / bilihud
+media-video/ffmpeg opus
+dev-libs/libdbusmenu gtk3
+app-arch/brotli python
+dev-python/pyqt6 multimedia

@@ -1,0 +1,8 @@
+app-mobilephone/scrcpy
+app-pda/usbmuxd
+dev-embedded/u-boot-tools
+dev-util/android-tools
+net-dialup/minicom
+sys-apps/dtc
+sys-devel/crossdev
+sys-devel/distcc
