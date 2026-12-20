@@ -1,0 +1,18 @@
+# Desktop & Audio
+kde-plasma/plasma-meta sddm wacom
+media-video/pipewire extra
+
+# Input Method (Fcitx5 + Rime)
+app-i18n/rime-data extra
+app-i18n/rime-ice tencent lua
+app-i18n/librime-lua -lua_single_target_lua5-1 lua_single_target_lua5-4
+
+# Media & Streaming
+media-video/obs-studio websocket browser
+net-misc/sunshine x265 trayicon svt-av1
+
+# Required by obs-studio / sunshine / ghostty / samba
+media-video/ffmpeg opus
+dev-libs/libdbusmenu gtk3
+media-libs/freetype harfbuzz
+net-libs/ngtcp2 gnutls

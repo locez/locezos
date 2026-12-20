@@ -1,0 +1,6 @@
+app-i18n/librime-lua ~amd64
+app-i18n/rime-ice **
+media-fonts/lxgw-wenkai ~amd64
+media-plugins/kotonoha **
+media-video/obs-studio ~amd64
+net-misc/sunshine ~amd64

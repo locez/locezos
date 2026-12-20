@@ -1,0 +1,2 @@
+app-admin/helm ~arm64
+sys-cluster/kubectl ~arm64

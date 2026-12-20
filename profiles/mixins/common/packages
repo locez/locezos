@@ -1,0 +1,16 @@
+app-admin/sudo
+app-editors/helix
+app-editors/vim
+app-eselect/eselect-repository
+app-misc/fastfetch
+app-misc/tmux
+app-portage/eix
+app-shells/fish
+dev-python/uv
+dev-util/magpie-bin
+dev-vcs/git
+net-misc/tsshd
+sys-apps/fd
+sys-apps/ripgrep
+sys-fs/genfstab
+sys-process/htop

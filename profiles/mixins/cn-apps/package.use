@@ -1,0 +1,6 @@
+net-im/tencent-qq bwrap system-fdk-aac system-libssh2 system-openh264 system-zlib
+net-im/wechat bwrap
+
+# bilihud deps
+app-arch/brotli python
+dev-python/pyqt6 multimedia

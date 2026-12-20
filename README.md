@@ -1,42 +1,36 @@
 # gentoo-config
 
-Gentoo `/etc/portage` 配置管理仓库（单机声明式分层结构）。
+Declarative, NixOS-style multi-host Gentoo Portage configuration using native Portage Profile Mixins (`portage-2` + `profile-set` + `profile-repo-deps`).
 
-## 目录分层
+## Architecture
 
-- `portage/make.conf`：编译器/链接器参数、并行度、镜像与全局跨包 USE
-- `portage/repos.conf/`：仓库配置（`gentoo` / `eselect-repo` / `locez`）
-- `portage/env/` & `portage/package.env/`：单包编译参数覆写（如 `sunshine`）
-- `portage/package.mask/`：版本屏蔽（如 `kernel-7.3`）
-- `portage/package.accept_keywords/`：`custom`、`steam`、`zz-autounmask`
-- `portage/package.use/`：
-  - `00-cpu-flags`：`cpuid2cpuflags` 自动生成（`make cpu-flags` 刷新）
-  - `10-system`：硬件 USE_EXPAND、内核/引导、桌面与输入法底座
-  - `20-apps`：主动选择的上层软件功能
-  - `30-deps`：被动依赖适配（按触发源注释分组，方便定期清理）
-  - `40-multilib`：所有 `abi_x86_32` 规则集中管理
-  - `zz-autounmask`：Portage `--autounmask-write` 临时收件箱
-- `world.snapshot`：`/var/lib/portage/world` 快照（`make pull` 自动更新）
+- `metadata/layout.conf` & `profiles/repo_name`: turns this Git repository into a native Portage profile repository synced to `/var/db/repos/gentoo-config`.
+- `profiles/mixins/`: cross-architecture composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
+  - `common`: shared shell/CLI/Portage tools (`fish`, `helix`, `vim`, `tmux`, `ripgrep`, `fd`, `git`, `uv`, `eix`, `tsshd`, `magpie-bin`)
+  - `k8s`: `kubectl`, `helm` (with `~arm64` keywords for ARM64 hosts)
+  - `dev`: dev/container/embedded toolchain (`docker`, `qemu`, `rust-bin`, `pkgdev`, `mold`, `crossdev`, `distcc`, CLI utilities)
+  - `desktop-plasma`: KDE Plasma Wayland, PipeWire, Fcitx5 + Rime, fonts, browsers, OBS, Sunshine
+  - `gaming`: Steam, Lutris, Gamescope, Minecraft, Proton + full 32-bit `abi_x86_32` multilib list
+  - `cn-apps`: QQ, WeChat, Telegram, QQMusic, Bilihud + `bwrap` sandbox rules
+- `profiles/hosts/<host>/`: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware `CPU_FLAGS_*`/`VIDEO_CARDS`/`INPUT_DEVICES`, host-only packages & masks):
+  - `gentoo`: x86_64 workstation (Ryzen 9 9950X3D + RTX 5070 Ti + Radeon 610M + ZFS + XanMod)
+  - `mortis`: ARM64 server/SBC (RK3588 Cortex-A76/A55 + distcc + K8s/network stack)
+- `hosts/`: thin `/etc/portage` layer for settings outside Portage Profile spec (`make.conf`, `repos.conf/`, `*/*::locez` wildcard keywords, `package.env`/`env/`, empty `zz-autounmask` inboxes).
 
-## 刻意不托管的文件（由系统/工具自行维护）
-
-`make.profile`、`cross-aarch64-unknown-linux-gnu`（`crossdev` 托管）、`profile/`、`savedconfig/`、`postsync.d/`、`sets/`、`binrepos.conf/`、`env/clang.conf`。
-
-## 常用工作流
+## Usage
 
 ```bash
-# 查看仓库与当前 /etc/portage 的差异（无需 sudo）
+# Auto-detects HOST via $(hostname), or override with HOST=gentoo / HOST=mortis
 make apply-dry
-make diff
-
-# 首次应用前先备份，再同步到 /etc/portage
 make backup
 make apply
-
-# 检查依赖与冗余规则
 make check
 
-# 当 emerge --autounmask-write 改了 /etc/portage 后，拉回仓库审阅并分拣
-make pull
-git diff
+# After switching to profile-managed @profile, clean redundant entries from @world:
+# (Optional: keep cross-aarch64-* or ad-hoc trial packages in /var/lib/portage/world)
 ```
+
+## Notes
+
+- Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `binrepos.conf/`, `env/clang.conf`) are never overwritten or deleted by `make apply`.
+- When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `make pull && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.

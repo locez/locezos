@@ -1,0 +1,14 @@
+app-admin/eclean-kernel
+media-libs/nvidia-vaapi-driver
+sci-ml/llama-cpp
+sys-apps/hwinfo
+sys-apps/kexec-tools
+sys-apps/pciutils
+sys-apps/usbutils
+sys-apps/zram-generator
+sys-fs/zfs
+sys-kernel/linux-firmware
+sys-kernel/xanmod-sources
+x11-drivers/nvidia-drivers
+x11-drivers/xf86-input-wacom
+x11-drivers/xf86-video-amdgpu

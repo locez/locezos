@@ -1,0 +1,2 @@
+# Wildcard repo keywords cannot live inside Portage profiles
+*/*::locez ~arm64
