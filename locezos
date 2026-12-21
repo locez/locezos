@@ -391,12 +391,10 @@ def cmd_status(args: argparse.Namespace) -> None:
     check_world_drift()
 
 
-def cmd_apply(args: argparse.Namespace) -> None:
+def cmd_bloom(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
-    is_bloom = args.command == "bloom"
-    if is_bloom:
-        tag = "preview" if args.dry_run else "transform"
-        print(c("1;35", f"✧ locezos bloom [{tag}] — HOST={args.host} ✧"))
+    mode_tag = f"preview: {args.target}" if args.dry_run else args.target
+    print(c("1;35", f"✧ locezos bloom [{mode_tag}] — HOST={args.host} ✧"))
     targets = ["portage", "etc", "services", "eselect"] if args.target == "all" else [args.target]
     for tgt in targets:
         if tgt == "portage":
@@ -407,7 +405,7 @@ def cmd_apply(args: argparse.Namespace) -> None:
             check_or_apply_services(args.host, host_dir, apply=True, dry_run=args.dry_run)
         elif tgt == "eselect":
             check_or_apply_eselect(args.host, host_dir, apply=True, dry_run=args.dry_run)
-    if is_bloom and not args.dry_run:
+    if not args.dry_run:
         print(c("1;35", f"✦ Bloom complete! HOST={args.host} ✦"))
 
 
@@ -473,14 +471,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("scope", nargs="?", choices=("all", "portage", "etc"), default="all")
     p_diff.set_defaults(func=cmd_diff)
 
-    p_apply = sub.add_parser("apply", help="Apply declared configuration (portage, etc, services, eselect, or all)")
-    p_apply.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect"), default="all")
-    p_apply.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
-    p_apply.set_defaults(func=cmd_apply)
-
-    p_bloom = sub.add_parser("bloom", help="Transform & reconcile everything (Portage, /etc, services, eselect)")
+    p_bloom = sub.add_parser("bloom", help="✦ Transform & reconcile declared layers (default: all)")
+    p_bloom.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect"), default="all")
     p_bloom.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
-    p_bloom.set_defaults(func=cmd_apply, target="all")
+    p_bloom.set_defaults(func=cmd_bloom)
 
     sub.add_parser("backup", help="Archive /etc/portage and /var/lib/portage/world to /root/").set_defaults(func=cmd_backup)
     sub.add_parser("pull", help="Pull zz-autounmask inboxes from /etc/portage into repo").set_defaults(func=cmd_pull)

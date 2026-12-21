@@ -30,18 +30,18 @@ Declarative, NixOS-style multi-host Gentoo system configuration powered by nativ
 ```bash
 # Install global `locezos` command (/usr/local/bin/locezos) & fish completions
 make install
-locezos apply etc
+locezos bloom
 
 # Full drift overview (works from any directory)
 locezos status
 
-# Reconcile everything in one shot
+# Reconcile everything (or a single layer: portage / etc / services / eselect)
 locezos bloom --dry-run
 locezos bloom
+locezos bloom etc
 
-# Scoped operations (override host with -H/--host)
+# Other commands (override host with -H/--host)
 locezos diff [all|portage|etc]
-locezos apply [all|portage|etc|services|eselect] [--dry-run]
 locezos backup
 locezos pull
 locezos crossdev [--dry-run]
@@ -50,6 +50,6 @@ locezos check
 
 ## Notes
 
-- Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `binrepos.conf/`, `env/clang.conf`) are never overwritten or deleted by `./locezos apply portage`.
-- `./locezos apply etc` installs whitelisted files individually with preserved executable bits (`0755`/`0644`) and never deletes unmanaged `/etc` files.
-- When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `./locezos pull && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.
+- Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `binrepos.conf/`, `env/clang.conf`) are never overwritten or deleted by `locezos bloom portage`.
+- `locezos bloom etc` installs whitelisted files individually with preserved executable bits (`0755`/`0644`) and never deletes unmanaged `/etc` files.
+- When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `locezos pull && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.
