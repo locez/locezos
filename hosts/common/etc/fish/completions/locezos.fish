@@ -55,7 +55,7 @@ complete -c locezos -n "__fish_seen_subcommand_from bloom" -s n -l dry-run -d "P
 set -l weave_scopes profile world
 complete -c locezos -n "__fish_seen_subcommand_from weave; and not __fish_seen_subcommand_from $weave_scopes" -a profile -d "Fast weave: install missing & changed-use @profile packages"
 complete -c locezos -n "__fish_seen_subcommand_from weave; and not __fish_seen_subcommand_from $weave_scopes" -a world   -d "Full weave: emerge -avuDN --with-bdeps=y @world"
-complete -c locezos -n "__fish_seen_subcommand_from weave" -s s -l sync    -d "Run emerge --sync before weaving"
+complete -c locezos -n "__fish_seen_subcommand_from weave" -s s -l sync    -d "Run eix-sync (fallback: emerge --sync) before weaving"
 complete -c locezos -n "__fish_seen_subcommand_from weave" -s n -l dry-run -d "Preview emerge plan without modifying the system"
 
 # prune options

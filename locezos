@@ -101,6 +101,8 @@ def die(msg: str, code: int = 1) -> None:
 
 
 def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    if not capture:
+        sys.stdout.flush()
     full = ["sudo", *cmd] if sudo and os.geteuid() != 0 else cmd
     return subprocess.run(full, check=check, text=True, capture_output=capture)
 
@@ -700,11 +702,12 @@ def cmd_weave(args: argparse.Namespace) -> None:
         info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
 
     if args.sync:
-        heading("Syncing Portage repositories (emerge --sync)")
+        sync_cmd = ["eix-sync"] if shutil.which("eix-sync") else ["emerge", "--sync"]
+        heading(f"Syncing Portage repositories ({' '.join(sync_cmd)})")
         if args.dry_run:
-            warn("[SYNC] Would run 'sudo emerge --sync'")
+            warn(f"[SYNC] Would run 'sudo {' '.join(sync_cmd)}'")
         else:
-            run(["emerge", "--sync"], sudo=True)
+            run(sync_cmd, sudo=True)
 
     if args.scope == "profile":
         emerge_flags = ["-pv", "--ask=n"] if args.dry_run else ["-av"]
@@ -854,7 +857,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_weave = sub.add_parser("weave", help="✦ Sync Portage & weave packages (default: fast @profile; or world)")
     p_weave.add_argument("scope", nargs="?", choices=("profile", "world"), default="profile")
-    p_weave.add_argument("-s", "--sync", action="store_true", help="Run emerge --sync before weaving")
+    p_weave.add_argument("-s", "--sync", action="store_true", help="Run eix-sync (fallback: emerge --sync) before weaving")
     p_weave.add_argument("-n", "--dry-run", action="store_true", help="Preview emerge plan (-p) without modifying the system")
     p_weave.set_defaults(func=cmd_weave)
 
