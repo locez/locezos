@@ -1,7 +1,7 @@
 HOST ?= $(shell hostname)
 CLI  := ./locezos --host $(HOST)
 
-.PHONY: help status switch diff diff-etc \
+.PHONY: help status bloom bloom-dry diff diff-etc \
 	apply apply-dry apply-all apply-etc apply-etc-dry \
 	check-services apply-services check-eselect apply-eselect \
 	crossdev crossdev-dry backup pull check
@@ -12,8 +12,11 @@ help:
 status:
 	@$(CLI) status
 
-switch:
-	@$(CLI) switch
+bloom:
+	@$(CLI) bloom
+
+bloom-dry:
+	@$(CLI) bloom --dry-run
 
 apply-all:
 	@$(CLI) apply all

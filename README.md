@@ -31,9 +31,9 @@ Declarative, NixOS-style multi-host Gentoo system configuration powered by nativ
 # Full drift overview (Portage, /etc, services, eselect, @profile vs world)
 ./locezos status               # or: make status
 
-# Reconcile everything in one shot (like nixos-rebuild switch)
-./locezos switch --dry-run     # preview all changes (no sudo)
-./locezos switch               # or: make switch
+# Reconcile everything in one shot
+./locezos bloom --dry-run      # or: make bloom-dry (no sudo)
+./locezos bloom                # or: make bloom
 
 # Scoped operations (override host with -H/--host or HOST=...)
 ./locezos diff [all|portage|etc]
