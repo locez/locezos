@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
-REPO_DST = Path("/var/db/repos/gentoo-config")
+REPO_DST = Path("/var/db/repos/locezos")
 PORTAGE_DST = Path("/etc/portage")
 WORLD_FILE = Path("/var/lib/portage/world")
 KERNEL_LINK = Path("/usr/src/linux")
@@ -174,7 +174,7 @@ def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
         for line in rsync_preview(["--delete", str(REPO_ROOT / "metadata"), str(REPO_ROOT / "profiles"), f"{REPO_DST}/"]):
             changes.append(f"repo:    {line}")
 
-    want_profile = f"../../var/db/repos/gentoo-config/profiles/hosts/{host}"
+    want_profile = f"../../{REPO_DST.relative_to('/')}/profiles/hosts/{host}"
     cur_profile = os.readlink(PORTAGE_DST / "make.profile") if (PORTAGE_DST / "make.profile").is_symlink() else "none"
     if cur_profile != want_profile:
         changes.append(f"profile: {cur_profile} -> {want_profile}")
@@ -230,7 +230,7 @@ def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> boo
         *repos_srcs, f"{PORTAGE_DST / 'repos.conf'}/",
     ], sudo=True)
 
-    want_profile = f"../../var/db/repos/gentoo-config/profiles/hosts/{host}"
+    want_profile = f"../../{REPO_DST.relative_to('/')}/profiles/hosts/{host}"
     run(["ln", "-sfn", want_profile, str(PORTAGE_DST / "make.profile")], sudo=True)
 
     for fn in PORTAGE_FILES:
@@ -569,7 +569,7 @@ def cmd_card(args: argparse.Namespace) -> None:
         paint("sakura", f"✿ LocezOS") + paint("mist", " · ") + paint("star", args.host),
         paint("petal", "─" * 48),
         f"{paint('sakura', 'Kernel  ')} {kernel_val}",
-        f"{paint('sakura', 'Profile ')} gentoo-config:{prof_label}",
+        f"{paint('sakura', 'Profile ')} {REPO_DST.name}:{prof_label}",
         f"{paint('sakura', 'Packages')} {pkg_val}",
         f"{paint('sakura', 'Services')} {svc_val}",
         f"{paint('sakura', 'eselect ')} {es_val}",
