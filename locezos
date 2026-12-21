@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""locezos - Declarative multi-host Gentoo system manager."""
+"""locezos - Declarative multi-host Gentoo system manager with sakura magic."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import datetime
 import difflib
 import filecmp
 import os
+import platform
 import shutil
 import socket
 import stat
@@ -30,42 +31,74 @@ PORTAGE_DIRS = (
 )
 PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
 
-USE_COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+# Color detection: TrueColor in modern terminals, 16-color in Linux VT, plain in pipes/NO_COLOR
+IS_TTY = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+IS_TRUECOLOR = IS_TTY and (
+    os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
+    or os.environ.get("TERM", "") not in ("", "dumb", "linux")
+)
+
+PALETTE_TC = {
+    "sakura": "\033[1;38;2;255;158;199m",   # #FF9EC7
+    "petal":  "\033[38;2;255;194;220m",     # #FFC2DC
+    "star":   "\033[1;38;2;200;162;255m",   # #C8A2FF
+    "mint":   "\033[38;2;127;229;200m",     # #7FE5C8
+    "gold":   "\033[38;2;255;224;130m",     # #FFE082
+    "coral":  "\033[1;38;2;255;123;147m",   # #FF7B93
+    "mist":   "\033[38;2;154;165;206m",     # #9AA5CE
+    "bold":   "\033[1m",
+}
+PALETTE_16 = {
+    "sakura": "\033[1;35m",
+    "petal":  "\033[35m",
+    "star":   "\033[1;36m",
+    "mint":   "\033[32m",
+    "gold":   "\033[33m",
+    "coral":  "\033[1;31m",
+    "mist":   "\033[37m",
+    "bold":   "\033[1m",
+}
 
 
-def c(code: str, text: str) -> str:
-    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+def paint(style: str, text: str) -> str:
+    if not IS_TTY:
+        return text
+    seq = (PALETTE_TC if IS_TRUECOLOR else PALETTE_16).get(style, "")
+    return f"{seq}{text}\033[0m" if seq else text
+
+
+def banner(text: str) -> None:
+    inner = f"  {text}  "
+    bar = "─" * len(inner)
+    print(paint("petal", f"╭{bar}╮"))
+    print(paint("petal", "│") + paint("sakura", inner) + paint("petal", "│"))
+    print(paint("petal", f"╰{bar}╯"))
 
 
 def heading(title: str) -> None:
-    print(c("1;35", f"✦ {title}"))
+    print(paint("sakura", f"✦ {title}"))
 
 
 def ok(msg: str) -> None:
-    print(f"  {c('32', '[OK]')}      {msg}")
+    print(f"  {paint('mint', '✦ ok  ')}  {msg}")
 
 
 def warn(msg: str) -> None:
-    print(f"  {c('33', '[CHANGE]')}  {msg}")
+    print(f"  {paint('gold', '✿ diff')}  {msg}")
 
 
 def info(msg: str) -> None:
-    print(f"  {c('34', '[INFO]')}    {msg}")
+    print(f"  {paint('star', '✧ info')}  {msg}")
 
 
 def die(msg: str, code: int = 1) -> None:
-    print(c("31", f"Error: {msg}"), file=sys.stderr)
+    print(paint("coral", f"✖ Error: {msg}"), file=sys.stderr)
     sys.exit(code)
 
 
 def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
-    full = (["sudo", *cmd] if sudo and os.geteuid() != 0 else cmd)
-    return subprocess.run(
-        full,
-        check=check,
-        text=True,
-        capture_output=capture,
-    )
+    full = ["sudo", *cmd] if sudo and os.geteuid() != 0 else cmd
+    return subprocess.run(full, check=check, text=True, capture_output=capture)
 
 
 def host_paths(host: str) -> tuple[Path, Path, Path]:
@@ -167,16 +200,16 @@ def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
     return changes
 
 
-def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> None:
-    heading(f"Portage ({'dry-run, ' if dry_run else ''}HOST={host})")
+def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> bool:
+    heading(f"Portage ({'preview, ' if dry_run else ''}host={host})")
+    changes = portage_drift(host, common, host_dir)
+    if not changes:
+        ok("Portage profile & /etc/portage are already in bloom")
+        return False
     if dry_run:
-        changes = portage_drift(host, common, host_dir)
-        if not changes:
-            ok("Portage profile & /etc/portage are up to date")
-        else:
-            for ch in changes:
-                warn(ch)
-        return
+        for ch in changes:
+            warn(ch)
+        return True
 
     run(["mkdir", "-p", str(REPO_DST)], sudo=True)
     run([
@@ -215,11 +248,11 @@ def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> Non
                 f"{src_dir}/", f"{dst_dir}/",
             ], sudo=True)
 
-    ok(f"Synced Portage config for HOST={host}")
+    ok(f"Synced Portage config for host={host}")
+    return True
 
 
 def etc_drift(common: Path, host_dir: Path) -> list[tuple[str, Path, Path, int]]:
-    """Return list of (action, dst, src, want_mode) for changed/new /etc files."""
     diffs: list[tuple[str, Path, Path, int]] = []
     for rel, src in collect_etc_map(common, host_dir).items():
         dst = Path("/etc") / rel
@@ -231,12 +264,12 @@ def etc_drift(common: Path, host_dir: Path) -> list[tuple[str, Path, Path, int]]
     return diffs
 
 
-def apply_etc(host: str, common: Path, host_dir: Path, dry_run: bool) -> None:
-    heading(f"/etc whitelisted configs ({'dry-run, ' if dry_run else ''}HOST={host})")
+def apply_etc(host: str, common: Path, host_dir: Path, dry_run: bool) -> bool:
+    heading(f"/etc whitelisted configs ({'preview, ' if dry_run else ''}host={host})")
     diffs = etc_drift(common, host_dir)
     if not diffs:
-        ok("All managed /etc files are up to date")
-        return
+        ok("All managed /etc files are already in bloom")
+        return False
 
     for action, dst, src, mode in diffs:
         rel_src = src.relative_to(REPO_ROOT)
@@ -247,7 +280,8 @@ def apply_etc(host: str, common: Path, host_dir: Path, dry_run: bool) -> None:
             run(["install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", str(src), str(dst)], sudo=True)
 
     if not dry_run:
-        ok("Applied managed /etc files (reload systemd/sysctl/udev if changed)")
+        ok("Applied managed /etc files (reload systemd/sysctl/udev if needed)")
+    return True
 
 
 def systemd_state(unit: str, user: bool) -> str:
@@ -256,71 +290,90 @@ def systemd_state(unit: str, user: bool) -> str:
     return cp.stdout.strip() or "not-found"
 
 
-def check_or_apply_services(host: str, host_dir: Path, *, apply: bool, dry_run: bool) -> None:
-    heading(f"Systemd services ({'apply' if apply and not dry_run else 'check'}, HOST={host})")
-    found_any = False
+def inspect_services(host_dir: Path) -> list[tuple[str, bool, bool, str, bool]]:
+    """Return list of (unit, is_user, want_disable, state, is_ok)."""
+    rows: list[tuple[str, bool, bool, str, bool]] = []
     for filename, is_user in (("services", False), ("user-services", True)):
-        entries = read_entries(host_dir / filename)
-        if not entries:
-            continue
-        found_any = True
-        scope = "user" if is_user else "system"
-        for entry in entries:
+        for entry in read_entries(host_dir / filename):
             want_disable = entry.startswith("-")
             unit = entry[1:] if want_disable else entry
             state = systemd_state(unit, is_user)
             if want_disable:
-                if state in ("enabled", "enabled-runtime"):
-                    if apply and not dry_run:
-                        info(f"Disabling ({scope}) {unit}")
-                        cmd = ["systemctl", "--user", "disable", "--now", unit] if is_user else ["systemctl", "disable", "--now", unit]
-                        run(cmd, sudo=not is_user)
-                    else:
-                        warn(f"[DISABLE] ({scope}) {unit:<36} ({state})")
-                else:
-                    ok(f"({scope}) {unit:<38} ({state})")
+                is_ok = state not in ("enabled", "enabled-runtime")
             else:
-                if state in ("enabled", "enabled-runtime", "static"):
-                    ok(f"({scope}) {unit:<38} ({state})")
-                else:
-                    if apply and not dry_run:
-                        info(f"Enabling ({scope}) {unit}")
-                        cmd = ["systemctl", "--user", "enable", "--now", unit] if is_user else ["systemctl", "enable", unit]
-                        run(cmd, sudo=not is_user)
-                    else:
-                        warn(f"[ENABLE]  ({scope}) {unit:<36} ({state})")
-    if not found_any:
-        info(f"No services declared for HOST={host}")
+                is_ok = state in ("enabled", "enabled-runtime", "static")
+            rows.append((unit, is_user, want_disable, state, is_ok))
+    return rows
 
 
-def check_or_apply_eselect(host: str, host_dir: Path, *, apply: bool, dry_run: bool) -> None:
-    heading(f"eselect defaults ({'apply' if apply and not dry_run else 'check'}, HOST={host})")
-    entries = read_entries(host_dir / "eselect")
-    if not entries:
-        info(f"No eselect defaults declared for HOST={host}")
-        return
-    for entry in entries:
+def check_or_apply_services(host: str, host_dir: Path, *, apply: bool, dry_run: bool) -> bool:
+    heading(f"Systemd services ({'bloom' if apply and not dry_run else 'check'}, host={host})")
+    rows = inspect_services(host_dir)
+    if not rows:
+        info(f"No services declared for host={host}")
+        return False
+
+    changed = False
+    for unit, is_user, want_disable, state, is_ok in rows:
+        scope = "user" if is_user else "system"
+        if is_ok:
+            ok(f"({scope}) {unit:<38} ({state})")
+            continue
+        changed = True
+        if want_disable:
+            if apply and not dry_run:
+                info(f"Disabling ({scope}) {unit}")
+                cmd = ["systemctl", "--user", "disable", "--now", unit] if is_user else ["systemctl", "disable", "--now", unit]
+                run(cmd, sudo=not is_user)
+            else:
+                warn(f"[DISABLE] ({scope}) {unit:<36} ({state})")
+        else:
+            if apply and not dry_run:
+                info(f"Enabling ({scope}) {unit}")
+                cmd = ["systemctl", "--user", "enable", "--now", unit] if is_user else ["systemctl", "enable", unit]
+                run(cmd, sudo=not is_user)
+            else:
+                warn(f"[ENABLE]  ({scope}) {unit:<36} ({state})")
+    return changed
+
+
+def inspect_eselect(host_dir: Path) -> list[tuple[str, str, str, bool]]:
+    """Return list of (module, current, target, is_ok)."""
+    rows: list[tuple[str, str, str, bool]] = []
+    for entry in read_entries(host_dir / "eselect"):
         parts = entry.split(None, 1)
         if len(parts) != 2:
             die(f"invalid eselect entry in {host_dir / 'eselect'}: {entry!r}")
         mod, target = parts
         cp = run(["eselect", "--brief", mod, "show"], check=False, capture=True)
         cur = "".join(cp.stdout.split()) or "unset"
-        if cur == target:
+        rows.append((mod, cur, target, cur == target))
+    return rows
+
+
+def check_or_apply_eselect(host: str, host_dir: Path, *, apply: bool, dry_run: bool) -> bool:
+    heading(f"eselect defaults ({'bloom' if apply and not dry_run else 'check'}, host={host})")
+    rows = inspect_eselect(host_dir)
+    if not rows:
+        info(f"No eselect defaults declared for host={host}")
+        return False
+
+    changed = False
+    for mod, cur, target, is_ok in rows:
+        if is_ok:
             ok(f"{mod:<14} {cur}")
-        elif apply and not dry_run:
-            info(f"Setting eselect {mod} -> {target}")
-            run(["eselect", mod, "set", target], sudo=True)
         else:
-            warn(f"[SET] {mod:<10} {cur} -> {target}")
+            changed = True
+            if apply and not dry_run:
+                info(f"Setting eselect {mod} -> {target}")
+                run(["eselect", mod, "set", target], sudo=True)
+            else:
+                warn(f"[SET] {mod:<10} {cur} -> {target}")
+    return changed
 
 
-def check_world_drift() -> None:
-    heading("@profile vs /var/lib/portage/world")
-    if not WORLD_FILE.is_file():
-        info(f"{WORLD_FILE} not found")
-        return
-    world = set(read_entries(WORLD_FILE))
+def load_profile_and_world() -> tuple[set[str] | None, set[str]]:
+    world = set(read_entries(WORLD_FILE)) if WORLD_FILE.is_file() else set()
     try:
         import portage
         from portage._sets import load_default_config
@@ -328,8 +381,19 @@ def check_world_drift() -> None:
         settings = portage.config()
         trees = portage.create_trees()
         prof = {str(a) for a in load_default_config(settings, trees["/"]).getSetAtoms("profile")}
-    except Exception as exc:
-        info(f"Skipped @profile check ({exc})")
+        return prof, world
+    except Exception:
+        return None, world
+
+
+def check_world_drift() -> None:
+    heading("@profile vs /var/lib/portage/world")
+    if not WORLD_FILE.is_file():
+        info(f"{WORLD_FILE} not found")
+        return
+    prof, world = load_profile_and_world()
+    if prof is None:
+        info("Skipped @profile check (Portage API unavailable)")
         return
 
     cross = sorted(p for p in world if p.startswith("cross-"))
@@ -353,15 +417,91 @@ def show_unified_diff(src: Path, dst: Path) -> None:
     diff = list(difflib.unified_diff(dst_lines, src_lines, fromfile=fromfile, tofile=str(src.relative_to(REPO_ROOT))))
     for line in diff:
         if line.startswith(("+++", "---")):
-            print(c("1", line), end="")
+            print(paint("bold", line), end="")
         elif line.startswith("+"):
-            print(c("32", line), end="")
+            print(paint("mint", line), end="")
         elif line.startswith("-"):
-            print(c("31", line), end="")
+            print(paint("coral", line), end="")
         elif line.startswith("@@"):
-            print(c("36", line), end="")
+            print(paint("star", line), end="")
         else:
             print(line, end="")
+
+
+def cmd_card(args: argparse.Namespace) -> None:
+    common, host_dir, prof_dir = host_paths(args.host)
+
+    # Active mixins from profiles/hosts/<host>/parent
+    mixins = [
+        line.split("mixins/", 1)[1]
+        for line in read_entries(prof_dir / "parent")
+        if "mixins/" in line
+    ]
+    prof, world = load_profile_and_world()
+    svc_rows = inspect_services(host_dir)
+    es_rows = inspect_eselect(host_dir)
+    p_drift = len(portage_drift(args.host, common, host_dir))
+    e_drift = len(etc_drift(common, host_dir))
+    s_drift = sum(1 for r in svc_rows if not r[4])
+    es_drift = sum(1 for r in es_rows if not r[3])
+    total_drift = p_drift + e_drift + s_drift + es_drift
+
+    cur_prof = os.readlink(PORTAGE_DST / "make.profile") if (PORTAGE_DST / "make.profile").is_symlink() else "unset"
+    prof_label = cur_prof.split("profiles/", 1)[-1] if "profiles/" in cur_prof else cur_prof
+
+    art = [
+        "      ✧    ✿    ✧  ",
+        "    ╭───✦───✦───╮  ",
+        "    │  ✿ ✦ ✿ ✦  │  ",
+        "    ╰─────┬─────╯  ",
+        "        ✧ │ ✧      ",
+        "          │        ",
+        "          ✦        ",
+    ]
+
+    pkg_val = f"@profile {len(prof)} · world {len(world)}" if prof is not None else f"world {len(world)}"
+    svc_ok = sum(1 for r in svc_rows if r[4])
+    svc_val = f"{svc_ok}/{len(svc_rows)} ready" if svc_rows else "none"
+    es_val = ", ".join(f"{m}={c}" for m, c, _, _ in es_rows) if es_rows else "none"
+    bloom_val = (
+        paint("mint", "✦ In full bloom")
+        if total_drift == 0
+        else paint("gold", f"✿ {total_drift} change(s) pending (run 'locezos bloom')")
+    )
+
+    mixin_lines: list[str] = []
+    cur_line = ""
+    for m in mixins:
+        cand = f"{cur_line} · {m}" if cur_line else m
+        if len(cand) <= 46 or not cur_line:
+            cur_line = cand
+        else:
+            mixin_lines.append(cur_line)
+            cur_line = m
+    if cur_line:
+        mixin_lines.append(cur_line)
+    if not mixin_lines:
+        mixin_lines = ["(none)"]
+    lines = [
+        paint("sakura", f"✿ LocezOS") + paint("mist", " · ") + paint("star", args.host),
+        paint("petal", "─" * 48),
+        f"{paint('sakura', 'Kernel  ')} {platform.machine()} · {platform.release()}",
+        f"{paint('sakura', 'Profile ')} gentoo-config:{prof_label}",
+        f"{paint('sakura', 'Packages')} {pkg_val}",
+        f"{paint('sakura', 'Services')} {svc_val}",
+        f"{paint('sakura', 'eselect ')} {es_val}",
+        f"{paint('sakura', 'Mixins  ')} {paint('star', mixin_lines[0])}",
+        *[f"         {paint('star', ml)}" for ml in mixin_lines[1:]],
+        f"{paint('sakura', 'Status  ')} {bloom_val}",
+    ]
+
+    print()
+    height = max(len(art), len(lines))
+    for i in range(height):
+        left = paint("petal", art[i]) if i < len(art) else " " * len(art[0])
+        right = lines[i] if i < len(lines) else ""
+        print(f"{left}  {right}")
+    print()
 
 
 def cmd_diff(args: argparse.Namespace) -> None:
@@ -384,6 +524,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
+    banner(f"✿ LocezOS · Status ✦ host: {args.host}")
     apply_portage(args.host, common, host_dir, dry_run=True)
     apply_etc(args.host, common, host_dir, dry_run=True)
     check_or_apply_services(args.host, host_dir, apply=False, dry_run=True)
@@ -393,34 +534,44 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 def cmd_bloom(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
-    mode_tag = f"preview: {args.target}" if args.dry_run else args.target
-    print(c("1;35", f"✧ locezos bloom [{mode_tag}] — HOST={args.host} ✧"))
+    mode = f"preview:{args.target}" if args.dry_run else args.target
+    banner(f"✿ LocezOS · Bloom ✦ host: {args.host} [{mode}]")
     targets = ["portage", "etc", "services", "eselect"] if args.target == "all" else [args.target]
+    changed = False
     for tgt in targets:
         if tgt == "portage":
-            apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
+            changed |= apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
         elif tgt == "etc":
-            apply_etc(args.host, common, host_dir, dry_run=args.dry_run)
+            changed |= apply_etc(args.host, common, host_dir, dry_run=args.dry_run)
         elif tgt == "services":
-            check_or_apply_services(args.host, host_dir, apply=True, dry_run=args.dry_run)
+            changed |= check_or_apply_services(args.host, host_dir, apply=True, dry_run=args.dry_run)
         elif tgt == "eselect":
-            check_or_apply_eselect(args.host, host_dir, apply=True, dry_run=args.dry_run)
-    if not args.dry_run:
-        print(c("1;35", f"✦ Bloom complete! HOST={args.host} ✦"))
+            changed |= check_or_apply_eselect(args.host, host_dir, apply=True, dry_run=args.dry_run)
+
+    print()
+    if args.dry_run:
+        if changed:
+            print(paint("gold", "✧ Preview ready — run 'locezos bloom' to transform! ✧"))
+        else:
+            print(paint("mint", "✧ Already in full bloom! Nothing to change. ✧"))
+    elif changed:
+        print(paint("sakura", f"🌸 ✦ Transformation complete! {args.host} has bloomed beautifully. ✦"))
+    else:
+        print(paint("mint", f"✧ {args.host} is already in full bloom! ✧"))
 
 
-def cmd_backup(args: argparse.Namespace) -> None:
+def cmd_seal(args: argparse.Namespace) -> None:
     host_paths(args.host)
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive = f"/root/portage-backup-{args.host}-{ts}.tar.gz"
-    heading(f"Backing up /etc/portage & world -> {archive}")
+    archive = f"/root/locezos-seal-{args.host}-{ts}.tar.gz"
+    heading(f"Sealing /etc/portage & world -> {archive}")
     run(["tar", "-czf", archive, "-C", "/", "etc/portage", "var/lib/portage/world"], sudo=True)
-    ok(f"Backup saved to {archive}")
+    ok(f"Sealed archive saved to {archive}")
 
 
-def cmd_pull(args: argparse.Namespace) -> None:
+def cmd_gather(args: argparse.Namespace) -> None:
     _, host_dir, _ = host_paths(args.host)
-    heading(f"Pulling autounmask inboxes into {host_dir.relative_to(REPO_ROOT)}")
+    heading(f"Gathering autounmask fragments -> {host_dir.relative_to(REPO_ROOT)}")
     for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
         src = PORTAGE_DST / rel
         dst = host_dir / rel
@@ -434,7 +585,7 @@ def cmd_crossdev(args: argparse.Namespace) -> None:
     _, host_dir, _ = host_paths(args.host)
     entries = read_entries(host_dir / "crossdev.targets")
     if not entries:
-        info(f"No crossdev targets declared for HOST={args.host}")
+        info(f"No crossdev targets declared for host={args.host}")
         return
     for line in entries:
         argv = line.split()
@@ -456,7 +607,7 @@ def cmd_check(_args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="locezos",
-        description="Declarative multi-host Gentoo system manager (Portage Mixins, /etc, services, eselect, crossdev).",
+        description="✿ LocezOS — Declarative multi-host Gentoo system manager ✦",
     )
     p.add_argument(
         "-H", "--host",
@@ -465,19 +616,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("status", help="Show drift across Portage, /etc, services, eselect, and @world").set_defaults(func=cmd_status)
-
-    p_diff = sub.add_parser("diff", help="Show unified diff against /etc/portage and/or /etc")
-    p_diff.add_argument("scope", nargs="?", choices=("all", "portage", "etc"), default="all")
-    p_diff.set_defaults(func=cmd_diff)
-
     p_bloom = sub.add_parser("bloom", help="✦ Transform & reconcile declared layers (default: all)")
     p_bloom.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect"), default="all")
     p_bloom.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
     p_bloom.set_defaults(func=cmd_bloom)
 
-    sub.add_parser("backup", help="Archive /etc/portage and /var/lib/portage/world to /root/").set_defaults(func=cmd_backup)
-    sub.add_parser("pull", help="Pull zz-autounmask inboxes from /etc/portage into repo").set_defaults(func=cmd_pull)
+    sub.add_parser("card", help="✿ Display LocezOS host card & active mixins").set_defaults(func=cmd_card)
+    sub.add_parser("status", help="✧ Inspect drift across Portage, /etc, services, eselect & @world").set_defaults(func=cmd_status)
+
+    p_diff = sub.add_parser("diff", help="Show unified diff against /etc/portage and/or /etc")
+    p_diff.add_argument("scope", nargs="?", choices=("all", "portage", "etc"), default="all")
+    p_diff.set_defaults(func=cmd_diff)
+
+    sub.add_parser("gather", help="✦ Gather zz-autounmask fragments from /etc/portage into repo").set_defaults(func=cmd_gather)
+    sub.add_parser("seal", help="✦ Seal /etc/portage and world into a backup archive under /root/").set_defaults(func=cmd_seal)
 
     p_cd = sub.add_parser("crossdev", help="Provision or preview declared crossdev toolchains")
     p_cd.add_argument("-n", "--dry-run", action="store_true", help="Run crossdev --show-target-cfg without sudo")

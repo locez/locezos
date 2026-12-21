@@ -17,7 +17,7 @@ function __locezos_hosts
     end
 end
 
-set -l commands bloom status diff pull backup crossdev check
+set -l commands bloom card status diff gather seal crossdev check
 
 # Disable default file completions
 complete -c locezos -f
@@ -28,10 +28,11 @@ complete -c locezos -s h -l help -d "Show help message"
 
 # Subcommands
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -d "✦ Transform & reconcile declared layers (default: all)"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "Show drift across Portage, /etc, services, eselect, and @world"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "✧ Inspect drift across Portage, /etc, services, eselect & @world"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff     -d "Show unified diff against /etc/portage and/or /etc"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a pull     -d "Pull zz-autounmask inboxes into repo"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a backup   -d "Archive /etc/portage and world to /root/"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a gather   -d "✦ Gather zz-autounmask fragments from /etc/portage into repo"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seal     -d "✦ Seal /etc/portage and world into a backup archive"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a crossdev -d "Provision or preview declared crossdev toolchains"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a check    -d "Run emerge pretend @world and eix-test-obsolete"
 

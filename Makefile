@@ -2,7 +2,7 @@ HOST   ?= $(shell hostname)
 BINDIR ?= /usr/local/bin
 CLI    := ./locezos --host $(HOST)
 
-.PHONY: help install status bloom bloom-dry diff backup pull crossdev crossdev-dry check
+.PHONY: help install card status bloom bloom-dry diff gather seal crossdev crossdev-dry check
 
 help:
 	@$(CLI) --help
@@ -10,6 +10,9 @@ help:
 install:
 	@sudo ln -sfn "$(CURDIR)/locezos" "$(BINDIR)/locezos"
 	@echo "Installed $(BINDIR)/locezos -> $(CURDIR)/locezos"
+
+card:
+	@$(CLI) card
 
 status:
 	@$(CLI) status
@@ -23,11 +26,11 @@ bloom-dry:
 diff:
 	@$(CLI) diff
 
-backup:
-	@$(CLI) backup
+gather:
+	@$(CLI) gather
 
-pull:
-	@$(CLI) pull
+seal:
+	@$(CLI) seal
 
 crossdev:
 	@$(CLI) crossdev

@@ -1,38 +1,30 @@
-# gentoo-config
+<div align="center">
 
-Declarative, NixOS-style multi-host Gentoo system configuration powered by native Portage Profile Mixins (`portage-2` + `profile-set` + `profile-repo-deps`) and the zero-dependency `./locezos` Python CLI.
+# ✿ LocezOS ✦
 
-## Architecture
+**Declarative Multi-Host Gentoo Configuration · Native Portage Mixins · Magical CLI**
 
-- `locezos`: zero-dependency Python 3 CLI orchestrating Portage profiles, whitelisted `/etc` files, systemd services, `eselect` defaults, and `crossdev` targets (`Makefile` is a thin wrapper forwarding `make <target>` to `./locezos`).
-- `metadata/layout.conf` & `profiles/repo_name`: turns this Git repository into a native Portage profile repository synced to `/var/db/repos/gentoo-config`.
-- `profiles/mixins/`: cross-architecture, domain-focused composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
-  - `base`: core OS, Gentoo & shell essentials (`sudo`, `fish`, `vim`, `helix`, `tmux`, `git`, `ripgrep`, `fd`, `htop`, `fastfetch`, `eix`, `uv`, `tsshd`)
-  - `tools`: everyday interactive shell & network utilities (`bat`, `eza`, `dust`, `btop`, `jq`, `tree`, `fzf`, `starship`, `atuin`, `zoxide`, `yadm`, `mosh`)
-  - `gentoo-dev`: Gentoo maintenance & overlay tooling (`gentoolkit`, `genlop`, `cpuid2cpuflags`, `smart-live-rebuild`, `pkgdev`, `pkgcheck`, `pycargoebuild`, `mold`)
-  - `dev`: general languages, git helpers & debugging (`rust-bin` USE, `openjdk-bin`, `luarocks`, `git-delta`, `github-cli`, `strace`, `bbe`)
-  - `ai`: AI coding agents & local gateway (`antigravity-cli`, `grok-cli`, `herdr`, `herdr-core`, `magpie-bin`)
-  - `containers`: Docker, QEMU & Kubernetes CLI (`kubectl`, `helm` with `~arm64` keywords)
-  - `embedded`: mobile, serial, device-tree & cross-compilation (`android-tools`, `scrcpy`, `usbmuxd`, `minicom`, `dtc`, `u-boot-tools`, `crossdev`, `distcc`)
-  - `desktop-plasma`: KDE Plasma Wayland, terminals, fonts, browsers, PipeWire & remote desktop
-  - `input`: desktop input methods & UX (Fcitx5 + Rime)
-  - `im`: instant messaging clients (`telegram-desktop-bin`, `tencent-qq`, `wechat`)
-  - `media`: music, video playback & lyrics overlay (`mpv`, `yt-dlp`, `cider`, `qqmusic`, `kotonoha`)
-  - `streaming`: OBS, Sunshine game streaming & `bilihud` danmaku HUD
-  - `gaming`: Steam, Lutris, Gamescope, Minecraft, Proton + 32-bit `abi_x86_32` multilib list
-- `profiles/hosts/<host>/`: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware `CPU_FLAGS_*`/`VIDEO_CARDS`/`INPUT_DEVICES`, host-only packages & masks; inherited packages can be excluded via `-cat/pkg` in `packages`):
-  - `gentoo`: x86_64 workstation (Ryzen 9 9950X3D + RTX 5070 Ti + Radeon 610M + ZFS + XanMod)
-  - `mortis`: ARM64 server/SBC (RK3588 Cortex-A76/A55 + distcc + K8s/network stack)
-- `hosts/`: thin `/etc/portage` overrides, whitelisted public-safe `/etc` files (`hosts/{common,<host>}/etc/`), declared `services` / `user-services` (prefix with `-` to disable conflicting units), `eselect` defaults, and `crossdev.targets`.
+![Gentoo](https://img.shields.io/badge/Gentoo-Portage%20Mixins-ff9ec7?style=flat-square&logo=gentoo&logoColor=white)
+![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20aarch64-c8a2ff?style=flat-square)
+![Python](https://img.shields.io/badge/CLI-Python%203%20Zero--Deps-7fe5c8?style=flat-square&logo=python&logoColor=222)
 
-## Usage
+*May your kernels boot clean & builds stay green* 🌸
+
+</div>
+
+---
+
+## ✦ Quickstart
 
 ```bash
 # Install global `locezos` command (/usr/local/bin/locezos) & fish completions
 make install
 locezos bloom
 
-# Full drift overview (works from any directory)
+# Show your magical host card & active mixins
+locezos card
+
+# Inspect drift across Portage, /etc, services, eselect & @world
 locezos status
 
 # Reconcile everything (or a single layer: portage / etc / services / eselect)
@@ -40,16 +32,47 @@ locezos bloom --dry-run
 locezos bloom
 locezos bloom etc
 
-# Other commands (override host with -H/--host)
-locezos diff [all|portage|etc]
-locezos backup
-locezos pull
-locezos crossdev [--dry-run]
-locezos check
+# Other spells
+locezos diff [all|portage|etc]   # Unified color diff
+locezos gather                   # Gather zz-autounmask fragments into repo
+locezos seal                     # Seal /etc/portage & world backup archive
+locezos crossdev [--dry-run]     # Provision declared cross-toolchains
+locezos check                    # emerge -pvuDN @world + eix-test-obsolete
 ```
 
-## Notes
+---
+
+## ✦ Architecture
+
+- **`locezos`**: zero-dependency Python 3 CLI orchestrating Portage profiles, whitelisted `/etc` configs, systemd system/user services, `eselect` defaults, and `crossdev` targets (`Makefile` is a thin entrypoint).
+- **`metadata/layout.conf` & `profiles/repo_name`**: turns this repository into a native Portage profile repo (`portage-2` + `profile-set` + `profile-repo-deps`) synced to `/var/db/repos/gentoo-config`.
+- **`profiles/mixins/`**: cross-architecture, domain-focused composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
+
+| Mixin | Domain |
+| :--- | :--- |
+| `base` | Core OS, Gentoo & shell essentials (`sudo`, `fish`, `vim`, `helix`, `tmux`, `git`, `ripgrep`, `fd`, `htop`, `eix`, `uv`, `tsshd`) |
+| `tools` | Everyday interactive shell & network utilities (`bat`, `eza`, `dust`, `btop`, `jq`, `fzf`, `starship`, `atuin`, `zoxide`, `yadm`, `mosh`) |
+| `gentoo-dev` | Gentoo maintenance & overlay tooling (`gentoolkit`, `genlop`, `cpuid2cpuflags`, `smart-live-rebuild`, `pkgdev`, `pkgcheck`, `mold`) |
+| `dev` | General languages, git helpers & debugging (`rust-bin` USE, `openjdk-bin`, `luarocks`, `git-delta`, `github-cli`, `strace`, `bbe`) |
+| `ai` | AI coding agents & local gateway (`antigravity-cli`, `grok-cli`, `herdr`, `herdr-core`, `magpie-bin`) |
+| `containers` | Docker, QEMU & Kubernetes CLI (`kubectl`, `helm` with `~arm64` keywords) |
+| `embedded` | Mobile, serial, device-tree & cross-compilation (`android-tools`, `scrcpy`, `usbmuxd`, `minicom`, `dtc`, `u-boot-tools`, `crossdev`, `distcc`) |
+| `desktop-plasma` | KDE Plasma Wayland, terminals, fonts, browsers, PipeWire & remote desktop |
+| `input` | Desktop input methods & UX (Fcitx5 + Rime) |
+| `im` | Instant messaging clients (`telegram-desktop-bin`, `tencent-qq`, `wechat`) |
+| `media` | Music, video playback & lyrics overlay (`mpv`, `yt-dlp`, `cider`, `qqmusic`, `kotonoha`) |
+| `streaming` | OBS, Sunshine game streaming & `bilihud` danmaku HUD |
+| `gaming` | Steam, Lutris, Gamescope, Minecraft, Proton + 32-bit `abi_x86_32` multilib list |
+
+- **`profiles/hosts/<host>/`**: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware flags, host-only packages/masks; inherited packages can be excluded via `-cat/pkg`):
+  - **`gentoo`**: x86_64 workstation (Ryzen 9 9950X3D + RTX 5070 Ti + Radeon 610M + ZFS + XanMod)
+  - **`mortis`**: ARM64 server/SBC (RK3588 Cortex-A76/A55 + distcc + K8s/network stack)
+- **`hosts/`**: thin `/etc/portage` overrides, whitelisted public-safe `/etc` configs (`hosts/{common,<host>}/etc/`, including `pinentry-auto` GUI/TTY routing, `motd`, and fish completions), declared `services` / `user-services` (prefix with `-` to disable conflicting units), `eselect` defaults, and `crossdev.targets`.
+
+---
+
+## ✦ Notes
 
 - Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `binrepos.conf/`, `env/clang.conf`) are never overwritten or deleted by `locezos bloom portage`.
 - `locezos bloom etc` installs whitelisted files individually with preserved executable bits (`0755`/`0644`) and never deletes unmanaged `/etc` files.
-- When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `locezos pull && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.
+- When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `locezos gather && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.
