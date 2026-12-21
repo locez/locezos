@@ -1,0 +1,176 @@
+"""Portage profile repository, /etc/portage sync, and @profile/@world inspection."""
+
+from __future__ import annotations
+
+import filecmp
+import os
+import shutil
+from pathlib import Path
+
+from . import config, system, ui
+
+
+def rsync_excludes() -> list[str]:
+    args: list[str] = []
+    for pat in config.PORTAGE_EXCLUDES:
+        args.extend(["--exclude", pat])
+    return args
+
+
+def rsync_preview(args: list[str]) -> list[str]:
+    cp = system.run(["rsync", "-rci", "--dry-run", *args], check=False, capture=True)
+    if cp.returncode != 0:
+        return [f"(rsync exit {cp.returncode}: {cp.stderr.strip()})"]
+    return [line for line in cp.stdout.splitlines() if line.strip()]
+
+
+def repos_conf_srcs(common: Path, host_dir: Path) -> list[str]:
+    srcs: list[str] = []
+    if (host_dir / "repos.conf").is_dir():
+        srcs.append(f"{host_dir / 'repos.conf'}/")
+    srcs.append(f"{common / 'repos.conf'}/")
+    return srcs
+
+
+def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
+    changes: list[str] = []
+
+    if not config.REPO_DST.is_dir():
+        changes.append(f"[NEW]    {config.REPO_DST}/ (profile repository)")
+    else:
+        for line in rsync_preview(["--delete", str(config.REPO_ROOT / "metadata"), str(config.REPO_ROOT / "profiles"), f"{config.REPO_DST}/"]):
+            changes.append(f"repo:    {line}")
+
+    want_profile = f"../../{config.REPO_DST.relative_to('/')}/profiles/hosts/{host}"
+    cur_profile = os.readlink(config.PORTAGE_DST / "make.profile") if (config.PORTAGE_DST / "make.profile").is_symlink() else "none"
+    if cur_profile != want_profile:
+        changes.append(f"profile: {cur_profile} -> {want_profile}")
+
+    for line in rsync_preview(["--delete", *repos_conf_srcs(common, host_dir), f"{config.PORTAGE_DST / 'repos.conf'}/"]):
+        changes.append(f"repos:   {line}")
+
+    for fn in config.PORTAGE_FILES:
+        src = host_dir / fn
+        if src.is_file():
+            for line in rsync_preview([str(src), str(config.PORTAGE_DST / fn)]):
+                changes.append(f"portage: {line}")
+
+    for d in config.PORTAGE_DIRS:
+        src_dir = host_dir / d
+        if src_dir.is_dir():
+            dst_dir = config.PORTAGE_DST / d
+            if not dst_dir.is_dir():
+                changes.append(f"[NEW]    {dst_dir}/")
+            else:
+                for line in rsync_preview(["--delete", *rsync_excludes(), f"{src_dir}/", f"{dst_dir}/"]):
+                    changes.append(f"{d}: {line}")
+
+    if (host_dir / "binrepos.conf").is_dir() and not (config.PORTAGE_DST / "gnupg").is_dir():
+        changes.append(f"[INIT]   {config.PORTAGE_DST / 'gnupg'} (run 'getuto' for signed binpkgs)")
+
+    return changes
+
+
+def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> bool:
+    ui.heading(f"Portage ({'preview, ' if dry_run else ''}host={host})")
+    changes = portage_drift(host, common, host_dir)
+    if not changes:
+        ui.ok("Portage profile & /etc/portage are already in bloom")
+        return False
+    if dry_run:
+        for ch in changes:
+            ui.warn(ch)
+        return True
+
+    system.run(["mkdir", "-p", str(config.REPO_DST)], sudo=True)
+    system.run([
+        "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
+        str(config.REPO_ROOT / "metadata"), str(config.REPO_ROOT / "profiles"), f"{config.REPO_DST}/",
+    ], sudo=True)
+
+    system.run(["mkdir", "-p", str(config.PORTAGE_DST / "repos.conf")], sudo=True)
+    system.run([
+        "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
+        *repos_conf_srcs(common, host_dir), f"{config.PORTAGE_DST / 'repos.conf'}/",
+    ], sudo=True)
+
+    want_profile = f"../../{config.REPO_DST.relative_to('/')}/profiles/hosts/{host}"
+    system.run(["ln", "-sfn", want_profile, str(config.PORTAGE_DST / "make.profile")], sudo=True)
+
+    for fn in config.PORTAGE_FILES:
+        src = host_dir / fn
+        if src.is_file():
+            system.run([
+                "rsync", "-rpci", "--chown=root:root", "--chmod=F644",
+                str(src), str(config.PORTAGE_DST / fn),
+            ], sudo=True)
+
+    for d in config.PORTAGE_DIRS:
+        src_dir = host_dir / d
+        if src_dir.is_dir():
+            dst_dir = config.PORTAGE_DST / d
+            system.run(["mkdir", "-p", str(dst_dir)], sudo=True)
+            system.run([
+                "rsync", "-rpci", "--delete", *rsync_excludes(),
+                "--chown=root:root", "--chmod=D755,F644",
+                f"{src_dir}/", f"{dst_dir}/",
+            ], sudo=True)
+
+    if (host_dir / "binrepos.conf").is_dir() and not (config.PORTAGE_DST / "gnupg").is_dir():
+        if shutil.which("getuto"):
+            ui.info("Initializing /etc/portage/gnupg via getuto for signed binpkgs")
+            system.run(["getuto"], sudo=True)
+        else:
+            ui.warn("getuto not found; install app-portage/getuto and run 'sudo getuto' for signed binpkgs")
+
+    ui.ok(f"Synced Portage config for host={host}")
+    return True
+
+
+def load_profile_and_world() -> tuple[set[str] | None, set[str], list[str]]:
+    world = set(system.read_entries(config.WORLD_FILE)) if config.WORLD_FILE.is_file() else set()
+    try:
+        import portage
+        from portage._sets import load_default_config
+
+        settings = portage.config()
+        trees = portage.create_trees()
+        atoms = load_default_config(settings, trees["/"]).getSetAtoms("profile")
+        vardb = trees["/"]["vartree"].dbapi
+        prof = {str(a) for a in atoms}
+        missing = sorted(str(a) for a in atoms if not vardb.match(a))
+        return prof, world, missing
+    except Exception:
+        return None, world, []
+
+
+def autounmask_drift(host_dir: Path) -> list[str]:
+    drifted: list[str] = []
+    for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
+        live = config.PORTAGE_DST / rel
+        repo = host_dir / rel
+        if live.is_file() and (not repo.is_file() or not filecmp.cmp(live, repo, shallow=False)):
+            drifted.append(rel)
+    return drifted
+
+
+def check_world_drift() -> None:
+    ui.heading("@profile vs /var/lib/portage/world")
+    if not config.WORLD_FILE.is_file():
+        ui.info(f"{config.WORLD_FILE} not found")
+        return
+    prof, world, missing = load_profile_and_world()
+    if prof is None:
+        ui.info("Skipped @profile check (Portage API unavailable)")
+        return
+
+    cross = sorted(p for p in world if p.startswith("cross-"))
+    overlap = sorted(world & prof)
+    adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
+    ui.ok(f"@profile declares {len(prof)} packages; world has {len(world)} entries ({len(cross)} crossdev)")
+    if missing:
+        ui.warn(f"{len(missing)} @profile package(s) not yet installed: {', '.join(missing[:8])}{' ...' if len(missing) > 8 else ''} (run '{config.PROG} weave')")
+    if overlap:
+        ui.warn(f"{len(overlap)} world entries already covered by @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''} (run '{config.PROG} prune')")
+    if adhoc:
+        ui.info(f"{len(adhoc)} ad-hoc world package(s) not in mixins: {', '.join(adhoc)}")

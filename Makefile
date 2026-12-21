@@ -4,10 +4,13 @@ BINDIR ?= /usr/local/bin
 SUDO   := $(shell [ $$(id -u) -eq 0 ] || echo sudo)
 CLI    := ./locezos --host $(HOST)
 
-.PHONY: help install card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check
+.PHONY: help install test card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check
 
 help:
 	@$(CLI) --help
+
+test:
+	@python3 -m unittest discover -s tests -v
 
 install:
 	@$(SUDO) ln -sfn "$(CURDIR)/locezos" "$(BINDIR)/$(NAME)"

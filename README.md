@@ -76,7 +76,7 @@ locezos check                              # emerge -pvuDN @world + eix-test-obs
 
 ## ✦ Architecture
 
-- **`locezos`**: zero-dependency Python 3 CLI orchestrating Portage profiles, whitelisted `/etc` configs, systemd system/user services, `eselect` defaults, tracked kernel `.config`, and `crossdev` targets (`Makefile` is a thin entrypoint).
+- **`locezos` + `locezos_lib/`**: zero-dependency Python 3 CLI package orchestrating Portage profiles, whitelisted `/etc` configs, systemd system/user services, `eselect` defaults, tracked kernel `.config`, `crossdev` targets, host scaffolding (`init`), and remote SSH deployment (`deploy`) (`Makefile` is a thin entrypoint).
 - **`metadata/layout.conf` & `profiles/repo_name`**: turns this repository into a native Portage profile repo (`portage-2` + `profile-set` + `profile-repo-deps`) synced to `/var/db/repos/locezos`.
 - **`profiles/mixins/`**: cross-architecture, domain-focused composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
 

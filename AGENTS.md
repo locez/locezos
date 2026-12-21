@@ -1,6 +1,6 @@
 # AGENTS.md — LocezOS Declarative Gentoo Playbook
 
-This repository (`locez/locezos`, **public**) declaratively manages multi-host Gentoo systems (`gentoo` x86_64 desktop, `mortis` aarch64 server) using native Portage Profile Mixins and the zero-dependency Python 3 CLI `./locezos`.
+This repository (`locez/locezos`, **public**) declaratively manages multi-host Gentoo systems (`gentoo` x86_64 desktop, `mortis` aarch64 server) using native Portage Profile Mixins and the zero-dependency Python 3 CLI (`./locezos` + `locezos_lib/`).
 
 ## Public Repository Privacy Rule
 - **NEVER** commit secrets, credentials, private keys, tokens, LAN IPs, MAC addresses, or disk UUIDs.
@@ -44,4 +44,4 @@ This repository (`locez/locezos`, **public**) declaratively manages multi-host G
    - Capture live updates back into the repo: `locezos gather [all|portage|kernel]` (`--running` reads `/proc/config.gz`).
    - `locezos bloom` never overwrites an existing modified `/usr/src/linux/.config` (only auto-seeds when missing); explicit `locezos bloom kernel` deploys it.
 6. **Before committing**:
-   - Verify syntax (`python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("locezos").read_text())'` and `fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.
+   - Run unit tests (`make test`) and syntax-check Fish completions (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.
