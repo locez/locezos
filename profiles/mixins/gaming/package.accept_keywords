@@ -4,3 +4,4 @@ games-util/game-device-udev-rules ~amd64
 games-util/lutris ~amd64
 games-util/steam-launcher ~amd64
 gui-wm/gamescope ~amd64
+media-libs/libdisplay-info ~amd64
