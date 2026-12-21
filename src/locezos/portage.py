@@ -1,8 +1,9 @@
-"""Portage profile repository sync, /etc/portage planning/apply, and @profile/@world checks."""
+"""Portage profile repository sync, zero-fork planning, apply, and @profile/@world checks."""
 
 from __future__ import annotations
 
 import filecmp
+import fnmatch
 import os
 import shutil
 from pathlib import Path
@@ -20,11 +21,77 @@ def _exclude_args(patterns: tuple[str, ...]) -> list[str]:
     return args
 
 
-def rsync_preview(args: list[str]) -> list[str]:
-    cp = system.run(["rsync", "-rci", "--dry-run", *args], check=False, capture=True)
-    if cp.returncode != 0:
-        return [f"(rsync exit {cp.returncode}: {cp.stderr.strip()})"]
-    return [line for line in cp.stdout.splitlines() if line.strip()]
+def _is_excluded(rel: Path, excludes: tuple[str, ...]) -> bool:
+    for pat in excludes:
+        if pat.endswith("/"):
+            if pat[:-1] in rel.parts:
+                return True
+        elif fnmatch.fnmatch(rel.name, pat) or fnmatch.fnmatch(rel.as_posix(), pat):
+            return True
+    return False
+
+
+def _plan_file_sync(label: str, src: Path, dst: Path) -> list[str]:
+    if not dst.is_file():
+        return [f"{label}: [NEW]    {src.name}"]
+    try:
+        if not filecmp.cmp(src, dst, shallow=False):
+            return [f"{label}: [UPDATE] {src.name}"]
+    except OSError:
+        return [f"{label}: [CHECK]  {src.name}"]
+    return []
+
+
+def _plan_dir_sync(
+    label: str,
+    srcs: list[Path],
+    dst: Path,
+    *,
+    excludes: tuple[str, ...] = (),
+    prefix_name: bool = False,
+) -> list[str]:
+    """Pure-Python equivalent of `rsync -rci --delete --dry-run` (zero subprocess forks)."""
+    if not dst.is_dir():
+        return [f"[NEW]    {dst}/"]
+
+    wanted: dict[Path, Path] = {}
+    for src_root in srcs:
+        if not src_root.is_dir():
+            continue
+        for f in sorted(src_root.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(src_root)
+            if prefix_name:
+                rel = Path(src_root.name) / rel
+            if _is_excluded(rel, excludes):
+                continue
+            wanted.setdefault(rel, f)
+
+    existing: dict[Path, Path] = {}
+    for f in sorted(dst.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(dst)
+        if _is_excluded(rel, excludes):
+            continue
+        existing[rel] = f
+
+    changes: list[str] = []
+    for rel in sorted(existing.keys() - wanted.keys()):
+        changes.append(f"{label}: [DELETE] {rel.as_posix()}")
+    for rel in sorted(wanted.keys()):
+        src_f = wanted[rel]
+        dst_f = existing.get(rel)
+        if dst_f is None:
+            changes.append(f"{label}: [NEW]    {rel.as_posix()}")
+        else:
+            try:
+                if not filecmp.cmp(src_f, dst_f, shallow=False):
+                    changes.append(f"{label}: [UPDATE] {rel.as_posix()}")
+            except OSError:
+                changes.append(f"{label}: [CHECK]  {rel.as_posix()}")
+    return changes
 
 
 def managed_repos(ctx: Context) -> list[tuple[str, Path, Path]]:
@@ -34,37 +101,36 @@ def managed_repos(ctx: Context) -> list[tuple[str, Path, Path]]:
     return repos
 
 
-def repos_conf_srcs(spec: HostSpec) -> list[str]:
-    """Return rsync source dirs in highest-to-lowest priority (host > garden common > mixins > framework common)."""
+def repos_conf_dirs(spec: HostSpec) -> list[Path]:
+    """Return repos.conf source dirs in highest-to-lowest priority (host > garden common > mixins > framework common)."""
     ordered_bases: list[Path] = [spec.host_dir]
     if len(spec.common_dirs) > 1:
         ordered_bases.extend(reversed(spec.common_dirs[1:]))
     ordered_bases.extend(reversed(spec.active_mixins))
     if spec.common_dirs:
         ordered_bases.append(spec.common_dirs[0])
+    return [base / "repos.conf" for base in ordered_bases if (base / "repos.conf").is_dir()]
 
-    srcs: list[str] = []
-    for base in ordered_bases:
-        rc = base / "repos.conf"
-        if rc.is_dir():
-            srcs.append(f"{rc}/")
-    return srcs
+
+def repos_conf_srcs(spec: HostSpec) -> list[str]:
+    return [f"{d}/" for d in repos_conf_dirs(spec)]
 
 
 def plan_portage(ctx: Context, spec: HostSpec) -> list[str]:
-    """Pure drift inspection returning a list of pending Portage change lines."""
+    """Pure, zero-fork drift inspection returning pending Portage change lines."""
     changes: list[str] = []
-    repo_excl = _exclude_args(PROFILE_REPO_EXCLUDES)
 
     for label, repo_src, repo_dst in managed_repos(ctx):
         if not repo_dst.is_dir():
             changes.append(f"[NEW]    {repo_dst}/ (profile repository)")
         else:
-            for line in rsync_preview([
-                "--delete", *repo_excl,
-                str(repo_src / "metadata"), str(repo_src / "profiles"), f"{repo_dst}/",
-            ]):
-                changes.append(f"{label}: {line}")
+            changes.extend(_plan_dir_sync(
+                label,
+                [repo_src / "metadata", repo_src / "profiles"],
+                repo_dst,
+                excludes=PROFILE_REPO_EXCLUDES,
+                prefix_name=True,
+            ))
 
     prof_repo_dst = ctx.garden_repo_dst
     want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{spec.host}"
@@ -73,25 +139,17 @@ def plan_portage(ctx: Context, spec: HostSpec) -> list[str]:
     if cur_profile != want_profile:
         changes.append(f"profile: {cur_profile} -> {want_profile}")
 
-    for line in rsync_preview(["--delete", *repos_conf_srcs(spec), f"{ctx.portage_dst / 'repos.conf'}/"]):
-        changes.append(f"repos:   {line}")
+    changes.extend(_plan_dir_sync("repos", repos_conf_dirs(spec), ctx.portage_dst / "repos.conf"))
 
     for fn in config.PORTAGE_FILES:
         src = spec.host_dir / fn
         if src.is_file():
-            for line in rsync_preview([str(src), str(ctx.portage_dst / fn)]):
-                changes.append(f"portage: {line}")
+            changes.extend(_plan_file_sync("portage", src, ctx.portage_dst / fn))
 
-    dir_excl = _exclude_args(config.PORTAGE_EXCLUDES)
     for d in config.PORTAGE_DIRS:
         src_dir = spec.host_dir / d
         if src_dir.is_dir():
-            dst_dir = ctx.portage_dst / d
-            if not dst_dir.is_dir():
-                changes.append(f"[NEW]    {dst_dir}/")
-            else:
-                for line in rsync_preview(["--delete", *dir_excl, f"{src_dir}/", f"{dst_dir}/"]):
-                    changes.append(f"{d}: {line}")
+            changes.extend(_plan_dir_sync(d, [src_dir], ctx.portage_dst / d, excludes=config.PORTAGE_EXCLUDES))
 
     if (spec.host_dir / "binrepos.conf").is_dir() and not (ctx.portage_dst / "gnupg").is_dir():
         changes.append(f"[INIT]   {ctx.portage_dst / 'gnupg'} (run 'getuto' for signed binpkgs)")

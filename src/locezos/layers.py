@@ -1,10 +1,12 @@
-"""Unified Layer protocol and pure inspect/apply implementations for system layers."""
+"""Unified Layer protocol, pure inspect/plan helpers, batched systemd checks, and /etc reload hooks."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import filecmp
 import gzip
 from pathlib import Path
+import shutil
 from typing import Protocol
 
 from . import portage, system, ui
@@ -18,8 +20,19 @@ class Layer(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class ReloadHook:
+    name: str
+    label: str
+    apply_cmd: tuple[str, ...]
+    validate_cmd: tuple[str, ...] | None = None
+    require_bin: str | None = None
+    require_active_unit: str | None = None
+    require_enabled_or_active_unit: str | None = None
+
+
 # ---------------------------------------------------------------------------
-# Pure inspection functions (no stdout, no side effects)
+# Pure inspection & planning functions (no stdout, no side effects)
 # ---------------------------------------------------------------------------
 
 def plan_etc(spec: HostSpec, etc_root: Path = Path("/etc")) -> list[EtcChange]:
@@ -34,29 +47,140 @@ def plan_etc(spec: HostSpec, etc_root: Path = Path("/etc")) -> list[EtcChange]:
     return diffs
 
 
-def systemd_state(unit: str, user: bool) -> str:
-    cmd = ["systemctl", "--user", "is-enabled", unit] if user else ["systemctl", "is-enabled", unit]
-    cp = system.run(cmd, check=False, capture=True)
-    return cp.stdout.strip() or "not-found"
+def plan_etc_hooks(changed_rels: list[Path]) -> list[ReloadHook]:
+    """Derive safe, ordered post-install reload hooks from changed /etc relative paths."""
+    hooks: list[ReloadHook] = []
+    seen: set[str] = set()
+
+    def _add(hook: ReloadHook) -> None:
+        if hook.name not in seen:
+            seen.add(hook.name)
+            hooks.append(hook)
+
+    has_systemd = any(
+        len(r.parts) >= 2 and r.parts[0] == "systemd" and r.parts[1] in ("system", "system.conf.d")
+        for r in changed_rels
+    )
+    if has_systemd:
+        _add(ReloadHook(
+            name="systemd-reload",
+            label="systemctl daemon-reload",
+            apply_cmd=("systemctl", "daemon-reload"),
+            require_bin="systemctl",
+        ))
+
+    if any(r == Path("sysctl.conf") or (r.parts and r.parts[0] == "sysctl.d") for r in changed_rels):
+        _add(ReloadHook(
+            name="sysctl",
+            label="sysctl --system",
+            apply_cmd=("sysctl", "--system"),
+            require_bin="sysctl",
+        ))
+
+    if any(len(r.parts) >= 2 and r.parts[:2] == ("udev", "rules.d") for r in changed_rels):
+        _add(ReloadHook(
+            name="udev",
+            label="udevadm control --reload-rules",
+            apply_cmd=("udevadm", "control", "--reload-rules"),
+            require_bin="udevadm",
+        ))
+
+    if any(r == Path("locale.gen") for r in changed_rels):
+        _add(ReloadHook(
+            name="locale-gen",
+            label="locale-gen",
+            apply_cmd=("locale-gen",),
+            require_bin="locale-gen",
+        ))
+
+    if any(r == Path("ssh/sshd_config") or (len(r.parts) >= 2 and r.parts[:2] == ("ssh", "sshd_config.d")) for r in changed_rels):
+        _add(ReloadHook(
+            name="sshd",
+            label="sshd -t && systemctl reload sshd.service",
+            validate_cmd=("sshd", "-t"),
+            apply_cmd=("systemctl", "reload", "sshd.service"),
+            require_bin="sshd",
+            require_active_unit="sshd.service",
+        ))
+
+    if any(r == Path("nftables.conf") or (r.parts and r.parts[0] == "nftables.d") for r in changed_rels):
+        _add(ReloadHook(
+            name="nftables",
+            label="nft -c -f /etc/nftables.conf && systemctl restart nftables-load.service",
+            validate_cmd=("nft", "-c", "-f", "/etc/nftables.conf"),
+            apply_cmd=("systemctl", "restart", "nftables-load.service"),
+            require_bin="nft",
+            require_enabled_or_active_unit="nftables-load.service",
+        ))
+
+    if any(r.parts and r.parts[0] == "fail2ban" for r in changed_rels):
+        _add(ReloadHook(
+            name="fail2ban",
+            label="systemctl reload-or-restart fail2ban.service",
+            apply_cmd=("systemctl", "reload-or-restart", "fail2ban.service"),
+            require_bin="systemctl",
+            require_active_unit="fail2ban.service",
+        ))
+
+    return hooks
 
 
-def systemd_failed(unit: str, user: bool) -> bool:
-    cmd = ["systemctl", "--user", "is-failed", unit] if user else ["systemctl", "is-failed", unit]
+def _parse_systemctl_show(output: str, units: list[str]) -> dict[str, tuple[str, bool, bool]]:
+    """Parse `systemctl show --property=LoadState,UnitFileState,ActiveState` output.
+
+    Returns {unit: (unit_file_state_or_not_found, is_active, is_failed)}.
+    """
+    blocks = [b for b in output.strip().split("\n\n") if b.strip()]
+    result: dict[str, tuple[str, bool, bool]] = {}
+    for unit, block in zip(units, blocks):
+        props: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        load_state = props.get("LoadState", "not-found")
+        ufs = props.get("UnitFileState", "")
+        active_state = props.get("ActiveState", "")
+        state = "not-found" if (load_state == "not-found" or not ufs) else ufs
+        result[unit] = (state, active_state == "active", active_state == "failed")
+    for unit in units:
+        result.setdefault(unit, ("not-found", False, False))
+    return result
+
+
+def batch_systemd_query(units: list[str], *, user: bool) -> dict[str, tuple[str, bool, bool]]:
+    """Query unit file state and runtime status for all units in a single systemctl invocation."""
+    if not units:
+        return {}
+    cmd = [
+        "systemctl",
+        *(["--user"] if user else []),
+        "show",
+        "--no-pager",
+        "--property=LoadState,UnitFileState,ActiveState",
+        *units,
+    ]
     cp = system.run(cmd, check=False, capture=True)
-    return cp.stdout.strip() == "failed"
+    if cp.returncode != 0 or not cp.stdout.strip():
+        return {u: ("not-found", False, False) for u in units}
+    return _parse_systemctl_show(cp.stdout, units)
 
 
 def inspect_services(spec: HostSpec) -> list[ServiceStatus]:
     rows: list[ServiceStatus] = []
     for filename, is_user in (("services", False), ("user-services", True)):
-        for unit, want_disable in system.collect_service_entries(spec, filename):
-            state = systemd_state(unit, is_user)
+        entries = system.collect_service_entries(spec, filename)
+        if not entries:
+            continue
+        queried = batch_systemd_query([unit for unit, _ in entries], user=is_user)
+        for unit, want_disable in entries:
+            state, _, runtime_failed = queried[unit]
             if want_disable:
                 is_ok = state not in ("enabled", "enabled-runtime")
                 is_failed = False
             else:
                 is_ok = state in ("enabled", "enabled-runtime", "static")
-                is_failed = systemd_failed(unit, is_user) if is_ok else False
+                is_failed = runtime_failed if is_ok else False
             rows.append(ServiceStatus(unit, is_user, want_disable, state, is_ok, is_failed))
     return rows
 
@@ -101,6 +225,44 @@ def inspect_kernel(ctx: Context, spec: HostSpec) -> KernelStatus:
     return KernelStatus(state, live_src, live_text, repo_text)
 
 
+def run_etc_hooks(hooks: list[ReloadHook]) -> None:
+    if not hooks:
+        return
+    need_units = sorted({
+        u
+        for h in hooks
+        for u in (h.require_active_unit, h.require_enabled_or_active_unit)
+        if u
+    })
+    unit_info = batch_systemd_query(need_units, user=False) if need_units else {}
+
+    for hook in hooks:
+        if hook.require_bin and not shutil.which(hook.require_bin):
+            ui.info(f"Skipped hook '{hook.name}' ({hook.require_bin} not installed yet)")
+            continue
+        if hook.require_active_unit:
+            _, is_active, _ = unit_info.get(hook.require_active_unit, ("not-found", False, False))
+            if not is_active:
+                ui.info(f"Skipped hook '{hook.name}' ({hook.require_active_unit} not active)")
+                continue
+        if hook.require_enabled_or_active_unit:
+            ufs, is_active, _ = unit_info.get(hook.require_enabled_or_active_unit, ("not-found", False, False))
+            if not is_active and ufs not in ("enabled", "enabled-runtime"):
+                ui.info(f"Skipped hook '{hook.name}' ({hook.require_enabled_or_active_unit} not enabled)")
+                continue
+
+        if hook.validate_cmd:
+            vcp = system.run(list(hook.validate_cmd), sudo=True, check=False, capture=True)
+            if vcp.returncode != 0:
+                detail = (vcp.stderr or vcp.stdout).strip().splitlines()[:2]
+                ui.fail(f"Validation failed for '{hook.name}' — skipped reload: {' | '.join(detail)}")
+                continue
+
+        ui.info(f"Running hook: {hook.label}")
+        system.run(list(hook.apply_cmd), sudo=True)
+        ui.ok(f"Applied hook '{hook.name}'")
+
+
 # ---------------------------------------------------------------------------
 # Pluggable Layer implementations
 # ---------------------------------------------------------------------------
@@ -122,6 +284,9 @@ class EtcLayer:
             ui.ok("All managed /etc files are already in bloom")
             return False
 
+        changed_rels = [ch.dst.relative_to(Path("/etc")) for ch in diffs]
+        hooks = plan_etc_hooks(changed_rels)
+
         for ch in diffs:
             rel_src = ctx.rel_display(ch.src)
             if dry_run:
@@ -133,8 +298,12 @@ class EtcLayer:
                     sudo=True,
                 )
 
-        if not dry_run:
-            ui.ok("Applied managed /etc files (reload systemd/sysctl/udev if needed)")
+        if dry_run:
+            for hook in hooks:
+                ui.info(f"[HOOK] {hook.label}")
+        else:
+            run_etc_hooks(hooks)
+            ui.ok("Applied managed /etc files")
         return True
 
 

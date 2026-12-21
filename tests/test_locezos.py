@@ -410,6 +410,81 @@ class TestKernelAndLayers(unittest.TestCase):
         with mock.patch("shutil.which", return_value="/usr/bin/cpuid2cpuflags"), mock.patch.object(system, "run", return_value=cp_plain):
             self.assertEqual(system.detect_cpu_flags(True), 'CPU_FLAGS_ARM="neon sha1"')
 
+    def test_plan_etc_hooks_ordering_and_validation_guard(self) -> None:
+        hooks = layers.plan_etc_hooks([
+            Path("nftables.conf"),
+            Path("sysctl.d/99-bbr.conf"),
+            Path("systemd/system/nftables-load.service.d/10-etc-conf.conf"),
+            Path("ssh/sshd_config.d/90-locezos-hardening.conf"),
+            Path("fail2ban/jail.d/10-sshd.local"),
+            Path("udev/rules.d/99-test.rules"),
+            Path("locale.gen"),
+            Path("motd"),
+        ])
+        names = [h.name for h in hooks]
+        self.assertEqual(names[0], "systemd-reload")
+        self.assertEqual(names, ["systemd-reload", "sysctl", "udev", "locale-gen", "sshd", "nftables", "fail2ban"])
+        self.assertEqual(layers.plan_etc_hooks([Path("motd"), Path("fish/conf.d/60-locezos-shell.fish")]), [])
+
+        # Validation failure must block reload command
+        sshd_hook = next(h for h in hooks if h.name == "sshd")
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw: object) -> mock.Mock:
+            calls.append(cmd)
+            return mock.Mock(returncode=1, stdout="", stderr="bad sshd_config")
+
+        buf = io.StringIO()
+        with (
+            mock.patch("shutil.which", return_value="/usr/sbin/sshd"),
+            mock.patch.object(layers, "batch_systemd_query", return_value={"sshd.service": ("enabled", True, False)}),
+            mock.patch.object(system, "run", side_effect=fake_run),
+            contextlib.redirect_stdout(buf),
+        ):
+            layers.run_etc_hooks([sshd_hook])
+        self.assertEqual(calls, [["sshd", "-t"]])
+        self.assertIn("Validation failed", buf.getvalue())
+
+    def test_parse_systemctl_show_batch(self) -> None:
+        sample = (
+            "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n\n"
+            "LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n\n"
+            "LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n\n"
+            "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n"
+        )
+        parsed = layers._parse_systemctl_show(
+            sample,
+            ["sshd.service", "fail2ban.service", "systemd-networkd.service", "missing.service"],
+        )
+        self.assertEqual(parsed["sshd.service"], ("enabled", True, False))
+        self.assertEqual(parsed["fail2ban.service"], ("enabled", False, True))
+        self.assertEqual(parsed["systemd-networkd.service"], ("disabled", False, False))
+        self.assertEqual(parsed["missing.service"], ("not-found", False, False))
+
+    def test_zero_fork_plan_dir_sync_priority_and_excludes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_hi = base / "hi"
+            src_lo = base / "lo"
+            dst = base / "dst"
+            for d in (src_hi, src_lo, dst):
+                d.mkdir()
+            (src_hi / "a.conf").write_text("hi\n", encoding="utf-8")
+            (src_lo / "a.conf").write_text("lo\n", encoding="utf-8")
+            (src_lo / "b.conf").write_text("same\n", encoding="utf-8")
+            (src_lo / "etc").mkdir()
+            (src_lo / "etc" / "ignored.conf").write_text("x\n", encoding="utf-8")
+
+            (dst / "a.conf").write_text("old\n", encoding="utf-8")
+            (dst / "b.conf").write_text("same\n", encoding="utf-8")
+            (dst / "stale.conf").write_text("bye\n", encoding="utf-8")
+            (dst / "cross-aarch64").write_text("keep\n", encoding="utf-8")
+
+            changes = portage._plan_dir_sync(
+                "repos", [src_hi, src_lo], dst, excludes=("etc/", "cross-*"),
+            )
+            self.assertEqual(changes, ["repos: [DELETE] stale.conf", "repos: [UPDATE] a.conf"])
+
     def test_parser_all_subcommands(self) -> None:
         parser = cli.build_parser()
         cases = [
