@@ -28,20 +28,24 @@ Declarative, NixOS-style multi-host Gentoo system configuration powered by nativ
 ## Usage
 
 ```bash
-# Full drift overview (Portage, /etc, services, eselect, @profile vs world)
-./locezos status               # or: make status
+# Install global `locezos` command (/usr/local/bin/locezos) & fish completions
+make install
+locezos apply etc
+
+# Full drift overview (works from any directory)
+locezos status
 
 # Reconcile everything in one shot
-./locezos bloom --dry-run      # or: make bloom-dry (no sudo)
-./locezos bloom                # or: make bloom
+locezos bloom --dry-run
+locezos bloom
 
-# Scoped operations (override host with -H/--host or HOST=...)
-./locezos diff [all|portage|etc]
-./locezos apply [all|portage|etc|services|eselect] [--dry-run]
-./locezos backup
-./locezos pull
-./locezos crossdev [--dry-run]
-./locezos check
+# Scoped operations (override host with -H/--host)
+locezos diff [all|portage|etc]
+locezos apply [all|portage|etc|services|eselect] [--dry-run]
+locezos backup
+locezos pull
+locezos crossdev [--dry-run]
+locezos check
 ```
 
 ## Notes

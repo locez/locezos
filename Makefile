@@ -1,13 +1,18 @@
-HOST ?= $(shell hostname)
-CLI  := ./locezos --host $(HOST)
+HOST   ?= $(shell hostname)
+BINDIR ?= /usr/local/bin
+CLI    := ./locezos --host $(HOST)
 
-.PHONY: help status bloom bloom-dry diff diff-etc \
+.PHONY: help install status bloom bloom-dry diff diff-etc \
 	apply apply-dry apply-all apply-etc apply-etc-dry \
 	check-services apply-services check-eselect apply-eselect \
 	crossdev crossdev-dry backup pull check
 
 help:
 	@$(CLI) --help
+
+install:
+	@sudo ln -sfn "$(CURDIR)/locezos" "$(BINDIR)/locezos"
+	@echo "Installed $(BINDIR)/locezos -> $(CURDIR)/locezos"
 
 status:
 	@$(CLI) status
