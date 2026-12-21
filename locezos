@@ -1091,6 +1091,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         desc_path.write_text(f"{desc_text}{sep}{arch:<7} hosts/{name:<15} exp\n", encoding="utf-8")
 
     # 2. hosts/<name>/
+    emerge_jobs = max(2, min(jobs, 4))
     make_conf_lines = [
         f"# Compiler & Parallelism ({name} · {arch_label})",
         f'COMMON_FLAGS="{common_flags}"',
@@ -1100,7 +1101,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         'FFLAGS="${COMMON_FLAGS}"',
         "",
         f'MAKEOPTS="-j{jobs} -l{jobs}"',
-        'EMERGE_DEFAULT_OPTS="--ask --verbose"',
+        f'EMERGE_DEFAULT_OPTS="--jobs {emerge_jobs} --load-average={jobs} --ask --verbose"',
         "",
         "# Mirrors & License",
         'ACCEPT_LICENSE="*"',
