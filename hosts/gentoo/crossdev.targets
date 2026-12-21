@@ -1,0 +1,3 @@
+# Declared crossdev toolchains for host 'gentoo' (provisioned via `make crossdev`)
+# Each non-comment line is passed as arguments to `crossdev`.
+--stable --ov-output /var/db/repos/crossdev --target aarch64-unknown-linux-gnu

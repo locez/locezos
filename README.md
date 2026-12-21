@@ -31,10 +31,13 @@ Declarative, NixOS-style multi-host Gentoo Portage configuration using native Po
 make apply-dry
 make backup
 make apply
+make crossdev-dry   # Optional: preview declared crossdev toolchains
+make crossdev       # Optional: provision/update declared crossdev toolchains
 make check
 ```
 
 ## Notes
 
 - Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `binrepos.conf/`, `env/clang.conf`) are never overwritten or deleted by `make apply`.
+- Cross-compilation toolchains are declared per host in `hosts/<host>/crossdev.targets` and provisioned via `make crossdev` rather than tracking `crossdev`'s generated `/etc/portage/*/cross-*` files.
 - When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `make pull && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.

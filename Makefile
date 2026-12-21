@@ -7,18 +7,20 @@ PROFILE_REL := ../../var/db/repos/gentoo-config/profiles/hosts/$(HOST)
 
 EXCLUDES    := --exclude='cross-*' --exclude='clang.conf'
 
-.PHONY: help check-host diff apply-dry backup apply pull check
+.PHONY: help check-host diff apply-dry backup apply pull check crossdev-dry crossdev
 
 help:
 	@echo "Detected HOST=$(HOST) (override with HOST=gentoo or HOST=mortis)"
 	@echo ""
 	@echo "Targets:"
-	@echo "  make apply-dry  Preview sync to $(REPO_DST) and $(PORTAGE_DST) (no sudo)"
-	@echo "  make diff       Show unified diff against $(PORTAGE_DST) (no sudo)"
-	@echo "  make backup     Archive $(PORTAGE_DST) and /var/lib/portage/world to /root/"
-	@echo "  make apply      Sync profile repo, switch make.profile, and sync $(PORTAGE_DST)"
-	@echo "  make pull       Pull zz-autounmask changes from $(PORTAGE_DST) back into $(HOST_DIR)"
-	@echo "  make check      Run emerge pretend world & eix-test-obsolete"
+	@echo "  make apply-dry     Preview sync to $(REPO_DST) and $(PORTAGE_DST) (no sudo)"
+	@echo "  make diff          Show unified diff against $(PORTAGE_DST) (no sudo)"
+	@echo "  make backup        Archive $(PORTAGE_DST) and /var/lib/portage/world to /root/"
+	@echo "  make apply         Sync profile repo, switch make.profile, and sync $(PORTAGE_DST)"
+	@echo "  make pull          Pull zz-autounmask changes from $(PORTAGE_DST) back into $(HOST_DIR)"
+	@echo "  make crossdev-dry  Preview declared crossdev toolchains for HOST=$(HOST) (no sudo)"
+	@echo "  make crossdev      Provision/update declared crossdev toolchains for HOST=$(HOST)"
+	@echo "  make check         Run emerge pretend world & eix-test-obsolete"
 
 check-host:
 	@test -d "$(HOST_DIR)" || { echo "Error: unknown HOST='$(HOST)' (missing $(HOST_DIR))" >&2; exit 1; }
@@ -87,6 +89,26 @@ pull: check-host
 		if [ -f "$(PORTAGE_DST)/$$f" ]; then cp "$(PORTAGE_DST)/$$f" "$(HOST_DIR)/$$f"; fi; \
 	done
 	@git status -s
+
+crossdev-dry: check-host
+	@if [ ! -f "$(HOST_DIR)/crossdev.targets" ]; then \
+		echo "No crossdev targets declared for HOST=$(HOST)."; \
+		exit 0; \
+	fi; \
+	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/crossdev.targets" | while read -r args; do \
+		echo "=== crossdev $$args ==="; \
+		crossdev --show-target-cfg $$args; \
+	done
+
+crossdev: check-host
+	@if [ ! -f "$(HOST_DIR)/crossdev.targets" ]; then \
+		echo "No crossdev targets declared for HOST=$(HOST)."; \
+		exit 0; \
+	fi; \
+	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/crossdev.targets" | while read -r args; do \
+		echo "==> sudo crossdev $$args"; \
+		sudo crossdev $$args; \
+	done
 
 check:
 	emerge -pvuDN --ask=n --with-bdeps=y @world
