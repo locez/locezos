@@ -1258,7 +1258,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     banner(f"✿ {BRAND} · Deploy ✦ target: {target}{' [preview]' if args.dry_run else ''}")
 
     heading("Probing remote host")
-    remote = probe_remote(target, args.ssh_port)
+    remote = probe_remote(target, args.ssh_port, accept_new=True)
     if not remote:
         die(f"cannot reach '{target}' over SSH (port {args.ssh_port})")
 
