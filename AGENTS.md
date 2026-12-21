@@ -7,13 +7,13 @@ This repository (`locez/locezos`, **public**) declaratively manages multi-host G
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`profiles/mixins/<domain>/`**: Reusable cross-architecture feature modules (`base`, `tools`, `gentoo-dev`, `dev`, `ai`, `containers`, `embedded`, `desktop-plasma`, `input`, `im`, `media`, `streaming`, `gaming`).
+- **`profiles/mixins/<domain>/`**: Reusable cross-architecture feature modules (`binpkg`, `base`, `tools`, `gentoo-dev`, `dev`, `ai`, `containers`, `embedded`, `desktop-plasma`, `input`, `im`, `media`, `streaming`, `gaming`).
   - `packages`: Atoms without `*` populate `@profile` (automatically included in `@world`).
   - `package.use` / `package.accept_keywords` / `make.defaults`: Scoped to that domain.
 - **`profiles/hosts/<host>/`**: Host profile entrypoints (`parent` composes Gentoo base profile + mixins; hardware `make.defaults`; host-only `packages` / `package.use` / `package.mask`).
   - Exclude an inherited mixin package on a specific host with `-cat/pkg` in `profiles/hosts/<host>/packages`.
 - **`hosts/{common,<host>}/`**:
-  - Thin `/etc/portage/` overrides (`make.conf`, `repos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`).
+  - Thin `/etc/portage/` overrides (`make.conf`, `repos.conf/`, optional `binrepos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`).
   - Whitelisted `/etc/` files under `etc/` (preserve `+x` bit for executables like `gnupg/pinentry-auto`).
   - `services` / `user-services` (prefix with `-` to disable conflicting units), `eselect`, `crossdev.targets`, and optional tracked `kernel/config` (`gentoo` only; `mortis` does not use a Gentoo kernel).
 
@@ -24,6 +24,9 @@ This repository (`locez/locezos`, **public**) declaratively manages multi-host G
 - Profile `packages` must be a single file (not a directory).
 
 ## Standard Declarative Workflow
+0. **Bootstrap a new machine / VPS**:
+   - Run `locezos init [host] --preset vps|server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
+   - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` when `binpkg` is enabled, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).
 1. **Add or modify a package / USE flag**:
    - Place shared packages in the matching `profiles/mixins/<domain>/packages` (and USE/keywords alongside it), or host-only packages in `profiles/hosts/<host>/packages`.
    - Preview without root changes: `locezos bloom portage --dry-run` and `locezos weave --dry-run`.

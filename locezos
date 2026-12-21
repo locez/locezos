@@ -10,6 +10,7 @@ import filecmp
 import gzip
 import os
 import platform
+import re
 import shutil
 import socket
 import stat
@@ -19,6 +20,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
 REPO_DST = Path("/var/db/repos/locezos")
+PROG = Path(sys.argv[0]).name or "locezos"
+BRAND = "LocezOS" if PROG == "locezos" else PROG
 PORTAGE_DST = Path("/etc/portage")
 WORLD_FILE = Path("/var/lib/portage/world")
 KERNEL_LINK = Path("/usr/src/linux")
@@ -27,6 +30,7 @@ PROC_CONFIG_GZ = Path("/proc/config.gz")
 
 PORTAGE_FILES = ("make.conf", "sets.conf", "smart-live-rebuild.conf")
 PORTAGE_DIRS = (
+    "binrepos.conf",
     "package.accept_keywords",
     "package.use",
     "package.mask",
@@ -34,6 +38,27 @@ PORTAGE_DIRS = (
     "env",
 )
 PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
+
+INIT_PRESETS: dict[str, tuple[str, ...]] = {
+    "vps": ("binpkg", "base", "tools"),
+    "server": ("binpkg", "base", "tools", "containers"),
+    "desktop": ("binpkg", "base", "tools", "dev", "desktop-plasma", "input", "media"),
+    "minimal": ("binpkg", "base"),
+}
+BINHOST_MIRRORS: dict[str, tuple[str, str]] = {
+    "official": (
+        "https://distfiles.gentoo.org",
+        "https://distfiles.gentoo.org",
+    ),
+    "ustc": (
+        "https://mirrors.ustc.edu.cn/gentoo",
+        "https://mirrors.ustc.edu.cn/gentoo https://mirrors.tuna.tsinghua.edu.cn/gentoo https://distfiles.gentoo.org",
+    ),
+    "tuna": (
+        "https://mirrors.tuna.tsinghua.edu.cn/gentoo",
+        "https://mirrors.tuna.tsinghua.edu.cn/gentoo https://mirrors.ustc.edu.cn/gentoo https://distfiles.gentoo.org",
+    ),
+}
 
 # Color detection: TrueColor in modern terminals, 16-color in Linux VT, plain in pipes/NO_COLOR
 IS_TTY = sys.stdout.isatty() and "NO_COLOR" not in os.environ
@@ -167,6 +192,14 @@ def rsync_preview(args: list[str]) -> list[str]:
     return [line for line in cp.stdout.splitlines() if line.strip()]
 
 
+def repos_conf_srcs(common: Path, host_dir: Path) -> list[str]:
+    srcs: list[str] = []
+    if (host_dir / "repos.conf").is_dir():
+        srcs.append(f"{host_dir / 'repos.conf'}/")
+    srcs.append(f"{common / 'repos.conf'}/")
+    return srcs
+
+
 def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
     changes: list[str] = []
 
@@ -181,10 +214,7 @@ def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
     if cur_profile != want_profile:
         changes.append(f"profile: {cur_profile} -> {want_profile}")
 
-    repos_srcs = [f"{common / 'repos.conf'}/"]
-    if (host_dir / "repos.conf").is_dir():
-        repos_srcs.append(f"{host_dir / 'repos.conf'}/")
-    for line in rsync_preview(["--delete", *repos_srcs, f"{PORTAGE_DST / 'repos.conf'}/"]):
+    for line in rsync_preview(["--delete", *repos_conf_srcs(common, host_dir), f"{PORTAGE_DST / 'repos.conf'}/"]):
         changes.append(f"repos:   {line}")
 
     for fn in PORTAGE_FILES:
@@ -202,6 +232,9 @@ def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
             else:
                 for line in rsync_preview(["--delete", *rsync_excludes(), f"{src_dir}/", f"{dst_dir}/"]):
                     changes.append(f"{d}: {line}")
+
+    if (host_dir / "binrepos.conf").is_dir() and not (PORTAGE_DST / "gnupg").is_dir():
+        changes.append(f"[INIT]   {PORTAGE_DST / 'gnupg'} (run 'getuto' for signed binpkgs)")
 
     return changes
 
@@ -224,12 +257,9 @@ def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> boo
     ], sudo=True)
 
     run(["mkdir", "-p", str(PORTAGE_DST / "repos.conf")], sudo=True)
-    repos_srcs = [f"{common / 'repos.conf'}/"]
-    if (host_dir / "repos.conf").is_dir():
-        repos_srcs.append(f"{host_dir / 'repos.conf'}/")
     run([
         "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
-        *repos_srcs, f"{PORTAGE_DST / 'repos.conf'}/",
+        *repos_conf_srcs(common, host_dir), f"{PORTAGE_DST / 'repos.conf'}/",
     ], sudo=True)
 
     want_profile = f"../../{REPO_DST.relative_to('/')}/profiles/hosts/{host}"
@@ -253,6 +283,13 @@ def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> boo
                 "--chown=root:root", "--chmod=D755,F644",
                 f"{src_dir}/", f"{dst_dir}/",
             ], sudo=True)
+
+    if (host_dir / "binrepos.conf").is_dir() and not (PORTAGE_DST / "gnupg").is_dir():
+        if shutil.which("getuto"):
+            info("Initializing /etc/portage/gnupg via getuto for signed binpkgs")
+            run(["getuto"], sudo=True)
+        else:
+            warn("getuto not found; install app-portage/getuto and run 'sudo getuto' for signed binpkgs")
 
     ok(f"Synced Portage config for host={host}")
     return True
@@ -429,7 +466,7 @@ def apply_kernel(host: str, host_dir: Path, *, dry_run: bool, explicit: bool) ->
         return False
     if state == "DIFF" and not explicit:
         warn(f"{live_src} differs from {rel_repo} (not overwritten)")
-        info("Run 'locezos gather kernel' to save live config, or 'locezos bloom kernel' to overwrite")
+        info(f"Run '{PROG} gather kernel' to save live config, or '{PROG} bloom kernel' to overwrite")
         return False
 
     tag = "SEED" if state == "SEED" else "UPDATE"
@@ -485,9 +522,9 @@ def check_world_drift() -> None:
     adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
     ok(f"@profile declares {len(prof)} packages; world has {len(world)} entries ({len(cross)} crossdev)")
     if missing:
-        warn(f"{len(missing)} @profile package(s) not yet installed: {', '.join(missing[:8])}{' ...' if len(missing) > 8 else ''} (run 'locezos weave')")
+        warn(f"{len(missing)} @profile package(s) not yet installed: {', '.join(missing[:8])}{' ...' if len(missing) > 8 else ''} (run '{PROG} weave')")
     if overlap:
-        warn(f"{len(overlap)} world entries already covered by @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''} (run 'locezos prune')")
+        warn(f"{len(overlap)} world entries already covered by @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''} (run '{PROG} prune')")
     if adhoc:
         info(f"{len(adhoc)} ad-hoc world package(s) not in mixins: {', '.join(adhoc)}")
 
@@ -567,9 +604,9 @@ def cmd_card(args: argparse.Namespace) -> None:
         kernel_val += f" ({paint('gold', 'config diff')})"
 
     if total_drift > 0:
-        bloom_val = paint("gold", f"✿ {total_drift} change(s) pending (run 'locezos bloom')")
+        bloom_val = paint("gold", f"✿ {total_drift} change(s) pending (run '{PROG} bloom')")
     elif missing:
-        bloom_val = paint("gold", f"✿ {len(missing)} package(s) to weave (run 'locezos weave')")
+        bloom_val = paint("gold", f"✿ {len(missing)} package(s) to weave (run '{PROG} weave')")
     elif k_state == "DIFF":
         bloom_val = paint("gold", "✿ kernel .config drifted (gather kernel / bloom kernel)")
     else:
@@ -588,8 +625,9 @@ def cmd_card(args: argparse.Namespace) -> None:
         mixin_lines.append(cur_line)
     if not mixin_lines:
         mixin_lines = ["(none)"]
+    powered = paint("mist", " (powered by LocezOS)") if PROG != "locezos" else ""
     lines = [
-        paint("sakura", f"✿ LocezOS") + paint("mist", " · ") + paint("star", args.host),
+        paint("sakura", f"✿ {BRAND}") + paint("mist", " · ") + paint("star", args.host) + powered,
         paint("petal", "─" * 48),
         f"{paint('sakura', 'Kernel  ')} {kernel_val}",
         f"{paint('sakura', 'Profile ')} {REPO_DST.name}:{prof_label}",
@@ -633,7 +671,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
             if args.scope == "kernel":
                 info(f"No kernel config tracked for host={args.host}")
         elif state == "SEED":
-            info(f"{KERNEL_DOTCONFIG} is missing; run 'locezos bloom kernel' to seed from {repo_cfg.relative_to(REPO_ROOT)}")
+            info(f"{KERNEL_DOTCONFIG} is missing; run '{PROG} bloom kernel' to seed from {repo_cfg.relative_to(REPO_ROOT)}")
         elif state == "NO_LIVE":
             if args.scope == "kernel":
                 info(f"Neither {KERNEL_DOTCONFIG} nor {PROC_CONFIG_GZ} found")
@@ -648,7 +686,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
-    banner(f"✿ LocezOS · Status ✦ host: {args.host}")
+    banner(f"✿ {BRAND} · Status ✦ host: {args.host}")
     apply_portage(args.host, common, host_dir, dry_run=True)
     apply_etc(args.host, common, host_dir, dry_run=True)
     check_or_apply_services(args.host, host_dir, apply=False, dry_run=True)
@@ -660,7 +698,7 @@ def cmd_status(args: argparse.Namespace) -> None:
 def cmd_bloom(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
     mode = f"preview:{args.target}" if args.dry_run else args.target
-    banner(f"✿ LocezOS · Bloom ✦ host: {args.host} [{mode}]")
+    banner(f"✿ {BRAND} · Bloom ✦ host: {args.host} [{mode}]")
     targets = ["portage", "etc", "services", "eselect", "kernel"] if args.target == "all" else [args.target]
     changed = False
     for tgt in targets:
@@ -678,7 +716,7 @@ def cmd_bloom(args: argparse.Namespace) -> None:
     print()
     if args.dry_run:
         if changed:
-            print(paint("gold", "✧ Preview ready — run 'locezos bloom' to transform! ✧"))
+            print(paint("gold", f"✧ Preview ready — run '{PROG} bloom' to transform! ✧"))
         else:
             print(paint("mint", "✧ Already in full bloom! Nothing to change. ✧"))
     elif changed:
@@ -689,13 +727,13 @@ def cmd_bloom(args: argparse.Namespace) -> None:
     if args.target in ("all", "portage"):
         _, _, missing = load_profile_and_world()
         if missing:
-            print(paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run 'locezos weave' to build! ✧"))
+            print(paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{PROG} weave' to build! ✧"))
 
 
 def cmd_weave(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
     mode = f"preview:{args.scope}" if args.dry_run else args.scope
-    banner(f"✿ LocezOS · Weave ✦ host: {args.host} [{mode}]")
+    banner(f"✿ {BRAND} · Weave ✦ host: {args.host} [{mode}]")
 
     portage_changed = apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
     if args.dry_run and portage_changed:
@@ -724,19 +762,19 @@ def cmd_weave(args: argparse.Namespace) -> None:
         if drifted:
             print()
             warn(f"Autounmask updated: {', '.join(drifted)}")
-            info("Run 'locezos gather portage' to fold permanent rules into mixins/hosts")
+            info(f"Run '{PROG} gather portage' to fold permanent rules into mixins/hosts")
         print()
         print(paint("sakura", f"✦ Weaving complete! {args.host}'s packages are woven cleanly. ✦"))
     else:
         print()
         suffix = "" if args.scope == "profile" else " world"
-        print(paint("gold", f"✧ Preview ready — run 'locezos weave{suffix}' to weave! ✧"))
+        print(paint("gold", f"✧ Preview ready — run '{PROG} weave{suffix}' to weave! ✧"))
 
 
 def cmd_prune(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
     mode = "preview" if args.dry_run else "apply"
-    banner(f"✿ LocezOS · Prune ✦ host: {args.host} [{mode}]")
+    banner(f"✿ {BRAND} · Prune ✦ host: {args.host} [{mode}]")
 
     portage_changed = apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
     if args.dry_run and portage_changed:
@@ -767,7 +805,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
 
     print()
     if args.dry_run:
-        print(paint("gold", "✧ Preview ready — run 'locezos prune' to trim! ✧"))
+        print(paint("gold", f"✧ Preview ready — run '{PROG} prune' to trim! ✧"))
     else:
         print(paint("sakura", f"✦ Pruning complete! {args.host} is neat and tidy. ✦"))
 
@@ -775,7 +813,7 @@ def cmd_prune(args: argparse.Namespace) -> None:
 def cmd_seal(args: argparse.Namespace) -> None:
     host_paths(args.host)
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive = f"/root/locezos-seal-{args.host}-{ts}.tar.gz"
+    archive = f"/root/{PROG}-seal-{args.host}-{ts}.tar.gz"
     heading(f"Sealing /etc/portage & world -> {archive}")
     run(["tar", "-czf", archive, "-C", "/", "etc/portage", "var/lib/portage/world"], sudo=True)
     ok(f"Sealed archive saved to {archive}")
@@ -831,6 +869,204 @@ def cmd_crossdev(args: argparse.Namespace) -> None:
             run(["crossdev", *argv], sudo=True)
 
 
+def detect_x86_64_v3() -> bool:
+    cpuinfo = Path("/proc/cpuinfo")
+    if not cpuinfo.is_file():
+        return False
+    for line in cpuinfo.read_text(errors="replace").splitlines():
+        if line.startswith("flags"):
+            flags = set(line.split(":", 1)[1].split())
+            need = {"avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "movbe", "xsave"}
+            return need.issubset(flags) and bool(flags & {"abm", "lzcnt"})
+    return False
+
+
+def detect_arch(requested: str) -> tuple[str, bool]:
+    machine_map = {"x86_64": "amd64", "aarch64": "arm64"}
+    native = machine_map.get(platform.machine())
+    if requested == "auto":
+        if not native:
+            die(f"unsupported architecture '{platform.machine()}' (pass --arch amd64 or --arch arm64)")
+        return native, True
+    return requested, (requested == native)
+
+
+def detect_cpu_flags(is_native: bool) -> str | None:
+    if not is_native or not shutil.which("cpuid2cpuflags"):
+        return None
+    cp = run(["cpuid2cpuflags"], check=False, capture=True)
+    line = cp.stdout.strip()
+    if ":" not in line:
+        return None
+    key, val = (part.strip() for part in line.split(":", 1))
+    return f'{key}="{val}"' if key and val else None
+
+
+def render_motd(host: str, arch_label: str, preset: str) -> str:
+    wish = (
+        "May your kernels boot clean & builds stay green"
+        if preset == "desktop"
+        else "May your uptime stay long & deploys stay clean"
+    )
+    tagline = wish if PROG == "locezos" else f"Powered by LocezOS · {wish}"
+    title = f"✿  Welcome to {BRAND} · {host} ({arch_label})  ✦"
+    width = max(len(title) + 4, len(tagline) + 8, 55)
+    bar = "─" * width
+    return (
+        f"╭{bar}╮\n"
+        f"│  {title:<{width - 2}}│\n"
+        f"│     {tagline:<{width - 5}}│\n"
+        f"╰{bar}╯\n"
+    )
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    name = args.name or args.host
+    if name == "common" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+        die(f"invalid host name '{name}'")
+
+    host_dir = REPO_ROOT / "hosts" / name
+    prof_dir = REPO_ROOT / "profiles" / "hosts" / name
+    if (host_dir.exists() or prof_dir.exists()) and not args.force:
+        die(f"host '{name}' already exists (pass --force to overwrite)")
+
+    mixins_root = REPO_ROOT / "profiles" / "mixins"
+    available_mixins = sorted(p.name for p in mixins_root.iterdir() if p.is_dir())
+    if args.mixins:
+        raw_mixins = [m.strip() for m in args.mixins.split(",") if m.strip()]
+        unknown = [m for m in raw_mixins if m not in available_mixins]
+        if unknown:
+            die(f"unknown mixin(s): {', '.join(unknown)} (available: {', '.join(available_mixins)})")
+    else:
+        raw_mixins = list(INIT_PRESETS[args.preset])
+
+    mixins: list[str] = []
+    for m in raw_mixins:
+        if args.no_binpkg and m == "binpkg":
+            continue
+        if m not in mixins:
+            mixins.append(m)
+
+    use_binpkg = "binpkg" in mixins
+    arch, is_native = detect_arch(args.arch)
+    arch_label = "x86_64" if arch == "amd64" else "aarch64"
+
+    if args.v3 and arch != "amd64":
+        die("--v3 only applies to amd64 hosts")
+    if args.v3:
+        use_v3 = True
+    elif args.no_v3:
+        use_v3 = False
+    else:
+        use_v3 = (arch == "amd64" and is_native and detect_x86_64_v3())
+
+    binpkg_variant = "arm64" if arch == "arm64" else ("x86-64-v3" if use_v3 else "x86-64")
+    if arch == "amd64" and "desktop-plasma" in mixins:
+        base_profile = "gentoo:default/linux/amd64/23.0/desktop/plasma/systemd"
+    else:
+        base_profile = f"gentoo:default/linux/{arch}/23.0/systemd"
+
+    if use_binpkg:
+        common_flags = "-march=x86-64-v3 -O2 -pipe" if (arch == "amd64" and use_v3) else "-O2 -pipe"
+    else:
+        common_flags = "-march=native -O2 -pipe" if arch == "amd64" else "-mcpu=native -O2 -pipe"
+
+    jobs = (os.cpu_count() or 2) if is_native else 2
+    binhost_base, gentoo_mirrors = BINHOST_MIRRORS[args.binhost]
+    cpu_flags_line = detect_cpu_flags(is_native)
+
+    banner(f"✿ {BRAND} · Init ✦ host: {name} [{args.preset}]")
+    prof_dir.mkdir(parents=True, exist_ok=True)
+    host_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. profiles/hosts/<name>/
+    parent_lines = [base_profile, *[f"../../mixins/{m}" for m in mixins]]
+    (prof_dir / "parent").write_text("\n".join(parent_lines) + "\n", encoding="utf-8")
+
+    md_lines = [f"# Hardware & host-specific defaults for {name} ({arch_label})"]
+    if cpu_flags_line:
+        md_lines.append(cpu_flags_line)
+    else:
+        var = "CPU_FLAGS_X86" if arch == "amd64" else "CPU_FLAGS_ARM"
+        md_lines.append(f"# Run 'cpuid2cpuflags' on {name} to populate {var}")
+    if "desktop-plasma" in mixins:
+        md_lines.append('# VIDEO_CARDS="-* intel"  # Set your GPU drivers (amdgpu/radeonsi/nvidia/intel)')
+    (prof_dir / "make.defaults").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    (prof_dir / "packages").write_text(
+        f"# Host-only packages for {name} (prefix with '-' to exclude an inherited mixin package)\n",
+        encoding="utf-8",
+    )
+
+    # Register in profiles/profiles.desc
+    desc_path = REPO_ROOT / "profiles" / "profiles.desc"
+    desc_text = desc_path.read_text(encoding="utf-8") if desc_path.is_file() else ""
+    if f"hosts/{name}" not in desc_text:
+        sep = "" if (not desc_text or desc_text.endswith("\n")) else "\n"
+        desc_path.write_text(f"{desc_text}{sep}{arch:<7} hosts/{name:<15} exp\n", encoding="utf-8")
+
+    # 2. hosts/<name>/
+    make_conf_lines = [
+        f"# Compiler & Parallelism ({name} · {arch_label})",
+        f'COMMON_FLAGS="{common_flags}"',
+        'CFLAGS="${COMMON_FLAGS}"',
+        'CXXFLAGS="${COMMON_FLAGS}"',
+        'FCFLAGS="${COMMON_FLAGS}"',
+        'FFLAGS="${COMMON_FLAGS}"',
+        "",
+        f'MAKEOPTS="-j{jobs} -l{jobs}"',
+        'EMERGE_DEFAULT_OPTS="--ask --verbose"',
+        "",
+        "# Mirrors & License",
+        'ACCEPT_LICENSE="*"',
+        f'GENTOO_MIRRORS="{gentoo_mirrors}"',
+        "LC_MESSAGES=C.utf8",
+    ]
+    (host_dir / "make.conf").write_text("\n".join(make_conf_lines) + "\n", encoding="utf-8")
+
+    binrepos_dir = host_dir / "binrepos.conf"
+    if use_binpkg:
+        binrepos_dir.mkdir(parents=True, exist_ok=True)
+        (binrepos_dir / "gentoobinhost.conf").write_text(
+            f"[gentoobinhost]\n"
+            f"priority = 1\n"
+            f"sync-uri = {binhost_base}/releases/{arch}/binpackages/23.0/{binpkg_variant}\n",
+            encoding="utf-8",
+        )
+    elif binrepos_dir.is_dir():
+        shutil.rmtree(binrepos_dir)
+
+    kw_dir = host_dir / "package.accept_keywords"
+    use_dir = host_dir / "package.use"
+    kw_dir.mkdir(parents=True, exist_ok=True)
+    use_dir.mkdir(parents=True, exist_ok=True)
+    (kw_dir / "00-overlays").write_text(
+        f"# Allow packages from the locez overlay\n*/*::locez ~{arch}\n",
+        encoding="utf-8",
+    )
+    (kw_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
+    (use_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
+
+    svc_lines = [f"# Enabled systemd services for {name}", "sshd.service", "systemd-timesyncd.service"]
+    if "desktop-plasma" in mixins:
+        svc_lines.extend(["NetworkManager.service", "sddm.service"])
+    (host_dir / "services").write_text("\n".join(svc_lines) + "\n", encoding="utf-8")
+
+    motd_path = host_dir / "etc" / "motd"
+    motd_path.parent.mkdir(parents=True, exist_ok=True)
+    motd_path.write_text(render_motd(name, arch_label, args.preset), encoding="utf-8")
+
+    ok(f"Created profile: {prof_dir.relative_to(REPO_ROOT)} ({base_profile})")
+    ok(f"Selected mixins: {', '.join(mixins)}")
+    ok(f"Created host dir: {host_dir.relative_to(REPO_ROOT)}")
+    if use_binpkg:
+        ok(f"Enabled Gentoo binpkg: {binpkg_variant} ({args.binhost})")
+    print()
+    flag = "" if name == socket.gethostname() else f" --host {name}"
+    info(f"Next: review {host_dir.relative_to(REPO_ROOT)} & {prof_dir.relative_to(REPO_ROOT)}, then run:")
+    print(paint("sakura", f"  {PROG}{flag} bloom && {PROG}{flag} weave --sync"))
+
+
 def cmd_check(_args: argparse.Namespace) -> None:
     heading("emerge -pvuDN --with-bdeps=y @world")
     run(["emerge", "-pvuDN", "--ask=n", "--with-bdeps=y", "@world"])
@@ -839,9 +1075,14 @@ def cmd_check(_args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    desc = (
+        "✿ LocezOS — Declarative multi-host Gentoo system manager ✦"
+        if PROG == "locezos"
+        else f"✿ {BRAND} — Declarative Gentoo system manager (powered by LocezOS) ✦"
+    )
     p = argparse.ArgumentParser(
-        prog="locezos",
-        description="✿ LocezOS — Declarative multi-host Gentoo system manager ✦",
+        prog=PROG,
+        description=desc,
     )
     p.add_argument(
         "-H", "--host",
@@ -881,6 +1122,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd = sub.add_parser("crossdev", help="Provision or preview declared crossdev toolchains")
     p_cd.add_argument("-n", "--dry-run", action="store_true", help="Run crossdev --show-target-cfg without sudo")
     p_cd.set_defaults(func=cmd_crossdev)
+
+    p_init = sub.add_parser("init", help="✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)")
+    p_init.add_argument("name", nargs="?", help="Host name to create (default: current hostname)")
+    p_init.add_argument("--preset", choices=tuple(INIT_PRESETS), default="vps", help="Mixin preset (default: vps)")
+    p_init.add_argument("--mixins", help="Comma-separated mixin list (overrides --preset)")
+    p_init.add_argument("--no-binpkg", action="store_true", help="Compile from source instead of enabling Gentoo binpkg")
+    p_init.add_argument("--binhost", choices=tuple(BINHOST_MIRRORS), default="official", help="Binpkg mirror region (default: official)")
+    p_init.add_argument("--arch", choices=("auto", "amd64", "arm64"), default="auto", help="Target architecture (default: auto)")
+    v3_grp = p_init.add_mutually_exclusive_group()
+    v3_grp.add_argument("--v3", action="store_true", help="Use x86-64-v3 binpkgs & CFLAGS on amd64")
+    v3_grp.add_argument("--no-v3", action="store_true", help="Use baseline x86-64 binpkgs & CFLAGS on amd64")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing host files if present")
+    p_init.set_defaults(func=cmd_init)
 
     sub.add_parser("check", help="Run emerge pretend @world and eix-test-obsolete").set_defaults(func=cmd_check)
     return p

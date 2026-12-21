@@ -1,0 +1,2 @@
+# Official Gentoo signed binary packages (falls back to source when USE differs)
+FEATURES="getbinpkg binpkg-request-signature"

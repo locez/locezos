@@ -4,7 +4,11 @@
 complete -c locezos -e
 
 function __locezos_hosts
-    set -l bin (command -v locezos 2>/dev/null)
+    set -l cmd (commandline -opc)[1]
+    set -l bin (command -v "$cmd" 2>/dev/null)
+    if test -z "$bin"
+        set bin (command -v locezos 2>/dev/null)
+    end
     if test -n "$bin"
         set -l repo (dirname (realpath "$bin"))
         if test -d "$repo/hosts"
@@ -20,7 +24,7 @@ function __locezos_hosts
     end
 end
 
-set -l commands bloom weave prune card status diff gather seal crossdev check
+set -l commands bloom weave prune init card status diff gather seal crossdev check
 
 # Disable default file completions
 complete -c locezos -f
@@ -33,6 +37,7 @@ complete -c locezos -s h -l help -d "Show help message"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -d "✦ Transform & reconcile declared layers (default: all)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a weave    -d "✦ Sync Portage & weave packages (default: fast @profile; or world)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune    -d "✦ Deselect redundant world entries & run emerge --depclean"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init     -d "✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff     -d "Show unified diff against /etc/portage, /etc, and/or kernel .config"
@@ -60,6 +65,16 @@ complete -c locezos -n "__fish_seen_subcommand_from weave" -s n -l dry-run -d "P
 
 # prune options
 complete -c locezos -n "__fish_seen_subcommand_from prune" -s n -l dry-run -d "Preview world deselections & depclean without modifying the system"
+
+# init options
+complete -c locezos -n "__fish_seen_subcommand_from init" -l preset -x -a "vps server desktop minimal" -d "Mixin preset (default: vps)"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l mixins -x -d "Comma-separated mixin list"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l binhost -x -a "official ustc tuna" -d "Gentoo binpkg mirror (default: official)"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l arch -x -a "auto amd64 arm64" -d "Target architecture (default: auto)"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l no-binpkg -d "Disable Gentoo binary packages (pure source builds)"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l v3 -d "Use x86-64-v3 binpkgs & CFLAGS on amd64"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l no-v3 -d "Use baseline x86-64 binpkgs & CFLAGS on amd64"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l force -d "Overwrite existing host files"
 
 # diff scopes
 set -l diff_scopes all portage etc kernel

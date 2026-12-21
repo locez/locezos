@@ -2,7 +2,7 @@
 
 # ✿ LocezOS ✦
 
-**Declarative Multi-Host Gentoo Configuration · Native Portage Mixins · Magical CLI**
+**An Opinionated, Declarative Gentoo-Based Distro · Native Portage Mixins · Magical CLI**
 
 ![Gentoo](https://img.shields.io/badge/Gentoo-Portage%20Mixins-ff9ec7?style=flat-square&logo=gentoo&logoColor=white)
 ![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20aarch64-c8a2ff?style=flat-square)
@@ -14,13 +14,26 @@
 
 ---
 
-## ✦ Quickstart
+## ✦ Quickstart (New Gentoo / VPS in 3 Commands)
+
+On any fresh Gentoo Stage3 (x86_64 or ARM64 — VPS, server, or desktop):
 
 ```bash
-# Install global `locezos` command (/usr/local/bin/locezos) & fish completions
-make install
-locezos bloom
+git clone https://github.com/locez/locezos.git ~/locezos && cd ~/locezos
 
+# Install globally (optionally with your own command alias, e.g. NAME=irortos)
+make install                     # or: make install NAME=myos
+
+# Scaffold a host profile with official Gentoo signed binpkgs (presets: vps / server / desktop / minimal)
+locezos init --preset vps --binhost official     # Mainland China mirrors: --binhost ustc or --binhost tuna
+
+# Transform configs & weave packages
+locezos bloom && locezos weave --sync
+```
+
+## ✦ Everyday Spells
+
+```bash
 # Show your magical host card & active mixins
 locezos card
 
@@ -39,6 +52,7 @@ locezos weave world [--sync] [--dry-run]   # Full: emerge -avuDN --with-bdeps=y 
 locezos prune [--dry-run]                  # Deselect world/profile overlaps + emerge -a --depclean
 
 # Other spells
+locezos init [host] [--preset vps]         # Scaffold a new host with auto-detected arch & binpkg
 locezos diff [all|portage|etc|kernel]      # Unified color diff
 locezos gather [all|portage|kernel]        # Gather autounmask &/or latest kernel .config
 locezos gather kernel --running            # Gather directly from /proc/config.gz
@@ -57,6 +71,7 @@ locezos check                              # emerge -pvuDN @world + eix-test-obs
 
 | Mixin | Domain |
 | :--- | :--- |
+| `binpkg` | Official Gentoo signed binary packages (`FEATURES="getbinpkg binpkg-request-signature"` + `getuto`; ideal for VPS & fast setups) |
 | `base` | Core OS, Gentoo & shell essentials (`sudo`, `fish`, `vim`, `helix`, `tmux`, `git`, `ripgrep`, `fd`, `htop`, `eix`, `uv`, `tsshd`) |
 | `tools` | Everyday interactive shell & network utilities (`bat`, `eza`, `dust`, `btop`, `jq`, `fzf`, `starship`, `atuin`, `zoxide`, `yadm`, `mosh`) |
 | `gentoo-dev` | Gentoo maintenance & overlay tooling (`gentoolkit`, `genlop`, `cpuid2cpuflags`, `smart-live-rebuild`, `pkgdev`, `pkgcheck`, `mold`) |
@@ -80,7 +95,7 @@ locezos check                              # emerge -pvuDN @world + eix-test-obs
 
 ## ✦ Notes
 
-- Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `binrepos.conf/`, `env/clang.conf`) are never overwritten or deleted by `locezos bloom portage`.
+- Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `env/clang.conf`) are never overwritten or deleted by `locezos bloom portage` (and `binrepos.conf/` is only managed on hosts that declare `hosts/<host>/binrepos.conf/`).
 - `locezos bloom etc` installs whitelisted files individually with preserved executable bits (`0755`/`0644`) and never deletes unmanaged `/etc` files.
 - `locezos bloom` only auto-seeds `/usr/src/linux/.config` when `/usr/src/linux` exists without a `.config`; it never overwrites a modified `.config` unless you explicitly run `locezos bloom kernel` (or save your live changes first via `locezos gather kernel`).
 - When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `locezos gather && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.
