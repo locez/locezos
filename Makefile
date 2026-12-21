@@ -161,31 +161,48 @@ apply-etc: check-host
 	@echo "Applied managed /etc files for HOST=$(HOST) (reload systemd/sysctl/udev as needed)."
 
 check-services: check-host
-	@if [ ! -f "$(HOST_DIR)/services" ]; then \
-		echo "No services declared for HOST=$(HOST)."; \
-		exit 0; \
-	fi; \
-	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
-		state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
-		if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ] || [ "$$state" = "static" ]; then \
-			printf "[OK]      %-35s (%s)\n" "$$unit" "$$state"; \
-		else \
-			printf "[MISSING] %-35s (%s)\n" "$$unit" "$${state:-not-found}"; \
-		fi; \
-	done
+	@if [ -f "$(HOST_DIR)/services" ]; then \
+		echo "=== System services (HOST=$(HOST)) ==="; \
+		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
+			state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
+			if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ] || [ "$$state" = "static" ]; then \
+				printf "[OK]      %-35s (%s)\n" "$$unit" "$$state"; \
+			else \
+				printf "[MISSING] %-35s (%s)\n" "$$unit" "$${state:-not-found}"; \
+			fi; \
+		done; \
+	fi
+	@if [ -f "$(HOST_DIR)/user-services" ]; then \
+		echo "=== User services (HOST=$(HOST)) ==="; \
+		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/user-services" | while read -r unit; do \
+			state=$$(systemctl --user is-enabled "$$unit" 2>/dev/null || true); \
+			if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ] || [ "$$state" = "static" ]; then \
+				printf "[OK]      %-35s (%s)\n" "$$unit" "$$state"; \
+			else \
+				printf "[MISSING] %-35s (%s)\n" "$$unit" "$${state:-not-found}"; \
+			fi; \
+		done; \
+	fi
 
 enable-services: check-host
-	@if [ ! -f "$(HOST_DIR)/services" ]; then \
-		echo "No services declared for HOST=$(HOST)."; \
-		exit 0; \
-	fi; \
-	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
-		state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
-		if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
-			echo "==> sudo systemctl enable $$unit"; \
-			sudo systemctl enable "$$unit"; \
-		fi; \
-	done
+	@if [ -f "$(HOST_DIR)/services" ]; then \
+		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
+			state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
+			if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
+				echo "==> sudo systemctl enable $$unit"; \
+				sudo systemctl enable "$$unit"; \
+			fi; \
+		done; \
+	fi
+	@if [ -f "$(HOST_DIR)/user-services" ]; then \
+		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/user-services" | while read -r unit; do \
+			state=$$(systemctl --user is-enabled "$$unit" 2>/dev/null || true); \
+			if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
+				echo "==> systemctl --user enable --now $$unit"; \
+				systemctl --user enable --now "$$unit"; \
+			fi; \
+		done; \
+	fi
 
 check:
 	emerge -pvuDN --ask=n --with-bdeps=y @world

@@ -1,0 +1,4 @@
+# Core systemd --user units for host 'gentoo'
+# Checked via `make check-services`, enabled via `make enable-services`
+gpg-agent.socket
+gpg-agent-ssh.socket
