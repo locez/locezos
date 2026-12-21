@@ -8,7 +8,8 @@ PROFILE_REL := ../../var/db/repos/gentoo-config/profiles/hosts/$(HOST)
 EXCLUDES    := --exclude='cross-*' --exclude='clang.conf'
 
 .PHONY: help check-host diff apply-dry backup apply pull check crossdev-dry crossdev \
-	diff-etc apply-etc-dry apply-etc check-services enable-services
+	diff-etc apply-etc-dry apply-etc check-services apply-services \
+	check-eselect apply-eselect
 
 help:
 	@echo "Detected HOST=$(HOST) (override with HOST=gentoo or HOST=mortis)"
@@ -23,12 +24,14 @@ help:
 	@echo "  make crossdev        Provision/update declared crossdev toolchains for HOST=$(HOST)"
 	@echo "  make check           Run emerge pretend world & eix-test-obsolete"
 	@echo ""
-	@echo "System /etc & services targets:"
+	@echo "System /etc, services & eselect targets:"
 	@echo "  make diff-etc        Show unified diff of managed /etc files (no sudo)"
 	@echo "  make apply-etc-dry   Preview managed /etc file updates (no sudo, never deletes)"
 	@echo "  make apply-etc       Install managed /etc files as root:root 0644 (never deletes)"
-	@echo "  make check-services  Check whether declared systemd units are enabled (no sudo)"
-	@echo "  make enable-services Enable missing declared systemd units via systemctl"
+	@echo "  make check-services  Check declared system/user units (supports -unit to disable)"
+	@echo "  make apply-services  Enable missing units and disable '-unit' entries"
+	@echo "  make check-eselect   Check declared eselect defaults for HOST=$(HOST) (no sudo)"
+	@echo "  make apply-eselect   Apply declared eselect defaults for HOST=$(HOST)"
 
 check-host:
 	@test -d "$(HOST_DIR)" || { echo "Error: unknown HOST='$(HOST)' (missing $(HOST_DIR))" >&2; exit 1; }
@@ -138,10 +141,11 @@ apply-etc-dry: check-host
 		(cd "$$base" && find . -type f | sort) | while read -r rel; do \
 			rel="$${rel#./}"; \
 			if [ "$$base" = "$(COMMON_DIR)/etc" ] && [ -f "$(HOST_DIR)/etc/$$rel" ]; then continue; fi; \
+			want_mode=644; [ -x "$$base/$$rel" ] && want_mode=755; \
 			if [ ! -f "/etc/$$rel" ]; then \
-				echo "[NEW]    /etc/$$rel  <- $$base/$$rel"; \
-			elif ! cmp -s "$$base/$$rel" "/etc/$$rel"; then \
-				echo "[UPDATE] /etc/$$rel  <- $$base/$$rel"; \
+				echo "[NEW]    /etc/$$rel ($$want_mode)  <- $$base/$$rel"; \
+			elif ! cmp -s "$$base/$$rel" "/etc/$$rel" || [ "$$(stat -c '%a' "/etc/$$rel")" != "$$want_mode" ]; then \
+				echo "[UPDATE] /etc/$$rel ($$want_mode)  <- $$base/$$rel"; \
 			fi; \
 		done; \
 	done
@@ -152,57 +156,108 @@ apply-etc: check-host
 		(cd "$$base" && find . -type f | sort) | while read -r rel; do \
 			rel="$${rel#./}"; \
 			if [ "$$base" = "$(COMMON_DIR)/etc" ] && [ -f "$(HOST_DIR)/etc/$$rel" ]; then continue; fi; \
-			if [ ! -f "/etc/$$rel" ] || ! cmp -s "$$base/$$rel" "/etc/$$rel"; then \
-				echo "Installing /etc/$$rel"; \
-				sudo install -D -m 644 -o root -g root "$$base/$$rel" "/etc/$$rel"; \
+			want_mode=644; [ -x "$$base/$$rel" ] && want_mode=755; \
+			if [ ! -f "/etc/$$rel" ] || ! cmp -s "$$base/$$rel" "/etc/$$rel" || [ "$$(stat -c '%a' "/etc/$$rel")" != "$$want_mode" ]; then \
+				echo "Installing /etc/$$rel ($$want_mode)"; \
+				sudo install -D -m "$$want_mode" -o root -g root "$$base/$$rel" "/etc/$$rel"; \
 			fi; \
 		done; \
 	done
 	@echo "Applied managed /etc files for HOST=$(HOST) (reload systemd/sysctl/udev as needed)."
 
 check-services: check-host
+	@for pair in "services:systemctl" "user-services:systemctl --user"; do \
+		file="$(HOST_DIR)/$${pair%%:*}"; \
+		cmd="$${pair#*:}"; \
+		[ -f "$$file" ] || continue; \
+		echo "=== $${pair%%:*} (HOST=$(HOST)) ==="; \
+		grep -vE '^[[:space:]]*(#|$$)' "$$file" | while read -r entry; do \
+			case "$$entry" in \
+				-*) \
+					unit="$${entry#-}"; \
+					state=$$($$cmd is-enabled "$$unit" 2>/dev/null || true); \
+					if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ]; then \
+						printf "[DISABLE] %-38s (%s)\n" "$$unit" "$$state"; \
+					else \
+						printf "[OK]      %-38s (%s)\n" "$$unit" "$${state:-disabled}"; \
+					fi ;; \
+				*) \
+					state=$$($$cmd is-enabled "$$entry" 2>/dev/null || true); \
+					if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ] || [ "$$state" = "static" ]; then \
+						printf "[OK]      %-38s (%s)\n" "$$entry" "$$state"; \
+					else \
+						printf "[ENABLE]  %-38s (%s)\n" "$$entry" "$${state:-not-found}"; \
+					fi ;; \
+			esac; \
+		done; \
+	done
+
+apply-services: check-host
 	@if [ -f "$(HOST_DIR)/services" ]; then \
-		echo "=== System services (HOST=$(HOST)) ==="; \
-		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
-			state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
-			if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ] || [ "$$state" = "static" ]; then \
-				printf "[OK]      %-35s (%s)\n" "$$unit" "$$state"; \
-			else \
-				printf "[MISSING] %-35s (%s)\n" "$$unit" "$${state:-not-found}"; \
-			fi; \
+		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r entry; do \
+			case "$$entry" in \
+				-*) \
+					unit="$${entry#-}"; \
+					state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
+					if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ]; then \
+						echo "==> sudo systemctl disable --now $$unit"; \
+						sudo systemctl disable --now "$$unit"; \
+					fi ;; \
+				*) \
+					state=$$(systemctl is-enabled "$$entry" 2>/dev/null || true); \
+					if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
+						echo "==> sudo systemctl enable $$entry"; \
+						sudo systemctl enable "$$entry"; \
+					fi ;; \
+			esac; \
 		done; \
 	fi
 	@if [ -f "$(HOST_DIR)/user-services" ]; then \
-		echo "=== User services (HOST=$(HOST)) ==="; \
-		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/user-services" | while read -r unit; do \
-			state=$$(systemctl --user is-enabled "$$unit" 2>/dev/null || true); \
-			if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ] || [ "$$state" = "static" ]; then \
-				printf "[OK]      %-35s (%s)\n" "$$unit" "$$state"; \
-			else \
-				printf "[MISSING] %-35s (%s)\n" "$$unit" "$${state:-not-found}"; \
-			fi; \
+		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/user-services" | while read -r entry; do \
+			case "$$entry" in \
+				-*) \
+					unit="$${entry#-}"; \
+					state=$$(systemctl --user is-enabled "$$unit" 2>/dev/null || true); \
+					if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ]; then \
+						echo "==> systemctl --user disable --now $$unit"; \
+						systemctl --user disable --now "$$unit"; \
+					fi ;; \
+				*) \
+					state=$$(systemctl --user is-enabled "$$entry" 2>/dev/null || true); \
+					if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
+						echo "==> systemctl --user enable --now $$entry"; \
+						systemctl --user enable --now "$$entry"; \
+					fi ;; \
+			esac; \
 		done; \
 	fi
 
-enable-services: check-host
-	@if [ -f "$(HOST_DIR)/services" ]; then \
-		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
-			state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
-			if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
-				echo "==> sudo systemctl enable $$unit"; \
-				sudo systemctl enable "$$unit"; \
-			fi; \
-		done; \
-	fi
-	@if [ -f "$(HOST_DIR)/user-services" ]; then \
-		grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/user-services" | while read -r unit; do \
-			state=$$(systemctl --user is-enabled "$$unit" 2>/dev/null || true); \
-			if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
-				echo "==> systemctl --user enable --now $$unit"; \
-				systemctl --user enable --now "$$unit"; \
-			fi; \
-		done; \
-	fi
+check-eselect: check-host
+	@if [ ! -f "$(HOST_DIR)/eselect" ]; then \
+		echo "No eselect defaults declared for HOST=$(HOST)."; \
+		exit 0; \
+	fi; \
+	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/eselect" | while read -r mod target; do \
+		cur=$$(eselect --brief "$$mod" show 2>/dev/null | tr -d '[:space:]' || true); \
+		if [ "$$cur" = "$$target" ]; then \
+			printf "[OK]   %-15s %s\n" "$$mod" "$$cur"; \
+		else \
+			printf "[SET]  %-15s %s -> %s\n" "$$mod" "$${cur:-unset}" "$$target"; \
+		fi; \
+	done
+
+apply-eselect: check-host
+	@if [ ! -f "$(HOST_DIR)/eselect" ]; then \
+		echo "No eselect defaults declared for HOST=$(HOST)."; \
+		exit 0; \
+	fi; \
+	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/eselect" | while read -r mod target; do \
+		cur=$$(eselect --brief "$$mod" show 2>/dev/null | tr -d '[:space:]' || true); \
+		if [ "$$cur" != "$$target" ]; then \
+			echo "==> sudo eselect $$mod set $$target"; \
+			sudo eselect "$$mod" set "$$target"; \
+		fi; \
+	done
 
 check:
 	emerge -pvuDN --ask=n --with-bdeps=y @world

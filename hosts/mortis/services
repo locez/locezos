@@ -1,5 +1,6 @@
 # Core system & server services for host 'mortis'
-# Checked via `make check-services`, enabled via `make enable-services`
+# Checked via `make check-services`, reconciled via `make apply-services`
+# Prefix with '-' to ensure conflicting units stay disabled.
 NetworkManager.service
 k0scontroller.service
 magpie@locez.service
@@ -7,3 +8,8 @@ sshd.service
 systemd-resolved.service
 systemd-timesyncd.service
 zram_swap.service
+
+# Managed by NetworkManager instead of systemd-networkd
+-systemd-networkd.socket
+-systemd-networkd.service
+-systemd-networkd-wait-online.service

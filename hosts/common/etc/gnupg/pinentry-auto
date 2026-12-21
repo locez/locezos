@@ -1,0 +1,20 @@
+#!/bin/sh
+# Route pinentry between pinentry-curses (TTY/SSH/headless) and pinentry-qt (GUI)
+# per-invocation using PINENTRY_USER_DATA, without restarting gpg-agent.
+
+case "${PINENTRY_USER_DATA:-}" in
+    *curses*)
+        exec /usr/bin/pinentry-curses "$@"
+        ;;
+    *gui*)
+        if [ -x /usr/bin/pinentry-qt ]; then
+            exec /usr/bin/pinentry-qt "$@"
+        fi
+        exec /usr/bin/pinentry-curses "$@"
+        ;;
+esac
+
+if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] && [ -x /usr/bin/pinentry-qt ]; then
+    exec /usr/bin/pinentry-qt "$@"
+fi
+exec /usr/bin/pinentry-curses "$@"
