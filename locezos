@@ -1201,13 +1201,15 @@ def ssh_target_user(target: str) -> str:
     return target.split("@", 1)[0] if "@" in target else "root"
 
 
-def ssh_opts(port: int, *, accept_new: bool = False, tty: bool = False) -> list[str]:
+def ssh_opts(port: int, *, accept_new: bool = False, ephemeral: bool = False, tty: bool = False) -> list[str]:
     opts = ["-o", "ConnectTimeout=10", "-p", str(port)]
     if not tty:
         opts.extend(["-o", "BatchMode=yes"])
     else:
         opts.append("-t")
-    if accept_new:
+    if ephemeral:
+        opts.extend(["-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
+    elif accept_new:
         opts.extend(["-o", "StrictHostKeyChecking=accept-new"])
     return opts
 
@@ -1218,18 +1220,19 @@ def ssh_run_sh(
     script: str,
     *,
     accept_new: bool = False,
+    ephemeral: bool = False,
     tty: bool = False,
     check: bool = True,
     capture: bool = False,
 ) -> subprocess.CompletedProcess:
     return run(
-        ["ssh", *ssh_opts(port, accept_new=accept_new, tty=tty), target, f"sh -c {shlex.quote(script)}"],
+        ["ssh", *ssh_opts(port, accept_new=accept_new, ephemeral=ephemeral, tty=tty), target, f"sh -c {shlex.quote(script)}"],
         check=check,
         capture=capture,
     )
 
 
-def probe_remote(target: str, port: int, *, accept_new: bool = False) -> dict[str, str] | None:
+def probe_remote(target: str, port: int, *, accept_new: bool = False, ephemeral: bool = False) -> dict[str, str] | None:
     script = (
         'os_id=$(. /etc/os-release 2>/dev/null && printf "%s" "$ID"); '
         'boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); '
@@ -1238,7 +1241,7 @@ def probe_remote(target: str, port: int, *, accept_new: bool = False) -> dict[st
         '"$(command -v git >/dev/null 2>&1 && echo 1 || echo 0)" '
         '"$(test -s ~/.ssh/authorized_keys && echo 1 || echo 0)"'
     )
-    cp = ssh_run_sh(target, port, script, accept_new=accept_new, check=False, capture=True)
+    cp = ssh_run_sh(target, port, script, accept_new=accept_new, ephemeral=ephemeral, check=False, capture=True)
     if cp.returncode != 0:
         return None
     data: dict[str, str] = {}
@@ -1327,24 +1330,30 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         )
         ok("Reinstall staged — remote is rebooting into Gentoo installer")
 
-        run(["ssh-keygen", "-R", ssh_host], check=False, capture=True)
-        if args.ssh_port != 22:
-            run(["ssh-keygen", "-R", f"[{ssh_host}]:{args.ssh_port}"], check=False, capture=True)
-        accept_new = True
-
         old_boot_id = remote.get("BOOT_ID") or ""
         heading("Waiting for remote Gentoo to come online (up to 15 min)")
         time.sleep(20)
         deadline = time.monotonic() + 900
+        seen_installer = False
         while time.monotonic() < deadline:
-            probed = probe_remote(target, args.ssh_port, accept_new=True)
-            if probed and probed.get("ID") == "gentoo" and (not old_boot_id or probed.get("BOOT_ID") != old_boot_id):
-                remote = probed
-                ok(f"Remote is online with fresh Gentoo ({probed.get('ARCH')})!")
-                break
+            probed = probe_remote(target, args.ssh_port, ephemeral=True)
+            if probed:
+                pid = probed.get("ID") or ""
+                if pid == "gentoo" and (not old_boot_id or probed.get("BOOT_ID") != old_boot_id):
+                    remote = probed
+                    ok(f"Remote is online with fresh Gentoo ({probed.get('ARCH')})!")
+                    break
+                if pid != "gentoo" and not seen_installer:
+                    seen_installer = True
+                    info(f"Remote is in RAM installer ({pid or 'live'}) — installing Gentoo...")
             time.sleep(10)
         else:
             die("timed out waiting for Gentoo to come online after reinstall")
+
+        run(["ssh-keygen", "-R", ssh_host], check=False, capture=True)
+        if args.ssh_port != 22:
+            run(["ssh-keygen", "-R", f"[{ssh_host}]:{args.ssh_port}"], check=False, capture=True)
+        accept_new = True
 
     heading(f"Bootstrapping LocezOS on {target} (alias={alias})")
     bootstrap_sh = (
