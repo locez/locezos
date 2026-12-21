@@ -1,5 +1,8 @@
 # Fish shell completions for locezos
 
+# Erase stale completions so hot-reloading in an existing shell never leaks old subcommands
+complete -c locezos -e
+
 function __locezos_hosts
     set -l bin (command -v locezos 2>/dev/null)
     if test -n "$bin"
