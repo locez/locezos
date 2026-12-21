@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 310" width="820" height="310" role="img" aria-label="LocezOS terminal card preview">
+  <defs>
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF9EC7" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#C8A2FF" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#7FE5C8" stop-opacity="0.7"/>
+    </linearGradient>
+    <radialGradient id="sakuraGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF9EC7" stop-opacity="0.28"/>
+      <stop offset="65%" stop-color="#C8A2FF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#141320" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="petalGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFD6E8"/>
+      <stop offset="100%" stop-color="#FF8EBF"/>
+    </linearGradient>
+    <linearGradient id="wandGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFE082"/>
+      <stop offset="100%" stop-color="#FF9EC7"/>
+    </linearGradient>
+    <linearGradient id="divGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF9EC7" stop-opacity="0.8"/>
+      <stop offset="60%" stop-color="#C8A2FF" stop-opacity="0.4"/>
+      <stop offset="100%" stop-color="#C8A2FF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer window frame -->
+  <rect x="2" y="2" width="816" height="306" rx="16" fill="#141320" stroke="url(#borderGrad)" stroke-width="1.5"/>
+
+  <!-- Top title bar -->
+  <path d="M 3 18 Q 3 3 18 3 L 802 3 Q 817 3 817 18 L 817 40 L 3 40 Z" fill="#1C1A2D"/>
+  <line x1="3" y1="40" x2="817" y2="40" stroke="#2D2946" stroke-width="1"/>
+
+  <!-- Pastel window controls -->
+  <circle cx="26" cy="21" r="5.5" fill="#FF9EC7"/>
+  <circle cx="46" cy="21" r="5.5" fill="#FFE082"/>
+  <circle cx="66" cy="21" r="5.5" fill="#7FE5C8"/>
+  <text x="410" y="25" text-anchor="middle" fill="#9AA5CE" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12">locezos — sakura terminal</text>
+
+  <!-- Prompt line -->
+  <text x="28" y="68" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14">
+    <tspan fill="#FF9EC7" font-weight="700">❯ </tspan>
+    <tspan fill="#E8E4F8">locezos card</tspan>
+  </text>
+
+  <!-- Left: Magical Girl Sakura Wand Emblem -->
+  <g transform="translate(124, 178)">
+    <circle cx="0" cy="-16" r="78" fill="url(#sakuraGlow)"/>
+
+    <!-- Subtle magic circle -->
+    <circle cx="0" cy="-16" r="46" fill="none" stroke="#FFC2DC" stroke-opacity="0.32" stroke-width="1.2" stroke-dasharray="4 4"/>
+    <circle cx="0" cy="-16" r="36" fill="none" stroke="#C8A2FF" stroke-opacity="0.38" stroke-width="1"/>
+
+    <!-- Wand stem & star pommel -->
+    <rect x="-1.6" y="20" width="3.2" height="54" rx="1.6" fill="url(#wandGrad)"/>
+    <path d="M -11 31 Q 0 22 11 31" fill="none" stroke="#FFE082" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M 0 69 L 3.2 76 L 10 79.2 L 3.2 82.4 L 0 89 L -3.2 82.4 L -10 79.2 L -3.2 76 Z" fill="#FFE082"/>
+
+    <!-- 5-petal sakura blossom -->
+    <g transform="translate(0, -16)">
+      <g fill="url(#petalGrad)" stroke="#FFE6F1" stroke-width="0.6">
+        <path d="M 0 0 C -10 -10 -12 -26 -3 -30 L 0 -25 L 3 -30 C 12 -26 10 -10 0 0 Z" transform="rotate(0)"/>
+        <path d="M 0 0 C -10 -10 -12 -26 -3 -30 L 0 -25 L 3 -30 C 12 -26 10 -10 0 0 Z" transform="rotate(72)"/>
+        <path d="M 0 0 C -10 -10 -12 -26 -3 -30 L 0 -25 L 3 -30 C 12 -26 10 -10 0 0 Z" transform="rotate(144)"/>
+        <path d="M 0 0 C -10 -10 -12 -26 -3 -30 L 0 -25 L 3 -30 C 12 -26 10 -10 0 0 Z" transform="rotate(216)"/>
+        <path d="M 0 0 C -10 -10 -12 -26 -3 -30 L 0 -25 L 3 -30 C 12 -26 10 -10 0 0 Z" transform="rotate(288)"/>
+      </g>
+      <circle cx="0" cy="0" r="6" fill="#FFE082"/>
+      <circle cx="0" cy="0" r="3" fill="#FFF7D6"/>
+    </g>
+
+    <!-- Floating sparkles -->
+    <path d="M -52 -52 L -50 -46 L -44 -44 L -50 -42 L -52 -36 L -54 -42 L -60 -44 L -54 -46 Z" fill="#C8A2FF"/>
+    <path d="M 52 -50 L 53.8 -45.5 L 58.5 -43.7 L 53.8 -41.9 L 52 -37.2 L 50.2 -41.9 L 45.5 -43.7 L 50.2 -45.5 Z" fill="#FFE082"/>
+    <path d="M 48 22 L 49.5 26 L 53.5 27.5 L 49.5 29 L 48 33 L 46.5 29 L 42.5 27.5 L 46.5 26 Z" fill="#FF9EC7"/>
+    <circle cx="-46" cy="24" r="2.2" fill="#7FE5C8"/>
+    <circle cx="28" cy="54" r="1.8" fill="#C8A2FF"/>
+    <circle cx="-26" cy="58" r="1.8" fill="#FFC2DC"/>
+  </g>
+
+  <!-- Right: Crisp Pixel-Aligned Host Card -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <!-- Card title -->
+    <text x="248" y="106" font-size="17" font-weight="700">
+      <tspan fill="#FF9EC7">LocezOS</tspan>
+      <tspan fill="#6E7699" font-weight="400">  ·  </tspan>
+      <tspan fill="#C8A2FF">mybox</tspan>
+    </text>
+    <rect x="248" y="118" width="530" height="1.5" rx="0.75" fill="url(#divGrad)"/>
+
+    <!-- Rows -->
+    <g font-size="14">
+      <text x="248" y="148" fill="#FF9EC7" font-weight="700">Kernel</text>
+      <text x="348" y="148" fill="#E6E2F5">x86_64 · 6.18-gentoo-dist-bin</text>
+
+      <text x="248" y="175" fill="#FF9EC7" font-weight="700">Profile</text>
+      <text x="348" y="175" fill="#E6E2F5">myos-blooms:hosts/mybox</text>
+
+      <text x="248" y="202" fill="#FF9EC7" font-weight="700">Packages</text>
+      <text x="348" y="202" fill="#E6E2F5">@profile 33 · world 0</text>
+
+      <text x="248" y="229" fill="#FF9EC7" font-weight="700">Services</text>
+      <text x="348" y="229" fill="#7FE5C8">4/4 ready</text>
+
+      <text x="248" y="256" fill="#FF9EC7" font-weight="700">Mixins</text>
+      <text x="348" y="256" fill="#C8A2FF">binpkg · base · tools · hardening</text>
+
+      <text x="248" y="283" fill="#FF9EC7" font-weight="700">Status</text>
+      <text x="348" y="283" fill="#7FE5C8" font-weight="700">✦ In full bloom</text>
+    </g>
+  </g>
+</svg>
