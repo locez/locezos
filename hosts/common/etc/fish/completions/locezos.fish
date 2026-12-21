@@ -29,27 +29,36 @@ complete -c locezos -s h -l help -d "Show help message"
 # Subcommands
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -d "✦ Transform & reconcile declared layers (default: all)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "✧ Inspect drift across Portage, /etc, services, eselect & @world"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff     -d "Show unified diff against /etc/portage and/or /etc"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a gather   -d "✦ Gather zz-autounmask fragments from /etc/portage into repo"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff     -d "Show unified diff against /etc/portage, /etc, and/or kernel .config"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a gather   -d "✦ Gather zz-autounmask fragments and/or kernel .config into repo"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seal     -d "✦ Seal /etc/portage and world into a backup archive"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a crossdev -d "Provision or preview declared crossdev toolchains"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a check    -d "Run emerge pretend @world and eix-test-obsolete"
 
 # bloom targets & options
-set -l bloom_targets all portage etc services eselect
-complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a all      -d "All layers (Portage, /etc, services, eselect)"
+set -l bloom_targets all portage etc services eselect kernel
+complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a all      -d "All layers (Portage, /etc, services, eselect, seed kernel)"
 complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a portage  -d "Sync profile repo, make.profile, and /etc/portage"
 complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a etc      -d "Install whitelisted /etc configs (never deletes)"
 complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a services -d "Reconcile system & user systemd units"
 complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a eselect  -d "Apply declared eselect defaults"
+complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a kernel   -d "Deploy tracked kernel .config into /usr/src/linux/.config"
 complete -c locezos -n "__fish_seen_subcommand_from bloom" -s n -l dry-run -d "Preview changes without modifying the system"
 
 # diff scopes
-set -l diff_scopes all portage etc
-complete -c locezos -n "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from $diff_scopes" -a all     -d "Diff both /etc/portage and whitelisted /etc"
+set -l diff_scopes all portage etc kernel
+complete -c locezos -n "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from $diff_scopes" -a all     -d "Diff /etc/portage, whitelisted /etc, and kernel .config"
 complete -c locezos -n "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from $diff_scopes" -a portage -d "Diff /etc/portage overrides"
 complete -c locezos -n "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from $diff_scopes" -a etc     -d "Diff whitelisted /etc configs"
+complete -c locezos -n "__fish_seen_subcommand_from diff; and not __fish_seen_subcommand_from $diff_scopes" -a kernel  -d "Diff tracked kernel .config against live kernel config"
+
+# gather scopes & options
+set -l gather_scopes all portage kernel
+complete -c locezos -n "__fish_seen_subcommand_from gather; and not __fish_seen_subcommand_from $gather_scopes" -a all     -d "Gather autounmask fragments & tracked kernel .config"
+complete -c locezos -n "__fish_seen_subcommand_from gather; and not __fish_seen_subcommand_from $gather_scopes" -a portage -d "Gather zz-autounmask fragments from /etc/portage"
+complete -c locezos -n "__fish_seen_subcommand_from gather; and not __fish_seen_subcommand_from $gather_scopes" -a kernel  -d "Gather live kernel .config (/usr/src/linux/.config or /proc/config.gz)"
+complete -c locezos -n "__fish_seen_subcommand_from gather" -l running -d "Read kernel config from /proc/config.gz instead of /usr/src/linux/.config"
 
 # crossdev options
 complete -c locezos -n "__fish_seen_subcommand_from crossdev" -s n -l dry-run -d "Preview target cfg via crossdev --show-target-cfg"

@@ -7,6 +7,7 @@ import argparse
 import datetime
 import difflib
 import filecmp
+import gzip
 import os
 import platform
 import shutil
@@ -20,6 +21,9 @@ REPO_ROOT = Path(__file__).resolve().parent
 REPO_DST = Path("/var/db/repos/gentoo-config")
 PORTAGE_DST = Path("/etc/portage")
 WORLD_FILE = Path("/var/lib/portage/world")
+KERNEL_LINK = Path("/usr/src/linux")
+KERNEL_DOTCONFIG = KERNEL_LINK / ".config"
+PROC_CONFIG_GZ = Path("/proc/config.gz")
 
 PORTAGE_FILES = ("make.conf", "sets.conf", "smart-live-rebuild.conf")
 PORTAGE_DIRS = (
@@ -372,6 +376,71 @@ def check_or_apply_eselect(host: str, host_dir: Path, *, apply: bool, dry_run: b
     return changed
 
 
+def kernel_config_path(host_dir: Path) -> Path:
+    return host_dir / "kernel" / "config"
+
+
+def read_live_kernel_config(*, prefer_running: bool = False) -> tuple[str | None, str | None]:
+    if not prefer_running and KERNEL_DOTCONFIG.is_file():
+        return KERNEL_DOTCONFIG.read_text(errors="replace"), str(KERNEL_DOTCONFIG)
+    if PROC_CONFIG_GZ.is_file():
+        with gzip.open(PROC_CONFIG_GZ, "rt", encoding="utf-8", errors="replace") as fh:
+            return fh.read(), str(PROC_CONFIG_GZ)
+    return None, None
+
+
+def inspect_kernel(host_dir: Path) -> tuple[str, str | None, str | None, str | None]:
+    """Return (state, live_src, live_text, repo_text).
+
+    state is one of: NONE, SEED, NO_LIVE, OK, DIFF.
+    """
+    repo_cfg = kernel_config_path(host_dir)
+    if not repo_cfg.is_file():
+        return "NONE", None, None, None
+    repo_text = repo_cfg.read_text(errors="replace")
+    if KERNEL_LINK.is_dir() and not KERNEL_DOTCONFIG.is_file():
+        return "SEED", None, None, repo_text
+    live_text, live_src = read_live_kernel_config()
+    if live_text is None:
+        return "NO_LIVE", None, None, repo_text
+    state = "OK" if live_text == repo_text else "DIFF"
+    return state, live_src, live_text, repo_text
+
+
+def apply_kernel(host: str, host_dir: Path, *, dry_run: bool, explicit: bool) -> bool:
+    heading(f"Kernel .config ({'preview, ' if dry_run else ''}host={host})")
+    repo_cfg = kernel_config_path(host_dir)
+    state, live_src, _, _ = inspect_kernel(host_dir)
+    if state == "NONE":
+        info(f"No kernel config tracked for host={host}")
+        return False
+
+    rel_repo = repo_cfg.relative_to(REPO_ROOT)
+    if explicit and not KERNEL_LINK.is_dir():
+        warn(f"{KERNEL_LINK} not found; cannot deploy {rel_repo}")
+        return False
+    if state == "OK":
+        ok(f"{live_src} matches {rel_repo}")
+        return False
+    if state == "NO_LIVE":
+        info(f"Neither {KERNEL_DOTCONFIG} nor {PROC_CONFIG_GZ} found; skipping")
+        return False
+    if state == "DIFF" and not explicit:
+        warn(f"{live_src} differs from {rel_repo} (not overwritten)")
+        info("Run 'locezos gather kernel' to save live config, or 'locezos bloom kernel' to overwrite")
+        return False
+
+    tag = "SEED" if state == "SEED" else "UPDATE"
+    if dry_run:
+        warn(f"[{tag}] {KERNEL_DOTCONFIG} (644) <- {rel_repo}")
+        return True
+    info(f"Installing {KERNEL_DOTCONFIG} (644)")
+    run(["install", "-m", "644", "-o", "root", "-g", "root", str(repo_cfg), str(KERNEL_DOTCONFIG)], sudo=True)
+    ok(f"{'Seeded' if state == 'SEED' else 'Deployed'} {KERNEL_DOTCONFIG} <- {rel_repo}")
+    info(f"Next: cd {KERNEL_LINK} && sudo make olddefconfig")
+    return True
+
+
 def load_profile_and_world() -> tuple[set[str] | None, set[str]]:
     world = set(read_entries(WORLD_FILE)) if WORLD_FILE.is_file() else set()
     try:
@@ -406,16 +475,8 @@ def check_world_drift() -> None:
         info(f"{len(adhoc)} ad-hoc world package(s) not in mixins: {', '.join(adhoc)}")
 
 
-def show_unified_diff(src: Path, dst: Path) -> None:
-    src_lines = src.read_text(errors="replace").splitlines(keepends=True)
-    if dst.is_file():
-        dst_lines = dst.read_text(errors="replace").splitlines(keepends=True)
-        fromfile = str(dst)
-    else:
-        dst_lines = []
-        fromfile = f"{dst} (missing)"
-    diff = list(difflib.unified_diff(dst_lines, src_lines, fromfile=fromfile, tofile=str(src.relative_to(REPO_ROOT))))
-    for line in diff:
+def print_unified_diff(from_lines: list[str], to_lines: list[str], fromfile: str, tofile: str) -> None:
+    for line in difflib.unified_diff(from_lines, to_lines, fromfile=fromfile, tofile=tofile):
         if line.startswith(("+++", "---")):
             print(paint("bold", line), end="")
         elif line.startswith("+"):
@@ -426,6 +487,17 @@ def show_unified_diff(src: Path, dst: Path) -> None:
             print(paint("star", line), end="")
         else:
             print(line, end="")
+
+
+def show_unified_diff(src: Path, dst: Path) -> None:
+    src_lines = src.read_text(errors="replace").splitlines(keepends=True)
+    if dst.is_file():
+        dst_lines = dst.read_text(errors="replace").splitlines(keepends=True)
+        fromfile = str(dst)
+    else:
+        dst_lines = []
+        fromfile = f"{dst} (missing)"
+    print_unified_diff(dst_lines, src_lines, fromfile, str(src.relative_to(REPO_ROOT)))
 
 
 def cmd_card(args: argparse.Namespace) -> None:
@@ -440,11 +512,13 @@ def cmd_card(args: argparse.Namespace) -> None:
     prof, world = load_profile_and_world()
     svc_rows = inspect_services(host_dir)
     es_rows = inspect_eselect(host_dir)
+    k_state, _, _, _ = inspect_kernel(host_dir)
     p_drift = len(portage_drift(args.host, common, host_dir))
     e_drift = len(etc_drift(common, host_dir))
     s_drift = sum(1 for r in svc_rows if not r[4])
     es_drift = sum(1 for r in es_rows if not r[3])
-    total_drift = p_drift + e_drift + s_drift + es_drift
+    k_seed = 1 if k_state == "SEED" else 0
+    total_drift = p_drift + e_drift + s_drift + es_drift + k_seed
 
     cur_prof = os.readlink(PORTAGE_DST / "make.profile") if (PORTAGE_DST / "make.profile").is_symlink() else "unset"
     prof_label = cur_prof.split("profiles/", 1)[-1] if "profiles/" in cur_prof else cur_prof
@@ -463,11 +537,20 @@ def cmd_card(args: argparse.Namespace) -> None:
     svc_ok = sum(1 for r in svc_rows if r[4])
     svc_val = f"{svc_ok}/{len(svc_rows)} ready" if svc_rows else "none"
     es_val = ", ".join(f"{m}={c}" for m, c, _, _ in es_rows) if es_rows else "none"
-    bloom_val = (
-        paint("mint", "✦ In full bloom")
-        if total_drift == 0
-        else paint("gold", f"✿ {total_drift} change(s) pending (run 'locezos bloom')")
-    )
+    kernel_val = f"{platform.machine()} · {platform.release()}"
+    if k_state == "OK":
+        kernel_val += f" ({paint('mint', 'config ✓')})"
+    elif k_state == "SEED":
+        kernel_val += f" ({paint('gold', 'seed ready')})"
+    elif k_state == "DIFF":
+        kernel_val += f" ({paint('gold', 'config diff')})"
+
+    if total_drift > 0:
+        bloom_val = paint("gold", f"✿ {total_drift} change(s) pending (run 'locezos bloom')")
+    elif k_state == "DIFF":
+        bloom_val = paint("gold", "✿ kernel .config drifted (gather kernel / bloom kernel)")
+    else:
+        bloom_val = paint("mint", "✦ In full bloom")
 
     mixin_lines: list[str] = []
     cur_line = ""
@@ -485,7 +568,7 @@ def cmd_card(args: argparse.Namespace) -> None:
     lines = [
         paint("sakura", f"✿ LocezOS") + paint("mist", " · ") + paint("star", args.host),
         paint("petal", "─" * 48),
-        f"{paint('sakura', 'Kernel  ')} {platform.machine()} · {platform.release()}",
+        f"{paint('sakura', 'Kernel  ')} {kernel_val}",
         f"{paint('sakura', 'Profile ')} gentoo-config:{prof_label}",
         f"{paint('sakura', 'Packages')} {pkg_val}",
         f"{paint('sakura', 'Services')} {svc_val}",
@@ -520,6 +603,24 @@ def cmd_diff(args: argparse.Namespace) -> None:
     if args.scope in ("all", "etc"):
         for rel, src in collect_etc_map(common, host_dir).items():
             show_unified_diff(src, Path("/etc") / rel)
+    if args.scope in ("all", "kernel"):
+        repo_cfg = kernel_config_path(host_dir)
+        state, live_src, live_text, repo_text = inspect_kernel(host_dir)
+        if state == "NONE":
+            if args.scope == "kernel":
+                info(f"No kernel config tracked for host={args.host}")
+        elif state == "SEED":
+            info(f"{KERNEL_DOTCONFIG} is missing; run 'locezos bloom kernel' to seed from {repo_cfg.relative_to(REPO_ROOT)}")
+        elif state == "NO_LIVE":
+            if args.scope == "kernel":
+                info(f"Neither {KERNEL_DOTCONFIG} nor {PROC_CONFIG_GZ} found")
+        elif state == "DIFF" and live_src and live_text is not None and repo_text is not None:
+            print_unified_diff(
+                live_text.splitlines(keepends=True),
+                repo_text.splitlines(keepends=True),
+                live_src,
+                str(repo_cfg.relative_to(REPO_ROOT)),
+            )
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -529,6 +630,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     apply_etc(args.host, common, host_dir, dry_run=True)
     check_or_apply_services(args.host, host_dir, apply=False, dry_run=True)
     check_or_apply_eselect(args.host, host_dir, apply=False, dry_run=True)
+    apply_kernel(args.host, host_dir, dry_run=True, explicit=False)
     check_world_drift()
 
 
@@ -536,7 +638,7 @@ def cmd_bloom(args: argparse.Namespace) -> None:
     common, host_dir, _ = host_paths(args.host)
     mode = f"preview:{args.target}" if args.dry_run else args.target
     banner(f"✿ LocezOS · Bloom ✦ host: {args.host} [{mode}]")
-    targets = ["portage", "etc", "services", "eselect"] if args.target == "all" else [args.target]
+    targets = ["portage", "etc", "services", "eselect", "kernel"] if args.target == "all" else [args.target]
     changed = False
     for tgt in targets:
         if tgt == "portage":
@@ -547,6 +649,8 @@ def cmd_bloom(args: argparse.Namespace) -> None:
             changed |= check_or_apply_services(args.host, host_dir, apply=True, dry_run=args.dry_run)
         elif tgt == "eselect":
             changed |= check_or_apply_eselect(args.host, host_dir, apply=True, dry_run=args.dry_run)
+        elif tgt == "kernel":
+            changed |= apply_kernel(args.host, host_dir, dry_run=args.dry_run, explicit=(args.target == "kernel"))
 
     print()
     if args.dry_run:
@@ -571,13 +675,35 @@ def cmd_seal(args: argparse.Namespace) -> None:
 
 def cmd_gather(args: argparse.Namespace) -> None:
     _, host_dir, _ = host_paths(args.host)
-    heading(f"Gathering autounmask fragments -> {host_dir.relative_to(REPO_ROOT)}")
-    for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
-        src = PORTAGE_DST / rel
-        dst = host_dir / rel
-        if src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
+    if args.running and args.scope == "portage":
+        die("--running only applies when gathering kernel config")
+
+    if args.scope in ("all", "portage"):
+        heading(f"Gathering autounmask fragments -> {host_dir.relative_to(REPO_ROOT)}")
+        for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
+            src = PORTAGE_DST / rel
+            dst = host_dir / rel
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+
+    repo_cfg = kernel_config_path(host_dir)
+    if args.scope == "kernel" or args.running or (args.scope == "all" and repo_cfg.is_file()):
+        rel_repo = repo_cfg.relative_to(REPO_ROOT)
+        heading(f"Gathering kernel .config -> {rel_repo}")
+        live_text, live_src = read_live_kernel_config(prefer_running=args.running)
+        if live_text is None:
+            missing = str(PROC_CONFIG_GZ) if args.running else f"{KERNEL_DOTCONFIG} or {PROC_CONFIG_GZ}"
+            if args.scope == "kernel":
+                die(f"cannot read live kernel config ({missing} not found)")
+            info(f"Skipped kernel config ({missing} not found)")
+        elif repo_cfg.is_file() and repo_cfg.read_text(errors="replace") == live_text:
+            ok(f"{rel_repo} is already up to date with {live_src}")
+        else:
+            repo_cfg.parent.mkdir(parents=True, exist_ok=True)
+            repo_cfg.write_text(live_text, encoding="utf-8")
+            ok(f"Gathered {rel_repo} <- {live_src}")
+
     run(["git", "-C", str(REPO_ROOT), "status", "-s"])
 
 
@@ -617,18 +743,21 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     p_bloom = sub.add_parser("bloom", help="✦ Transform & reconcile declared layers (default: all)")
-    p_bloom.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect"), default="all")
+    p_bloom.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel"), default="all")
     p_bloom.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
     p_bloom.set_defaults(func=cmd_bloom)
 
     sub.add_parser("card", help="✿ Display LocezOS host card & active mixins").set_defaults(func=cmd_card)
-    sub.add_parser("status", help="✧ Inspect drift across Portage, /etc, services, eselect & @world").set_defaults(func=cmd_status)
+    sub.add_parser("status", help="✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world").set_defaults(func=cmd_status)
 
-    p_diff = sub.add_parser("diff", help="Show unified diff against /etc/portage and/or /etc")
-    p_diff.add_argument("scope", nargs="?", choices=("all", "portage", "etc"), default="all")
+    p_diff = sub.add_parser("diff", help="Show unified diff against /etc/portage, /etc, and/or kernel .config")
+    p_diff.add_argument("scope", nargs="?", choices=("all", "portage", "etc", "kernel"), default="all")
     p_diff.set_defaults(func=cmd_diff)
 
-    sub.add_parser("gather", help="✦ Gather zz-autounmask fragments from /etc/portage into repo").set_defaults(func=cmd_gather)
+    p_gather = sub.add_parser("gather", help="✦ Gather zz-autounmask fragments and/or kernel .config into repo")
+    p_gather.add_argument("scope", nargs="?", choices=("all", "portage", "kernel"), default="all")
+    p_gather.add_argument("--running", action="store_true", help="Read live kernel config from /proc/config.gz instead of /usr/src/linux/.config")
+    p_gather.set_defaults(func=cmd_gather)
     sub.add_parser("seal", help="✦ Seal /etc/portage and world into a backup archive under /root/").set_defaults(func=cmd_seal)
 
     p_cd = sub.add_parser("crossdev", help="Provision or preview declared crossdev toolchains")

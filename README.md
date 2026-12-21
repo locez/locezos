@@ -24,27 +24,29 @@ locezos bloom
 # Show your magical host card & active mixins
 locezos card
 
-# Inspect drift across Portage, /etc, services, eselect & @world
+# Inspect drift across Portage, /etc, services, eselect, kernel & @world
 locezos status
 
-# Reconcile everything (or a single layer: portage / etc / services / eselect)
+# Reconcile everything (or a single layer: portage / etc / services / eselect / kernel)
 locezos bloom --dry-run
 locezos bloom
 locezos bloom etc
+locezos bloom kernel             # Deploy hosts/<host>/kernel/config -> /usr/src/linux/.config
 
 # Other spells
-locezos diff [all|portage|etc]   # Unified color diff
-locezos gather                   # Gather zz-autounmask fragments into repo
-locezos seal                     # Seal /etc/portage & world backup archive
-locezos crossdev [--dry-run]     # Provision declared cross-toolchains
-locezos check                    # emerge -pvuDN @world + eix-test-obsolete
+locezos diff [all|portage|etc|kernel]      # Unified color diff
+locezos gather [all|portage|kernel]        # Gather autounmask &/or latest kernel .config
+locezos gather kernel --running            # Gather directly from /proc/config.gz
+locezos seal                               # Seal /etc/portage & world backup archive
+locezos crossdev [--dry-run]               # Provision declared cross-toolchains
+locezos check                              # emerge -pvuDN @world + eix-test-obsolete
 ```
 
 ---
 
 ## ✦ Architecture
 
-- **`locezos`**: zero-dependency Python 3 CLI orchestrating Portage profiles, whitelisted `/etc` configs, systemd system/user services, `eselect` defaults, and `crossdev` targets (`Makefile` is a thin entrypoint).
+- **`locezos`**: zero-dependency Python 3 CLI orchestrating Portage profiles, whitelisted `/etc` configs, systemd system/user services, `eselect` defaults, tracked kernel `.config`, and `crossdev` targets (`Makefile` is a thin entrypoint).
 - **`metadata/layout.conf` & `profiles/repo_name`**: turns this repository into a native Portage profile repo (`portage-2` + `profile-set` + `profile-repo-deps`) synced to `/var/db/repos/gentoo-config`.
 - **`profiles/mixins/`**: cross-architecture, domain-focused composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
 
@@ -67,7 +69,7 @@ locezos check                    # emerge -pvuDN @world + eix-test-obsolete
 - **`profiles/hosts/<host>/`**: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware flags, host-only packages/masks; inherited packages can be excluded via `-cat/pkg`):
   - **`gentoo`**: x86_64 workstation (Ryzen 9 9950X3D + RTX 5070 Ti + Radeon 610M + ZFS + XanMod)
   - **`mortis`**: ARM64 server/SBC (RK3588 Cortex-A76/A55 + distcc + K8s/network stack)
-- **`hosts/`**: thin `/etc/portage` overrides, whitelisted public-safe `/etc` configs (`hosts/{common,<host>}/etc/`, including `pinentry-auto` GUI/TTY routing, `motd`, and fish completions), declared `services` / `user-services` (prefix with `-` to disable conflicting units), `eselect` defaults, and `crossdev.targets`.
+- **`hosts/`**: thin `/etc/portage` overrides, whitelisted public-safe `/etc` configs (`hosts/{common,<host>}/etc/`, including `pinentry-auto` GUI/TTY routing, `motd`, and fish completions), optional tracked kernel `.config` (`hosts/<host>/kernel/config`), declared `services` / `user-services` (prefix with `-` to disable conflicting units), `eselect` defaults, and `crossdev.targets`.
 
 ---
 
@@ -75,4 +77,5 @@ locezos check                    # emerge -pvuDN @world + eix-test-obsolete
 
 - Unmanaged system/tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `binrepos.conf/`, `env/clang.conf`) are never overwritten or deleted by `locezos bloom portage`.
 - `locezos bloom etc` installs whitelisted files individually with preserved executable bits (`0755`/`0644`) and never deletes unmanaged `/etc` files.
+- `locezos bloom` only auto-seeds `/usr/src/linux/.config` when `/usr/src/linux` exists without a `.config`; it never overwrites a modified `.config` unless you explicitly run `locezos bloom kernel` (or save your live changes first via `locezos gather kernel`).
 - When `emerge --autounmask-write` appends temporary rules to `/etc/portage/*/zz-autounmask`, run `locezos gather && git diff` and fold permanent rules into `profiles/mixins/` or `profiles/hosts/`.
