@@ -182,7 +182,7 @@ def cmd_seed(args: argparse.Namespace) -> None:
         "## Quickstart\n\n"
         "```bash\n"
         "make link\n"
-        f"{config.PROG} init --preset vps\n"
+        f"{config.PROG} init --preset server\n"
         f"{config.PROG} bloom && {config.PROG} weave --sync\n"
         "```\n\n"
         "## Custom Mixins\n\n"
@@ -205,7 +205,7 @@ def cmd_seed(args: argparse.Namespace) -> None:
     ui.ok(f"Custom mixins directory ready: {dest / 'profiles' / 'mixins'}")
     print()
     ui.info("Next: scaffold your first host (or add custom mixins under profiles/mixins/<name>/):")
-    print(ui.paint("sakura", f"  {config.PROG} init --preset vps && {config.PROG} bloom && {config.PROG} weave --sync"))
+    print(ui.paint("sakura", f"  {config.PROG} init --preset server && {config.PROG} bloom && {config.PROG} weave --sync"))
 
 
 def cmd_init(args: argparse.Namespace) -> None:

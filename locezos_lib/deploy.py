@@ -293,6 +293,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     activate_sh = (
         'set -eu; SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; '
         f"{q_alias} --host {q_host} bloom services; "
+        "$SUDO sysctl --system >/dev/null 2>&1 || true; "
         "if [ -f /etc/ssh/sshd_config.d/90-locezos-hardening.conf ] && [ -s ~/.ssh/authorized_keys ]; then "
         "  $SUDO sshd -t && $SUDO systemctl reload sshd; "
         "fi; "

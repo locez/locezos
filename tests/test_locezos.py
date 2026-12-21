@@ -50,7 +50,7 @@ class TestRenderHelpers(unittest.TestCase):
 
     def test_render_motd_custom_alias(self) -> None:
         with mock.patch.object(config, "PROG", "myos"), mock.patch.object(config, "BRAND", "myos"):
-            motd = init_host.render_motd("vps01", "x86_64", "vps")
+            motd = init_host.render_motd("vps01", "x86_64", "server")
         lines = motd.splitlines()
         self.assertEqual(len(lines), 4)
         self.assertEqual(len({len(line) for line in lines}), 1)
@@ -113,10 +113,10 @@ class TestInitHost(unittest.TestCase):
         ):
             init_host.cmd_init(args)
 
-    def test_init_vps_preset_with_hardening(self) -> None:
+    def test_init_server_preset_with_hardening(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_temp_repo(Path(tmp))
-            self._run_init(repo, ["testvps", "--preset", "vps", "--arch", "amd64", "--v3", "--ssh-port", "2222"])
+            self._run_init(repo, ["testvps", "--preset", "server", "--arch", "amd64", "--v3", "--ssh-port", "2222"])
 
             prof_dir = repo / "profiles" / "hosts" / "testvps"
             host_dir = repo / "hosts" / "testvps"
@@ -159,7 +159,7 @@ class TestInitHost(unittest.TestCase):
             base = Path(tmp)
             framework = _make_temp_repo(base / "locezos")
             garden = _make_temp_repo(base / "locezos-blooms", repo_name="locezos-blooms", with_mixins=False)
-            self._run_init(framework, ["edgevps", "--preset", "vps", "--arch", "amd64"], garden=garden)
+            self._run_init(framework, ["edgevps", "--preset", "server", "--arch", "amd64"], garden=garden)
 
             parent_text = (garden / "profiles" / "hosts" / "edgevps" / "parent").read_text()
             self.assertIn("locezos:mixins/binpkg", parent_text)
@@ -413,7 +413,7 @@ class TestSystemAndCli(unittest.TestCase):
             (["seal"], "seal"),
             (["crossdev", "--dry-run"], "crossdev"),
             (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
-            (["init", "myvps", "--preset", "vps", "--no-binpkg"], "init"),
+            (["init", "myvps", "--preset", "server", "--no-binpkg"], "init"),
             (["deploy", "root@example.com", "--reinstall", "--dry-run"], "deploy"),
             (["mixins", "--tier", "core", "--pure"], "mixins"),
             (["lint", "--strict"], "lint"),

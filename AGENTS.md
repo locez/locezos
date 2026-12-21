@@ -14,7 +14,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
   - Host profile entrypoints (`parent` composes Gentoo base profile + `locezos:mixins/<domain>` cross-repo, or `../../mixins/<domain>` in single-repo mode; hardware `make.defaults`; host-only `packages` / `package.use` / `package.mask`; exclude inherited packages via `-cat/pkg`).
   - Thin `/etc/portage/` overrides (`make.conf`, `repos.conf/`, optional `binrepos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`), whitelisted `/etc/` files under `etc/` (preserve `+x` bit), `services` / `user-services` (prefix with `-` to disable), `eselect`, `crossdev.targets`, and optional tracked `kernel/config`.
 - **`hosts/common/`** (in `locezos`; optionally extended/overridden by `<garden>/hosts/common/`):
-  - Shared `repos.conf/` and whitelisted `/etc/` files (`gnupg/pinentry-auto`, `fish/completions/locezos.fish`, locale defaults).
+  - Shared `repos.conf/` and whitelisted `/etc/` files (`fish/conf.d/60-locezos-shell.fish`, `fish/completions/locezos.fish`, `gnupg/pinentry-auto`, `sysctl.d/99-bbr.conf`, locale defaults).
 
 ## Portage Profile Syntax Constraints (Important)
 - Profile `package.use` and `package.accept_keywords` do **NOT** allow `*/*` wildcards or `USE_EXPAND:` colon syntax.
@@ -26,8 +26,8 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 0. **Bootstrap a new garden / machine / VPS**:
    - New personal garden repo: `locezos seed [~/my-blooms]` (creates Portage garden repo with `masters = gentoo locezos`, custom `profiles/mixins/` dir, `repos.conf`, `Makefile`, `git init`, and binds `~/.config/locezos/garden`).
    - Custom garden mixins: place new or overriding mixins in `<garden>/profiles/mixins/<name>/` (optionally with `parent` referencing `locezos:mixins/<upstream>`); `locezos init` discovers and prioritizes them automatically.
-   - Local on Gentoo: `locezos init [host] --preset vps|server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
-   - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset vps] [--reinstall] [--name <alias>]`.
+   - Local on Gentoo: `locezos init [host] --preset server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
+   - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset server] [--reinstall] [--name <alias>]`.
    - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` for `binpkg`, `sshd`/`nftables`/`fail2ban` for `hardening`, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).
 1. **Add or modify a package / USE flag**:
    - Place shared packages in the matching `profiles/mixins/<domain>/packages` (and USE/keywords alongside it), or host-only packages in `profiles/hosts/<host>/packages`.

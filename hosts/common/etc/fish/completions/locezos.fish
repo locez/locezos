@@ -68,7 +68,7 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a weave    -d "✦ Sync Portage & weave packages (default: fast @profile; or world)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune    -d "✦ Deselect redundant world entries & run emerge --depclean"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seed     -d "✦ Seed a standalone personal garden repository (with custom mixins support)"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init     -d "✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init     -d "✦ Scaffold a new LocezOS host profile & config (server/desktop/minimal)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a deploy   -d "✦ Deploy LocezOS to a remote VPS/host over SSH (optional Gentoo reinstall)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mixins   -d "✿ List available mixins (upstream + custom garden) with arches & overlays"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a lint     -d "✦ Validate Portage profile syntax, mixins.toml & hygiene rules"
@@ -107,7 +107,7 @@ complete -c locezos -n "__fish_seen_subcommand_from seed" -l no-link -d "Do not 
 complete -c locezos -n "__fish_seen_subcommand_from seed" -l force -d "Overwrite scaffold files if garden exists"
 
 # init options
-complete -c locezos -n "__fish_seen_subcommand_from init" -l preset -x -a "vps server desktop minimal" -d "Mixin preset (default: vps)"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l preset -x -a "server desktop minimal" -d "Out-of-the-box preset (default: server)"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l mixins -x -d "Comma-separated mixin list"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l binhost -x -a "official ustc tuna" -d "Gentoo binpkg mirror (default: official)"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l arch -x -a "auto amd64 arm64" -d "Target architecture (default: auto)"
@@ -120,7 +120,7 @@ complete -c locezos -n "__fish_seen_subcommand_from init" -l force -d "Overwrite
 # deploy options
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l host-name -x -a "(__locezos_hosts)" -d "Host config name under hosts/"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l name -x -d "CLI command alias to install on target"
-complete -c locezos -n "__fish_seen_subcommand_from deploy" -l preset -x -a "vps server desktop minimal" -d "Mixin preset when initializing (default: vps)"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l preset -x -a "server desktop minimal" -d "Out-of-the-box preset when initializing (default: server)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l mixins -x -d "Comma-separated mixin list"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l binhost -x -a "official ustc tuna" -d "Gentoo binpkg & reinstall mirror (default: official)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l ssh-port -x -d "SSH port (default: 22)"

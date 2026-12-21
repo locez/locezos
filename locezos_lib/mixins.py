@@ -139,6 +139,15 @@ def cmd_mixins(args: argparse.Namespace) -> None:
         ui.info("No mixins match the requested filter.")
         return
 
+    if not args.tier:
+        ui.heading("Presets (out-of-the-box via 'init --preset <name>')")
+        for pname, pmixins in config.INIT_PRESETS.items():
+            summary = config.PRESET_SUMMARIES.get(pname, "")
+            print(f"  {ui.paint('sakura', f'{pname:<15}')} {ui.paint('star', ' · '.join(pmixins))}")
+            if summary:
+                print(f"  {'':<15} {ui.paint('mist', summary)}")
+        print()
+
     print(ui.paint("mist", f"  {'MIXIN':<15} {'ARCH':<12} {'EXTRA OVERLAY':<20} SUMMARY"))
 
     def _print_row(m: MixinInfo, *, is_garden: bool = False) -> None:

@@ -94,10 +94,15 @@ PORTAGE_DIRS = (
 PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
 
 INIT_PRESETS: dict[str, tuple[str, ...]] = {
-    "vps": ("binpkg", "base", "tools", "hardening"),
-    "server": ("binpkg", "base", "tools", "hardening", "containers"),
+    "server": ("binpkg", "base", "tools", "hardening"),
     "desktop": ("binpkg", "base", "tools", "dev", "desktop-plasma", "media"),
     "minimal": ("binpkg", "base"),
+}
+
+PRESET_SUMMARIES: dict[str, str] = {
+    "server": "VPS & headless servers: signed binpkg, modern CLI, sshd/nftables/fail2ban & TCP BBR",
+    "desktop": "KDE Plasma Wayland workstation: PipeWire, Alacritty, Firefox, dev tools & media",
+    "minimal": "Minimal Gentoo foundation: signed binpkg + core shell essentials",
 }
 
 BINHOST_MIRRORS: dict[str, tuple[str, str]] = {
