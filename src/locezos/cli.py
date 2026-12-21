@@ -1,4 +1,4 @@
-"""Core CLI subcommands (card, diff, status, bloom) and argument parser."""
+"""Core CLI subcommands (card, diff, status, bloom), parser, and plugin dispatch."""
 
 from __future__ import annotations
 
@@ -10,34 +10,36 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import completions, config, deploy, init_host, layers, mixins, packages, portage, system, ui
+from . import completions, config, deploy, init_host, layers, mixins, packages, plugins, portage, system, ui
+from .context import Context
 
 
-def cmd_card(args: argparse.Namespace) -> None:
-    common, host_dir, prof_dir = system.host_paths(args.host)
+def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
 
-    mixins = [
+    mixin_names = [
         line.split("mixins/", 1)[1]
-        for line in system.read_entries(prof_dir / "parent")
+        for line in system.read_entries(spec.prof_dir / "parent")
         if "mixins/" in line
     ]
-    prof, world, missing = portage.load_profile_and_world()
-    svc_rows = layers.inspect_services(host_dir)
-    es_rows = layers.inspect_eselect(host_dir)
-    k_state, _, _, _ = layers.inspect_kernel(host_dir)
-    p_drift = len(portage.portage_drift(args.host, common, host_dir))
-    e_drift = len(layers.etc_drift(common, host_dir))
-    s_drift = sum(1 for r in svc_rows if not r[4])
-    es_drift = sum(1 for r in es_rows if not r[3])
-    k_seed = 1 if k_state == "SEED" else 0
+    prof, world, missing = portage.load_profile_and_world(ctx)
+    svc_rows = layers.inspect_services(spec)
+    es_rows = layers.inspect_eselect(spec)
+    ks = layers.inspect_kernel(ctx, spec)
+    p_drift = len(portage.plan_portage(ctx, spec))
+    e_drift = len(layers.plan_etc(spec))
+    s_drift = sum(1 for r in svc_rows if not r.is_ok)
+    es_drift = sum(1 for r in es_rows if not r.is_ok)
+    k_seed = 1 if ks.state == "SEED" else 0
     total_drift = p_drift + e_drift + s_drift + es_drift + k_seed
 
-    cur_prof = os.readlink(config.PORTAGE_DST / "make.profile") if (config.PORTAGE_DST / "make.profile").is_symlink() else "unset"
+    profile_link = ctx.portage_dst / "make.profile"
+    cur_prof = os.readlink(profile_link) if profile_link.is_symlink() else "unset"
     prof_label = cur_prof.split("profiles/", 1)[-1] if "profiles/" in cur_prof else cur_prof
     prof_repo = (
         cur_prof.split("/repos/", 1)[1].split("/profiles/", 1)[0]
         if "/repos/" in cur_prof and "/profiles/" in cur_prof
-        else config.garden_repo_dst().name
+        else ctx.garden_repo_dst.name
     )
 
     art = [
@@ -55,34 +57,34 @@ def cmd_card(args: argparse.Namespace) -> None:
         pkg_val = f"{prof_part} · world {len(world)}"
     else:
         pkg_val = f"world {len(world)}"
-    svc_ok = sum(1 for r in svc_rows if r[4] and not r[5])
-    svc_failed = sum(1 for r in svc_rows if r[5])
+    svc_ok = sum(1 for r in svc_rows if r.is_ok and not r.is_failed)
+    svc_failed = sum(1 for r in svc_rows if r.is_failed)
     svc_val = f"{svc_ok}/{len(svc_rows)} ready" if svc_rows else "none"
     if svc_failed:
         svc_val += f" ({ui.paint('coral', f'{svc_failed} failed')})"
-    es_val = ", ".join(f"{m}={c}" for m, c, _, _ in es_rows) if es_rows else "none"
+    es_val = ", ".join(f"{r.module}={r.current}" for r in es_rows) if es_rows else "none"
     kernel_val = f"{platform.machine()} · {platform.release()}"
-    if k_state == "OK":
+    if ks.state == "OK":
         kernel_val += f" ({ui.paint('mint', 'config ✓')})"
-    elif k_state == "SEED":
+    elif ks.state == "SEED":
         kernel_val += f" ({ui.paint('gold', 'seed ready')})"
-    elif k_state == "DIFF":
+    elif ks.state == "DIFF":
         kernel_val += f" ({ui.paint('gold', 'config diff')})"
 
     if total_drift > 0:
-        bloom_val = ui.paint("gold", f"✿ {total_drift} change(s) pending (run '{config.PROG} bloom')")
+        bloom_val = ui.paint("gold", f"✿ {total_drift} change(s) pending (run '{ctx.prog} bloom')")
     elif svc_failed:
-        bloom_val = ui.paint("coral", f"✖ {svc_failed} service(s) failed (run '{config.PROG} status')")
+        bloom_val = ui.paint("coral", f"✖ {svc_failed} service(s) failed (run '{ctx.prog} status')")
     elif missing:
-        bloom_val = ui.paint("gold", f"✿ {len(missing)} package(s) to weave (run '{config.PROG} weave')")
-    elif k_state == "DIFF":
+        bloom_val = ui.paint("gold", f"✿ {len(missing)} package(s) to weave (run '{ctx.prog} weave')")
+    elif ks.state == "DIFF":
         bloom_val = ui.paint("gold", "✿ kernel .config drifted (gather kernel / bloom kernel)")
     else:
         bloom_val = ui.paint("mint", "✦ In full bloom")
 
     mixin_lines: list[str] = []
     cur_line = ""
-    for m in mixins:
+    for m in mixin_names:
         cand = f"{cur_line} · {m}" if cur_line else m
         if len(cand) <= 46 or not cur_line:
             cur_line = cand
@@ -93,9 +95,10 @@ def cmd_card(args: argparse.Namespace) -> None:
         mixin_lines.append(cur_line)
     if not mixin_lines:
         mixin_lines = ["(none)"]
-    powered = ui.paint("mist", " (powered by LocezOS)") if config.PROG != "locezos" else ""
+
+    powered = ui.paint("mist", " (powered by LocezOS)") if ctx.prog != "locezos" else ""
     lines = [
-        ui.paint("sakura", f"✿ {config.BRAND}") + ui.paint("mist", " · ") + ui.paint("star", args.host) + powered,
+        ui.paint("sakura", f"✿ {ctx.brand}") + ui.paint("mist", " · ") + ui.paint("star", spec.host) + powered,
         ui.paint("petal", "─" * 48),
         f"{ui.paint('sakura', 'Kernel  ')} {kernel_val}",
         f"{ui.paint('sakura', 'Profile ')} {prof_repo}:{prof_label}",
@@ -116,86 +119,74 @@ def cmd_card(args: argparse.Namespace) -> None:
     print()
 
 
-def cmd_diff(args: argparse.Namespace) -> None:
-    common, host_dir, _ = system.host_paths(args.host)
+def cmd_diff(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
     if args.scope in ("all", "portage"):
         for fn in config.PORTAGE_FILES:
-            src = host_dir / fn
+            src = spec.host_dir / fn
             if src.is_file():
-                ui.show_unified_diff(src, config.PORTAGE_DST / fn)
+                ui.show_unified_diff(ctx, src, ctx.portage_dst / fn)
         for d in config.PORTAGE_DIRS:
-            src_dir = host_dir / d
+            src_dir = spec.host_dir / d
             if src_dir.is_dir():
                 for src in sorted(src_dir.rglob("*")):
                     if src.is_file():
-                        ui.show_unified_diff(src, config.PORTAGE_DST / d / src.relative_to(src_dir))
+                        ui.show_unified_diff(ctx, src, ctx.portage_dst / d / src.relative_to(src_dir))
     if args.scope in ("all", "etc"):
-        for rel, src in system.collect_etc_map(common, host_dir).items():
-            ui.show_unified_diff(src, Path("/etc") / rel)
+        for rel, src in system.collect_etc_map(spec).items():
+            ui.show_unified_diff(ctx, src, Path("/etc") / rel)
     if args.scope in ("all", "kernel"):
-        repo_cfg = layers.kernel_config_path(host_dir)
-        state, live_src, live_text, repo_text = layers.inspect_kernel(host_dir)
-        if state == "NONE":
+        repo_cfg = layers.kernel_config_path(spec)
+        ks = layers.inspect_kernel(ctx, spec)
+        if ks.state == "NONE":
             if args.scope == "kernel":
-                ui.info(f"No kernel config tracked for host={args.host}")
-        elif state == "SEED":
-            ui.info(f"{config.KERNEL_DOTCONFIG} is missing; run '{config.PROG} bloom kernel' to seed from {config.rel_display(repo_cfg)}")
-        elif state == "NO_LIVE":
+                ui.info(f"No kernel config tracked for host={spec.host}")
+        elif ks.state == "SEED":
+            ui.info(f"{ctx.kernel_dotconfig} is missing; run '{ctx.prog} bloom kernel' to seed from {ctx.rel_display(repo_cfg)}")
+        elif ks.state == "NO_LIVE":
             if args.scope == "kernel":
-                ui.info(f"Neither {config.KERNEL_DOTCONFIG} nor {config.PROC_CONFIG_GZ} found")
-        elif state == "DIFF" and live_src and live_text is not None and repo_text is not None:
+                ui.info(f"Neither {ctx.kernel_dotconfig} nor {ctx.proc_config_gz} found")
+        elif ks.state == "DIFF" and ks.live_src and ks.live_text is not None and ks.repo_text is not None:
             ui.print_unified_diff(
-                live_text.splitlines(keepends=True),
-                repo_text.splitlines(keepends=True),
-                live_src,
-                config.rel_display(repo_cfg),
+                ks.live_text.splitlines(keepends=True),
+                ks.repo_text.splitlines(keepends=True),
+                ks.live_src,
+                ctx.rel_display(repo_cfg),
             )
 
 
-def cmd_status(args: argparse.Namespace) -> None:
-    common, host_dir, _ = system.host_paths(args.host)
-    ui.banner(f"✿ {config.BRAND} · Status ✦ host: {args.host}")
-    portage.apply_portage(args.host, common, host_dir, dry_run=True)
-    layers.apply_etc(args.host, common, host_dir, dry_run=True)
-    layers.check_or_apply_services(args.host, host_dir, apply=False, dry_run=True)
-    layers.check_or_apply_eselect(args.host, host_dir, apply=False, dry_run=True)
-    layers.apply_kernel(args.host, host_dir, dry_run=True, explicit=False)
-    portage.check_world_drift()
+def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
+    ui.banner(f"✿ {ctx.brand} · Status ✦ host: {spec.host}")
+    for layer in layers.LAYERS:
+        layer.reconcile(ctx, spec, dry_run=True, explicit=False)
+    portage.check_world_drift(ctx)
 
 
-def cmd_bloom(args: argparse.Namespace) -> None:
-    common, host_dir, _ = system.host_paths(args.host)
+def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
     mode = f"preview:{args.target}" if args.dry_run else args.target
-    ui.banner(f"✿ {config.BRAND} · Bloom ✦ host: {args.host} [{mode}]")
-    targets = ["portage", "etc", "services", "eselect", "kernel"] if args.target == "all" else [args.target]
+    ui.banner(f"✿ {ctx.brand} · Bloom ✦ host: {spec.host} [{mode}]")
+    selected = layers.LAYERS if args.target == "all" else (layers.LAYER_MAP[args.target],)
     changed = False
-    for tgt in targets:
-        if tgt == "portage":
-            changed |= portage.apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
-        elif tgt == "etc":
-            changed |= layers.apply_etc(args.host, common, host_dir, dry_run=args.dry_run)
-        elif tgt == "services":
-            changed |= layers.check_or_apply_services(args.host, host_dir, apply=True, dry_run=args.dry_run)
-        elif tgt == "eselect":
-            changed |= layers.check_or_apply_eselect(args.host, host_dir, apply=True, dry_run=args.dry_run)
-        elif tgt == "kernel":
-            changed |= layers.apply_kernel(args.host, host_dir, dry_run=args.dry_run, explicit=(args.target == "kernel"))
+    for layer in selected:
+        changed |= layer.reconcile(ctx, spec, dry_run=args.dry_run, explicit=(args.target == layer.name))
 
     print()
     if args.dry_run:
         if changed:
-            print(ui.paint("gold", f"✧ Preview ready — run '{config.PROG} bloom' to transform! ✧"))
+            print(ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} bloom' to transform! ✧"))
         else:
             print(ui.paint("mint", "✧ Already in full bloom! Nothing to change. ✧"))
     elif changed:
-        print(ui.paint("sakura", f"🌸 ✦ Transformation complete! {args.host} has bloomed beautifully. ✦"))
+        print(ui.paint("sakura", f"🌸 ✦ Transformation complete! {spec.host} has bloomed beautifully. ✦"))
     else:
-        print(ui.paint("mint", f"✧ {args.host} is already in full bloom! ✧"))
+        print(ui.paint("mint", f"✧ {spec.host} is already in full bloom! ✧"))
 
     if args.target in ("all", "portage"):
-        _, _, missing = portage.load_profile_and_world()
+        _, _, missing = portage.load_profile_and_world(ctx)
         if missing:
-            print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{config.PROG} weave' to build! ✧"))
+            print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -217,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     p_bloom = sub.add_parser("bloom", help="✦ Transform & reconcile declared layers (default: all)")
-    p_bloom.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel"), default="all")
+    p_bloom.add_argument("target", nargs="?", choices=("all", *(layer.name for layer in layers.LAYERS)), default="all")
     p_bloom.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
     p_bloom.set_defaults(func=cmd_bloom)
 
@@ -308,14 +299,55 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main() -> None:
+def _try_dispatch_plugin(parser: argparse.ArgumentParser, argv: list[str]) -> int | None:
+    """If the first positional token is not a built-in command, dispatch to a matching plugin."""
+    sub_action = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+    builtins = set(sub_action.choices.keys()) if sub_action else set()
+
+    host = socket.gethostname()
+    garden_arg: str | None = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-H", "--host") and i + 1 < len(argv):
+            host = argv[i + 1]
+            i += 2
+        elif tok.startswith("--host="):
+            host = tok.split("=", 1)[1]
+            i += 1
+        elif tok in ("-G", "--garden") and i + 1 < len(argv):
+            garden_arg = argv[i + 1]
+            i += 2
+        elif tok.startswith("--garden="):
+            garden_arg = tok.split("=", 1)[1]
+            i += 1
+        elif tok.startswith("-"):
+            return None
+        else:
+            if tok in builtins:
+                return None
+            ctx = Context.from_cli(garden_arg)
+            if garden_arg and not ctx.garden_root.is_dir():
+                ui.die(f"garden directory not found: {ctx.garden_root}")
+            plugin = plugins.find_plugin(ctx, tok)
+            if plugin is None:
+                return None
+            return plugins.run_plugin(ctx, host, plugin, argv[i + 1 :])
+    return None
+
+
+def main(argv: list[str] | None = None) -> None:
+    raw_argv = sys.argv[1:] if argv is None else argv
     parser = build_parser()
-    args = parser.parse_args()
-    garden_path = config.resolve_garden_root(args.garden)
-    if args.garden and not garden_path.is_dir():
-        ui.die(f"garden directory not found: {garden_path}")
-    config.set_garden_root(garden_path)
+    plugin_rc = _try_dispatch_plugin(parser, raw_argv)
+    if plugin_rc is not None:
+        sys.exit(plugin_rc)
+
+    args = parser.parse_args(raw_argv)
+    ctx = Context.from_cli(args.garden)
+    if args.garden and not ctx.garden_root.is_dir():
+        ui.die(f"garden directory not found: {ctx.garden_root}")
     try:
-        args.func(args)
+        args.func(ctx, args)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode)

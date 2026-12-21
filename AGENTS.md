@@ -1,13 +1,15 @@
 # AGENTS.md — LocezOS Declarative Gentoo Playbook
 
-This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo distro engine: reusable Portage Profile Mixins (`profiles/mixins/`), shared defaults (`hosts/common/`), and the zero-dependency Python 3 CLI (`./locezos` + `locezos_lib/`). Personal host definitions live in a separate garden repository (e.g. [`locez/locezos-blooms`](https://github.com/locez/locezos-blooms), bound via `~/.config/locezos/garden`, `LOCEZOS_GARDEN`, or `--garden <path>`), while single-repo mode (`locezos init` directly inside `locezos`) remains supported out of the box.
+This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo distro engine: reusable Portage Profile Mixins (`profiles/mixins/`, supporting `packages`, `package.use`, `make.defaults`, `services`, and `etc/`), shared defaults (`hosts/common/`), and the zero-dependency Python 3 CLI (`bin/locezos` + `src/locezos/`). Personal host definitions live in a separate garden repository (e.g. [`locez/locezos-blooms`](https://github.com/locez/locezos-blooms), bound via `~/.config/locezos/garden`, `LOCEZOS_GARDEN`, or `--garden <path>`), while single-repo mode (`locezos init` directly inside `locezos`) remains supported out of the box.
 
 ## Public Repository Privacy Rule
 - **NEVER** commit secrets, credentials, private keys, tokens, LAN IPs, MAC addresses, or disk UUIDs.
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: Reusable feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
+- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
+- **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
+  - Mixins may ship `etc/` files and `services` / `user-services` alongside Portage files; `locezos bloom` merges `/etc` across `framework common -> active mixins -> garden common -> host` and excludes non-Portage files when syncing `/var/db/repos/`.
   - Keep `packages` alphabetically sorted, avoid global `USE` flags in core mixins (maximize `binpkg` hits), and document every `package.accept_keywords` entry with a `#` comment.
   - Every upstream mixin directory must be registered in `profiles/mixins.toml` (`tier`, `arches`, `overlays`, `binpkg_friendly`, `services`, `summary`).
 - **`profiles/hosts/<host>/` & `hosts/<host>/`** (in your garden repository, e.g. `~/locezos-blooms`, or locally in single-repo mode):
@@ -45,5 +47,5 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
    - Capture live updates back into the repo: `locezos gather [all|portage|kernel]` (`--running` reads `/proc/config.gz`).
    - `locezos bloom` never overwrites an existing modified `/usr/src/linux/.config` (only auto-seeds when missing); explicit `locezos bloom kernel` deploys it.
 6. **Before committing**:
-   - If you changed CLI commands/flags in `locezos_lib/cli.py`, regenerate completions (`make completions`).
-   - Run unit tests (`make test`, includes completion drift check), strict profile lint (`make lint`), and syntax-check Fish scripts (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.
+   - If you changed CLI commands/flags in `src/locezos/cli.py`, regenerate completions (`make completions`).
+   - Run unit tests (`make test`, includes completion drift check and `sh -n` on all `src/locezos/scripts/*.sh`), strict profile lint (`make lint`), and syntax-check Fish scripts (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.

@@ -1,0 +1,16 @@
+# 🌸 $repo_name
+
+Declarative Gentoo garden repository powered by **LocezOS**.
+
+## Quickstart
+
+```bash
+make link
+$prog init --preset server
+$prog bloom && $prog weave --sync
+```
+
+## Custom Mixins & Plugins
+
+- **Mixins**: create `profiles/mixins/<name>/` with `packages`, `package.use`, `make.defaults`, `services`, or `etc/` (optionally add `parent` containing `$upstream_repo:mixins/<upstream>` to extend an upstream mixin).
+- **Plugins**: drop any executable script into `plugins/<name>` to add a custom `$prog <name>` subcommand.

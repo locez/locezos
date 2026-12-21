@@ -37,8 +37,8 @@
       Declarative <code>sshd</code> (pubkey-only), stateful <code>nftables</code>, and <code>fail2ban</code> out of the box. Even wipe &amp; convert a Debian/Ubuntu VPS into LocezOS over SSH in one command.
     </td>
     <td width="50%" valign="top">
-      <strong>🌿 Your Name, Your Garden, Your Mixins</strong><br/>
-      Install under your own command alias (<code>make install NAME=myos</code>), seed a private or public <code>garden</code> repo, and compose upstream + custom mixins with zero merge conflicts.
+      <strong>🌿 Your Name, Your Garden, Your Plugins</strong><br/>
+      Install under your own alias (<code>make install NAME=myos</code>), seed a decoupled <code>garden</code> repo with first-class mixins (<code>packages</code> + <code>etc/</code> + <code>services</code>), and drop executable scripts into <code>plugins/</code> for custom subcommands.
     </td>
   </tr>
 </table>

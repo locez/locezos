@@ -6,15 +6,16 @@ import argparse
 import datetime
 import shutil
 
-from . import config, layers, portage, system, ui
+from . import layers, portage, system, ui
+from .context import Context
 
 
-def cmd_weave(args: argparse.Namespace) -> None:
-    common, host_dir, _ = system.host_paths(args.host)
+def cmd_weave(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
     mode = f"preview:{args.scope}" if args.dry_run else args.scope
-    ui.banner(f"✿ {config.BRAND} · Weave ✦ host: {args.host} [{mode}]")
+    ui.banner(f"✿ {ctx.brand} · Weave ✦ host: {spec.host} [{mode}]")
 
-    portage_changed = portage.apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
+    portage_changed = portage.apply_portage(ctx, spec, dry_run=args.dry_run)
     if args.dry_run and portage_changed:
         ui.info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
 
@@ -37,30 +38,30 @@ def cmd_weave(args: argparse.Namespace) -> None:
     system.run(emerge_cmd, sudo=not args.dry_run)
 
     if not args.dry_run:
-        drifted = portage.autounmask_drift(host_dir)
+        drifted = portage.autounmask_drift(ctx, spec)
         if drifted:
             print()
             ui.warn(f"Autounmask updated: {', '.join(drifted)}")
-            ui.info(f"Run '{config.PROG} gather portage' to fold permanent rules into mixins/hosts")
+            ui.info(f"Run '{ctx.prog} gather portage' to fold permanent rules into mixins/hosts")
         print()
-        print(ui.paint("sakura", f"✦ Weaving complete! {args.host}'s packages are woven cleanly. ✦"))
+        print(ui.paint("sakura", f"✦ Weaving complete! {spec.host}'s packages are woven cleanly. ✦"))
     else:
         print()
         suffix = "" if args.scope == "profile" else " world"
-        print(ui.paint("gold", f"✧ Preview ready — run '{config.PROG} weave{suffix}' to weave! ✧"))
+        print(ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} weave{suffix}' to weave! ✧"))
 
 
-def cmd_prune(args: argparse.Namespace) -> None:
-    common, host_dir, _ = system.host_paths(args.host)
+def cmd_prune(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
     mode = "preview" if args.dry_run else "apply"
-    ui.banner(f"✿ {config.BRAND} · Prune ✦ host: {args.host} [{mode}]")
+    ui.banner(f"✿ {ctx.brand} · Prune ✦ host: {spec.host} [{mode}]")
 
-    portage_changed = portage.apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
+    portage_changed = portage.apply_portage(ctx, spec, dry_run=args.dry_run)
     if args.dry_run and portage_changed:
         ui.info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
 
     ui.heading("Pruning redundant /var/lib/portage/world entries")
-    prof, world, _ = portage.load_profile_and_world()
+    prof, world, _ = portage.load_profile_and_world(ctx)
     if prof is None:
         ui.info("Skipped world overlap check (Portage API unavailable)")
     else:
@@ -84,41 +85,41 @@ def cmd_prune(args: argparse.Namespace) -> None:
 
     print()
     if args.dry_run:
-        print(ui.paint("gold", f"✧ Preview ready — run '{config.PROG} prune' to trim! ✧"))
+        print(ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} prune' to trim! ✧"))
     else:
-        print(ui.paint("sakura", f"✦ Pruning complete! {args.host} is neat and tidy. ✦"))
+        print(ui.paint("sakura", f"✦ Pruning complete! {spec.host} is neat and tidy. ✦"))
 
 
-def cmd_seal(args: argparse.Namespace) -> None:
-    system.host_paths(args.host)
+def cmd_seal(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive = f"/root/{config.PROG}-seal-{args.host}-{ts}.tar.gz"
+    archive = f"/root/{ctx.prog}-seal-{spec.host}-{ts}.tar.gz"
     ui.heading(f"Sealing /etc/portage & world -> {archive}")
     system.run(["tar", "-czf", archive, "-C", "/", "etc/portage", "var/lib/portage/world"], sudo=True)
     ui.ok(f"Sealed archive saved to {archive}")
 
 
-def cmd_gather(args: argparse.Namespace) -> None:
-    _, host_dir, _ = system.host_paths(args.host)
+def cmd_gather(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
     if args.running and args.scope == "portage":
         ui.die("--running only applies when gathering kernel config")
 
     if args.scope in ("all", "portage"):
-        ui.heading(f"Gathering autounmask fragments -> {config.rel_display(host_dir)}")
+        ui.heading(f"Gathering autounmask fragments -> {ctx.rel_display(spec.host_dir)}")
         for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
-            src = config.PORTAGE_DST / rel
-            dst = host_dir / rel
+            src = ctx.portage_dst / rel
+            dst = spec.host_dir / rel
             if src.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
 
-    repo_cfg = layers.kernel_config_path(host_dir)
+    repo_cfg = layers.kernel_config_path(spec)
     if args.scope == "kernel" or args.running or (args.scope == "all" and repo_cfg.is_file()):
-        rel_repo = config.rel_display(repo_cfg)
+        rel_repo = ctx.rel_display(repo_cfg)
         ui.heading(f"Gathering kernel .config -> {rel_repo}")
-        live_text, live_src = layers.read_live_kernel_config(prefer_running=args.running)
+        live_text, live_src = layers.read_live_kernel_config(ctx, prefer_running=args.running)
         if live_text is None:
-            missing = str(config.PROC_CONFIG_GZ) if args.running else f"{config.KERNEL_DOTCONFIG} or {config.PROC_CONFIG_GZ}"
+            missing = str(ctx.proc_config_gz) if args.running else f"{ctx.kernel_dotconfig} or {ctx.proc_config_gz}"
             if args.scope == "kernel":
                 ui.die(f"cannot read live kernel config ({missing} not found)")
             ui.info(f"Skipped kernel config ({missing} not found)")
@@ -129,15 +130,15 @@ def cmd_gather(args: argparse.Namespace) -> None:
             repo_cfg.write_text(live_text, encoding="utf-8")
             ui.ok(f"Gathered {rel_repo} <- {live_src}")
 
-    if (config.GARDEN_ROOT / ".git").exists():
-        system.run(["git", "-C", str(config.GARDEN_ROOT), "status", "-s"])
+    if (ctx.garden_root / ".git").exists():
+        system.run(["git", "-C", str(ctx.garden_root), "status", "-s"])
 
 
-def cmd_crossdev(args: argparse.Namespace) -> None:
-    _, host_dir, _ = system.host_paths(args.host)
-    entries = system.read_entries(host_dir / "crossdev.targets")
+def cmd_crossdev(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
+    entries = system.read_entries(spec.host_dir / "crossdev.targets")
     if not entries:
-        ui.info(f"No crossdev targets declared for host={args.host}")
+        ui.info(f"No crossdev targets declared for host={spec.host}")
         return
     for line in entries:
         argv = line.split()
@@ -149,7 +150,7 @@ def cmd_crossdev(args: argparse.Namespace) -> None:
             system.run(["crossdev", *argv], sudo=True)
 
 
-def cmd_check(_args: argparse.Namespace) -> None:
+def cmd_check(_ctx: Context, _args: argparse.Namespace) -> None:
     ui.heading("emerge -pvuDN --with-bdeps=y @world")
     system.run(["emerge", "-pvuDN", "--ask=n", "--with-bdeps=y", "@world"])
     ui.heading("eix-test-obsolete")

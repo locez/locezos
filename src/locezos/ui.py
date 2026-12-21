@@ -6,8 +6,10 @@ import difflib
 import os
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import config
+if TYPE_CHECKING:
+    from .context import Context
 
 IS_TTY = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 IS_TRUECOLOR = IS_TTY and (
@@ -64,6 +66,10 @@ def warn(msg: str) -> None:
     print(f"  {paint('gold', '✿ diff')}  {msg}")
 
 
+def fail(msg: str) -> None:
+    print(f"  {paint('coral', '✖ fail')}  {msg}")
+
+
 def info(msg: str) -> None:
     print(f"  {paint('star', '✧ info')}  {msg}")
 
@@ -87,7 +93,7 @@ def print_unified_diff(from_lines: list[str], to_lines: list[str], fromfile: str
             print(line, end="")
 
 
-def show_unified_diff(src: Path, dst: Path) -> None:
+def show_unified_diff(ctx: Context, src: Path, dst: Path) -> None:
     src_lines = src.read_text(errors="replace").splitlines(keepends=True)
     if dst.is_file():
         dst_lines = dst.read_text(errors="replace").splitlines(keepends=True)
@@ -95,4 +101,4 @@ def show_unified_diff(src: Path, dst: Path) -> None:
     else:
         dst_lines = []
         fromfile = f"{dst} (missing)"
-    print_unified_diff(dst_lines, src_lines, fromfile, config.rel_display(src))
+    print_unified_diff(dst_lines, src_lines, fromfile, ctx.rel_display(src))

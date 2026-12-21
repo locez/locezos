@@ -16,7 +16,11 @@ function __locezos_garden_dir
     end
     set -l framework ""
     if test -n "$bin"
-        set framework (dirname (realpath "$bin"))
+        set -l resolved (realpath "$bin")
+        set framework (dirname (dirname "$resolved"))
+        if not test -d "$framework/profiles"
+            set framework (dirname "$resolved")
+        end
     end
     set -l dir (pwd -P)
     while test -n "$dir" -a "$dir" != /
@@ -54,6 +58,17 @@ function __locezos_hosts
     end
 end
 
+function __locezos_plugins
+    set -l repo (__locezos_garden_dir)
+    if test -n "$repo" -a -d "$repo/plugins"
+        for f in "$repo/plugins"/*
+            if test -f "$f" -a -x "$f"
+                basename "$f"
+            end
+        end
+    end
+end
+
 set -l commands bloom weave prune card status diff gather seal crossdev seed init deploy mixins lint completions check
 complete -c locezos -f
 
@@ -79,6 +94,7 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mixins -d 
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a lint -d "✦ Validate Portage profile syntax, mixins.toml & hygiene rules"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a completions -d "✦ Generate shell completions automatically from CLI schema"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a check -d "Run emerge pretend @world and eix-test-obsolete"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a "(__locezos_plugins)" -d "✦ Garden plugin"
 
 # bloom
 set -l bloom_args all portage etc services eselect kernel

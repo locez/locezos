@@ -54,7 +54,7 @@ tier = "core"
 arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
-services = ["docker.service"]
+services = []
 summary = "Docker, QEMU & Kubernetes CLI (kubectl, helm)"
 
 [embedded]

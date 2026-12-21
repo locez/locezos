@@ -1,0 +1,7 @@
+# Custom Mixins ($repo_name)
+
+Create any directory here (`profiles/mixins/<name>/`) to define your own reusable mixins.
+
+- Add `packages`, `package.use`, `package.accept_keywords`, `make.defaults`, `services`, or `etc/`.
+- Optionally add a `parent` file containing `$upstream_repo:mixins/<upstream>` to extend an upstream mixin.
+- Reference it in any host's `profiles/hosts/<host>/parent` as `../../mixins/<name>`, or pass `--mixins ...,<name>` to `$prog init`.

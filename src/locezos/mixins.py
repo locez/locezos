@@ -6,10 +6,10 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 import re
-import sys
 import tomllib
 
-from . import config, ui
+from . import config, system, ui
+from .context import Context
 
 VALID_TIERS = ("core", "desktop", "extra", "garden")
 VALID_ARCHES = ("amd64", "arm64")
@@ -60,6 +60,10 @@ def _scan_mixins(
             continue
         meta = manifest.get(p.name, {})
         base = upstream.get(p.name) if upstream else None
+        disk_services = tuple(system.read_entries(p / "services"))
+        services = tuple(meta["services"]) if "services" in meta else (
+            disk_services or (base.services if base else ())
+        )
         result[p.name] = MixinInfo(
             name=p.name,
             path=p,
@@ -69,28 +73,27 @@ def _scan_mixins(
             arches=tuple(meta.get("arches", base.arches if base else VALID_ARCHES)),
             overlays=tuple(meta.get("overlays", base.overlays if base else ())),
             binpkg_friendly=bool(meta.get("binpkg_friendly", base.binpkg_friendly if base else True)),
-            services=tuple(meta.get("services", base.services if base else ())),
+            services=services,
             summary=str(meta.get("summary", base.summary if base else "Custom garden mixin")),
             overrides_upstream=base is not None,
         )
     return result
 
 
-def discover_mixins() -> dict[str, MixinInfo]:
+def discover_mixins(ctx: Context) -> dict[str, MixinInfo]:
     """Return {mixin_name: MixinInfo} merging upstream mixins with optional garden mixins."""
-    split = config.is_split_garden()
-    upstream_prefix = f"{config.REPO_DST.name}:mixins/" if split else "../../mixins/"
+    upstream_prefix = f"{ctx.repo_dst.name}:mixins/" if ctx.is_split_garden else "../../mixins/"
     up = _scan_mixins(
-        config.REPO_ROOT,
-        source=config.REPO_DST.name,
+        ctx.framework_root,
+        source=ctx.repo_dst.name,
         parent_prefix=upstream_prefix,
         default_tier="core",
     )
-    if not split:
+    if not ctx.is_split_garden:
         return up
     garden = _scan_mixins(
-        config.GARDEN_ROOT,
-        source=config.garden_repo_name(),
+        ctx.garden_root,
+        source=ctx.garden_repo_name,
         parent_prefix="../../mixins/",
         default_tier="garden",
         upstream=up,
@@ -98,24 +101,23 @@ def discover_mixins() -> dict[str, MixinInfo]:
     return {**up, **garden}
 
 
-def cmd_mixins(args: argparse.Namespace) -> None:
-    split = config.is_split_garden()
-    upstream_prefix = f"{config.REPO_DST.name}:mixins/" if split else "../../mixins/"
+def cmd_mixins(ctx: Context, args: argparse.Namespace) -> None:
+    upstream_prefix = f"{ctx.repo_dst.name}:mixins/" if ctx.is_split_garden else "../../mixins/"
     up = _scan_mixins(
-        config.REPO_ROOT,
-        source=config.REPO_DST.name,
+        ctx.framework_root,
+        source=ctx.repo_dst.name,
         parent_prefix=upstream_prefix,
         default_tier="core",
     )
     garden = (
         _scan_mixins(
-            config.GARDEN_ROOT,
-            source=config.garden_repo_name(),
+            ctx.garden_root,
+            source=ctx.garden_repo_name,
             parent_prefix="../../mixins/",
             default_tier="garden",
             upstream=up,
         )
-        if split
+        if ctx.is_split_garden
         else {}
     )
 
@@ -133,7 +135,7 @@ def cmd_mixins(args: argparse.Namespace) -> None:
     scope_bits = [b for b in (args.tier, args.arch, "pure" if args.pure else None) if b]
     suffix = f" [{' · '.join(scope_bits)}]" if scope_bits else ""
     count_label = f"{len(up_rows)} upstream" + (f" · {len(garden_rows)} garden" if garden_rows else "")
-    ui.banner(f"✿ {config.BRAND} · Mixins ✦ {count_label}{suffix}")
+    ui.banner(f"✿ {ctx.brand} · Mixins ✦ {count_label}{suffix}")
 
     if not up_rows and not garden_rows:
         ui.info("No mixins match the requested filter.")
@@ -173,7 +175,7 @@ def cmd_mixins(args: argparse.Namespace) -> None:
             _print_row(m)
 
     if garden_rows:
-        ui.heading(f"Garden overrides & custom ({config.garden_repo_name()})")
+        ui.heading(f"Garden overrides & custom ({ctx.garden_repo_name})")
         for m in garden_rows:
             _print_row(m, is_garden=True)
 
@@ -200,7 +202,7 @@ def _lint_make_defaults(path: Path, rel: str) -> list[tuple[str, str, str]]:
     return issues
 
 
-def _lint_profile_dir(root: Path, prof_dir: Path) -> list[tuple[str, str, str]]:
+def _lint_profile_dir(ctx: Context, root: Path, prof_dir: Path) -> list[tuple[str, str, str]]:
     issues: list[tuple[str, str, str]] = []
     rel_dir = str(prof_dir.relative_to(root))
 
@@ -252,7 +254,7 @@ def _lint_profile_dir(root: Path, prof_dir: Path) -> list[tuple[str, str, str]]:
 
     parent = prof_dir / "parent"
     if parent.is_file():
-        upstream_prefix = f"{config.REPO_DST.name}:mixins/"
+        upstream_prefix = f"{ctx.repo_dst.name}:mixins/"
         for idx, raw in enumerate(parent.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -262,14 +264,14 @@ def _lint_profile_dir(root: Path, prof_dir: Path) -> list[tuple[str, str, str]]:
                 if not target.is_dir():
                     issues.append(("ERROR", f"{rel_dir}/parent:{idx}", f"referenced local mixin does not exist: {line}"))
             elif line.startswith(upstream_prefix):
-                target = config.REPO_ROOT / "profiles" / "mixins" / line.removeprefix(upstream_prefix)
+                target = ctx.framework_root / "profiles" / "mixins" / line.removeprefix(upstream_prefix)
                 if not target.is_dir():
                     issues.append(("ERROR", f"{rel_dir}/parent:{idx}", f"referenced upstream mixin does not exist: {line}"))
 
     return issues
 
 
-def lint_repo(root: Path, *, is_upstream: bool) -> list[tuple[str, str, str]]:
+def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str, str, str]]:
     issues: list[tuple[str, str, str]] = []
     manifest_path = root / "profiles" / "mixins.toml"
     manifest: dict[str, dict] = {}
@@ -315,22 +317,22 @@ def lint_repo(root: Path, *, is_upstream: bool) -> list[tuple[str, str, str]]:
             continue
         for prof_dir in sorted(base.iterdir()):
             if prof_dir.is_dir():
-                issues.extend(_lint_profile_dir(root, prof_dir))
+                issues.extend(_lint_profile_dir(ctx, root, prof_dir))
 
     return issues
 
 
-def cmd_lint(args: argparse.Namespace) -> None:
-    ui.banner(f"✿ {config.BRAND} · Lint ✦ checking mixins & profiles")
-    targets: list[tuple[str, Path, bool]] = [(f"upstream ({config.REPO_DST.name})", config.REPO_ROOT, True)]
-    if config.is_split_garden():
-        targets.append((f"garden ({config.garden_repo_name()})", config.GARDEN_ROOT, False))
+def cmd_lint(ctx: Context, args: argparse.Namespace) -> None:
+    ui.banner(f"✿ {ctx.brand} · Lint ✦ checking mixins & profiles")
+    targets: list[tuple[str, Path, bool]] = [(f"upstream ({ctx.repo_dst.name})", ctx.framework_root, True)]
+    if ctx.is_split_garden:
+        targets.append((f"garden ({ctx.garden_repo_name})", ctx.garden_root, False))
 
     total_errors = 0
     total_warns = 0
     for label, root, is_upstream in targets:
         ui.heading(f"Linting {label}: {root}")
-        issues = lint_repo(root, is_upstream=is_upstream)
+        issues = lint_repo(ctx, root, is_upstream=is_upstream)
         if not issues:
             ui.ok("All profiles, mixins & manifests are spotless")
             continue

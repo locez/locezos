@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 
-from . import config, ui
+from . import ui
+from .context import Context
 
 DYNAMIC_OPTS: dict[tuple[str | None, str], str] = {
     (None, "--host"): '-x -a "(__locezos_hosts)"',
@@ -25,7 +26,11 @@ FISH_HELPERS = """function __locezos_garden_dir
     end
     set -l framework ""
     if test -n "$bin"
-        set framework (dirname (realpath "$bin"))
+        set -l resolved (realpath "$bin")
+        set framework (dirname (dirname "$resolved"))
+        if not test -d "$framework/profiles"
+            set framework (dirname "$resolved")
+        end
     end
     set -l dir (pwd -P)
     while test -n "$dir" -a "$dir" != /
@@ -58,6 +63,17 @@ function __locezos_hosts
                 if test "$name" != common
                     echo "$name"
                 end
+            end
+        end
+    end
+end
+
+function __locezos_plugins
+    set -l repo (__locezos_garden_dir)
+    if test -n "$repo" -a -d "$repo/plugins"
+        for f in "$repo/plugins"/*
+            if test -f "$f" -a -x "$f"
+                basename "$f"
             end
         end
     end
@@ -121,12 +137,16 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
         lines.append(f"complete -c {cmd_name} {_option_flags(action, None)}")
     lines.append("")
 
-    # Subcommands
+    # Subcommands & garden plugins
     lines.append("# Subcommands")
     for name in subcommands:
         help_str = sub_helps.get(name, "")
         desc = f" -d {_fish_quote(help_str)}" if help_str else ""
         lines.append(f'complete -c {cmd_name} -n "not __fish_seen_subcommand_from $commands" -a {name}{desc}')
+    lines.append(
+        f'complete -c {cmd_name} -n "not __fish_seen_subcommand_from $commands" '
+        '-a "(__locezos_plugins)" -d "✦ Garden plugin"'
+    )
 
     # Per-subcommand positional choices and options
     if sub_action:
@@ -156,15 +176,15 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
     return "\n".join(lines) + "\n"
 
 
-def cmd_completions(args: argparse.Namespace) -> None:
+def cmd_completions(ctx: Context, args: argparse.Namespace) -> None:
     from . import cli
 
-    cmd_name = args.name or config.PROG
+    cmd_name = args.name or ctx.prog
     script = render_fish_completions(cli.build_parser(), cmd_name)
     if args.write:
-        dst = config.REPO_ROOT / "hosts" / "common" / "etc" / "fish" / "completions" / f"{cmd_name}.fish"
+        dst = ctx.framework_root / "hosts" / "common" / "etc" / "fish" / "completions" / f"{cmd_name}.fish"
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(script, encoding="utf-8")
-        ui.ok(f"Generated {config.rel_display(dst)}")
+        ui.ok(f"Generated {ctx.rel_display(dst)}")
     else:
         print(script, end="")
