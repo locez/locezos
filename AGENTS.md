@@ -7,7 +7,7 @@ This repository (`locez/locezos`, **public**) declaratively manages multi-host G
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`profiles/mixins/<domain>/`**: Reusable cross-architecture feature modules (`binpkg`, `base`, `tools`, `gentoo-dev`, `dev`, `ai`, `containers`, `embedded`, `desktop-plasma`, `input`, `im`, `media`, `streaming`, `gaming`).
+- **`profiles/mixins/<domain>/`**: Reusable cross-architecture feature modules (`binpkg`, `hardening`, `base`, `tools`, `gentoo-dev`, `dev`, `ai`, `containers`, `embedded`, `desktop-plasma`, `input`, `im`, `media`, `streaming`, `gaming`).
   - `packages`: Atoms without `*` populate `@profile` (automatically included in `@world`).
   - `package.use` / `package.accept_keywords` / `make.defaults`: Scoped to that domain.
 - **`profiles/hosts/<host>/`**: Host profile entrypoints (`parent` composes Gentoo base profile + mixins; hardware `make.defaults`; host-only `packages` / `package.use` / `package.mask`).
@@ -25,8 +25,9 @@ This repository (`locez/locezos`, **public**) declaratively manages multi-host G
 
 ## Standard Declarative Workflow
 0. **Bootstrap a new machine / VPS**:
-   - Run `locezos init [host] --preset vps|server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
-   - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` when `binpkg` is enabled, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).
+   - Local on Gentoo: `locezos init [host] --preset vps|server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
+   - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset vps] [--reinstall] [--name <alias>]`.
+   - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` for `binpkg`, `sshd`/`nftables`/`fail2ban` for `hardening`, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).
 1. **Add or modify a package / USE flag**:
    - Place shared packages in the matching `profiles/mixins/<domain>/packages` (and USE/keywords alongside it), or host-only packages in `profiles/hosts/<host>/packages`.
    - Preview without root changes: `locezos bloom portage --dry-run` and `locezos weave --dry-run`.

@@ -24,7 +24,7 @@ function __locezos_hosts
     end
 end
 
-set -l commands bloom weave prune init card status diff gather seal crossdev check
+set -l commands bloom weave prune init deploy card status diff gather seal crossdev check
 
 # Disable default file completions
 complete -c locezos -f
@@ -38,6 +38,7 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a weave    -d "✦ Sync Portage & weave packages (default: fast @profile; or world)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune    -d "✦ Deselect redundant world entries & run emerge --depclean"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init     -d "✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a deploy   -d "✦ Deploy LocezOS to a remote VPS/host over SSH (optional Gentoo reinstall)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff     -d "Show unified diff against /etc/portage, /etc, and/or kernel .config"
@@ -61,6 +62,7 @@ set -l weave_scopes profile world
 complete -c locezos -n "__fish_seen_subcommand_from weave; and not __fish_seen_subcommand_from $weave_scopes" -a profile -d "Fast weave: install missing & changed-use @profile packages"
 complete -c locezos -n "__fish_seen_subcommand_from weave; and not __fish_seen_subcommand_from $weave_scopes" -a world   -d "Full weave: emerge -avuDN --with-bdeps=y @world"
 complete -c locezos -n "__fish_seen_subcommand_from weave" -s s -l sync    -d "Run eix-sync (fallback: emerge --sync) before weaving"
+complete -c locezos -n "__fish_seen_subcommand_from weave" -s y -l yes     -d "Non-interactive emerge (--ask=n)"
 complete -c locezos -n "__fish_seen_subcommand_from weave" -s n -l dry-run -d "Preview emerge plan without modifying the system"
 
 # prune options
@@ -71,10 +73,26 @@ complete -c locezos -n "__fish_seen_subcommand_from init" -l preset -x -a "vps s
 complete -c locezos -n "__fish_seen_subcommand_from init" -l mixins -x -d "Comma-separated mixin list"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l binhost -x -a "official ustc tuna" -d "Gentoo binpkg mirror (default: official)"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l arch -x -a "auto amd64 arm64" -d "Target architecture (default: auto)"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l ssh-port -x -d "SSH port for hardening configs (default: 22)"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l no-binpkg -d "Disable Gentoo binary packages (pure source builds)"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l v3 -d "Use x86-64-v3 binpkgs & CFLAGS on amd64"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l no-v3 -d "Use baseline x86-64 binpkgs & CFLAGS on amd64"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l force -d "Overwrite existing host files"
+
+# deploy options
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l host-name -x -a "(__locezos_hosts)" -d "Host config name under hosts/"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l name -x -d "CLI command alias to install on target"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l preset -x -a "vps server desktop minimal" -d "Mixin preset when initializing (default: vps)"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l mixins -x -d "Comma-separated mixin list"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l binhost -x -a "official ustc tuna" -d "Gentoo binpkg & reinstall mirror (default: official)"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l ssh-port -x -d "SSH port (default: 22)"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l ssh-key -r -d "SSH public key or .pub file for reinstall"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l repo-url -x -d "Git HTTPS URL to clone on remote"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l no-binpkg -d "Compile from source instead of Gentoo binpkg"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l reinstall -d "Force full wipe & Gentoo reinstall via bin456789/reinstall"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l skip-weave -d "Stop after blooming configs without running weave"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -s y -l yes -d "Skip interactive confirmation & emerge prompts"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -s n -l dry-run -d "Probe remote & preview deployment plan"
 
 # diff scopes
 set -l diff_scopes all portage etc kernel

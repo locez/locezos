@@ -14,9 +14,19 @@
 
 ---
 
-## ✦ Quickstart (New Gentoo / VPS in 3 Commands)
+## ✦ Quickstart (New Gentoo / VPS)
 
-On any fresh Gentoo Stage3 (x86_64 or ARM64 — VPS, server, or desktop):
+### Remote one-command deploy from your workstation (even from Debian/Ubuntu!)
+
+```bash
+# Preview plan on any Linux VPS (auto-detects OS; wipes & installs Gentoo systemd via bin456789/reinstall if needed)
+locezos deploy root@my-vps.example.com --preset vps --dry-run
+
+# Deploy with signed Gentoo binpkgs + sshd/nftables/fail2ban hardening (add --name myos for a custom alias)
+locezos deploy root@my-vps.example.com --preset vps --binhost official
+```
+
+### Or directly on a Gentoo Stage3 (x86_64 or ARM64)
 
 ```bash
 git clone https://github.com/locez/locezos.git ~/locezos && cd ~/locezos
@@ -24,11 +34,11 @@ git clone https://github.com/locez/locezos.git ~/locezos && cd ~/locezos
 # Install globally (optionally with your own command alias, e.g. NAME=irortos)
 make install                     # or: make install NAME=myos
 
-# Scaffold a host profile with official Gentoo signed binpkgs (presets: vps / server / desktop / minimal)
+# Scaffold a host profile with signed binpkgs + VPS hardening (presets: vps / server / desktop / minimal)
 locezos init --preset vps --binhost official     # Mainland China mirrors: --binhost ustc or --binhost tuna
 
-# Transform configs & weave packages
-locezos bloom && locezos weave --sync
+# Transform configs, weave packages & enable newly installed services
+locezos bloom && locezos weave --sync && locezos bloom services
 ```
 
 ## ✦ Everyday Spells
@@ -52,7 +62,8 @@ locezos weave world [--sync] [--dry-run]   # Full: emerge -avuDN --with-bdeps=y 
 locezos prune [--dry-run]                  # Deselect world/profile overlaps + emerge -a --depclean
 
 # Other spells
-locezos init [host] [--preset vps]         # Scaffold a new host with auto-detected arch & binpkg
+locezos init [host] [--preset vps]         # Scaffold a new host with auto-detected arch, binpkg & hardening
+locezos deploy root@host [--reinstall]     # Remote Gentoo reinstall (bin456789/reinstall) + LocezOS deploy
 locezos diff [all|portage|etc|kernel]      # Unified color diff
 locezos gather [all|portage|kernel]        # Gather autounmask &/or latest kernel .config
 locezos gather kernel --running            # Gather directly from /proc/config.gz
@@ -72,6 +83,7 @@ locezos check                              # emerge -pvuDN @world + eix-test-obs
 | Mixin | Domain |
 | :--- | :--- |
 | `binpkg` | Official Gentoo signed binary packages (`FEATURES="getbinpkg binpkg-request-signature"` + `getuto`; ideal for VPS & fast setups) |
+| `hardening` | Declarative server/VPS hardening (`nftables` stateful firewall, `fail2ban` w/ systemd+nftables, pubkey-only `sshd`) |
 | `base` | Core OS, Gentoo & shell essentials (`sudo`, `fish`, `vim`, `helix`, `tmux`, `git`, `ripgrep`, `fd`, `htop`, `eix`, `uv`, `tsshd`) |
 | `tools` | Everyday interactive shell & network utilities (`bat`, `eza`, `dust`, `btop`, `jq`, `fzf`, `starship`, `atuin`, `zoxide`, `yadm`, `mosh`) |
 | `gentoo-dev` | Gentoo maintenance & overlay tooling (`gentoolkit`, `genlop`, `cpuid2cpuflags`, `smart-live-rebuild`, `pkgdev`, `pkgcheck`, `mold`) |
