@@ -6,6 +6,7 @@ import argparse
 import re
 import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -57,7 +58,12 @@ def ssh_target_user(target: str) -> str:
 
 
 def ssh_opts(port: int, *, accept_new: bool = False, ephemeral: bool = False, tty: bool = False) -> list[str]:
-    opts = ["-o", "ConnectTimeout=10", "-p", str(port)]
+    opts = [
+        "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=6",
+        "-p", str(port),
+    ]
     if not tty:
         opts.extend(["-o", "BatchMode=yes"])
     else:
@@ -67,6 +73,55 @@ def ssh_opts(port: int, *, accept_new: bool = False, ephemeral: bool = False, tt
     elif accept_new:
         opts.extend(["-o", "StrictHostKeyChecking=accept-new"])
     return opts
+
+
+def build_tmux_weave_script(weave_cmd: str, *, attach: bool) -> str:
+    """Wrap a long-running remote weave command in a resumable tmux session."""
+    session = "locezos-deploy"
+    rc_file = "/tmp/locezos-weave.rc"
+    log_file = "/tmp/locezos-weave.log"
+    inner = f"{weave_cmd}; rc=$?; printf '%s\\n' \"$rc\" > {rc_file}; exit $rc"
+    q_inner = shlex.quote(f"sh -c {shlex.quote(inner)}")
+
+    if attach:
+        wait_block = (
+            f"tmux attach -t {session} || true; "
+            f"if tmux has-session -t {session} 2>/dev/null; then "
+            f"  echo 'Weave detached — still running remotely in tmux session {session}'; "
+            f"  exit 75; "
+            f"fi; "
+        )
+    else:
+        wait_block = (
+            f"seen=0; "
+            f"while tmux has-session -t {session} 2>/dev/null; do "
+            f"  if [ -f {log_file} ]; then "
+            f"    total=$(wc -l < {log_file}); "
+            f"    if [ \"$total\" -gt \"$seen\" ]; then "
+            f"      sed -n \"$((seen + 1)),${{total}}p\" {log_file}; "
+            f"      seen=$total; "
+            f"    fi; "
+            f"  fi; "
+            f"  sleep 3; "
+            f"done; "
+            f"if [ -f {log_file} ]; then "
+            f"  total=$(wc -l < {log_file}); "
+            f"  [ \"$total\" -gt \"$seen\" ] && sed -n \"$((seen + 1)),${{total}}p\" {log_file}; "
+            f"fi; "
+        )
+
+    return (
+        f"if ! command -v tmux >/dev/null 2>&1; then {weave_cmd}; exit $?; fi; "
+        f"if tmux has-session -t {session} 2>/dev/null; then "
+        f"  echo 'Reattaching to running remote tmux session: {session}'; "
+        f"else "
+        f"  rm -f {rc_file} {log_file}; "
+        f"  tmux new-session -d -s {session} {q_inner}; "
+        f"  tmux pipe-pane -t {session} 'cat >> {log_file}' 2>/dev/null || true; "
+        f"fi; "
+        f"{wait_block}"
+        f"rc=$(cat {rc_file} 2>/dev/null || echo 1); exit \"$rc\""
+    )
 
 
 def ssh_run_sh(
@@ -231,10 +286,13 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         )
     bootstrap_sh = (
         'set -eu; SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; '
-        "if ! command -v git >/dev/null 2>&1; then "
+        'need_pkgs=""; '
+        'command -v git >/dev/null 2>&1 || need_pkgs="$need_pkgs dev-vcs/git"; '
+        'command -v tmux >/dev/null 2>&1 || need_pkgs="$need_pkgs app-misc/tmux"; '
+        'if [ -n "$need_pkgs" ]; then '
         "  [ -d /var/db/repos/gentoo/profiles ] || $SUDO emerge-webrsync; "
         "  [ -d /etc/portage/gnupg ] || (command -v getuto >/dev/null 2>&1 && $SUDO getuto) || true; "
-        "  $SUDO emerge --getbinpkg --ask=n dev-vcs/git; "
+        "  $SUDO emerge --getbinpkg --ask=n $need_pkgs; "
         "fi; "
         f"if [ -d ~/locezos/.git ]; then git -C ~/locezos pull --ff-only; "
         f"else git clone {shlex.quote(repo_url)} ~/locezos; fi; "
@@ -283,12 +341,24 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     )
     if not args.skip_weave:
         weave_yes = " --yes" if args.yes else ""
-        ssh_run_sh(
+        weave_cmd = f"{q_alias} --host {q_host} weave --sync{weave_yes}"
+        use_attach = sys.stdin.isatty() and sys.stdout.isatty()
+        ui.info(f"Running remote weave inside resumable tmux session 'locezos-deploy' (safe across SSH drops)")
+        cp = ssh_run_sh(
             target, args.ssh_port,
-            f"{q_alias} --host {q_host} weave --sync{weave_yes}",
+            build_tmux_weave_script(weave_cmd, attach=use_attach),
             accept_new=accept_new,
-            tty=not args.yes,
+            tty=use_attach,
+            check=False,
         )
+        if cp.returncode in (75, 255):
+            reason = "SSH connection dropped" if cp.returncode == 255 else "Detached from tmux"
+            ui.warn(f"{reason} — remote weave continues safely inside tmux session 'locezos-deploy' on {target}")
+            ui.info(f"Reattach with: ssh -t -p {args.ssh_port} {target} tmux attach -t locezos-deploy")
+            ui.info(f"Or re-run '{config.PROG} deploy {target}' later to resume & activate services")
+            sys.exit(cp.returncode if cp.returncode == 255 else 0)
+        if cp.returncode != 0:
+            ui.die(f"remote weave failed (exit {cp.returncode}; inspect /tmp/locezos-weave.log on {target})", cp.returncode)
 
     activate_sh = (
         'set -eu; SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; '

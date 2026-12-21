@@ -83,6 +83,8 @@ class TestDeployHelpers(unittest.TestCase):
     def test_ssh_opts_modes(self) -> None:
         base = deploy.ssh_opts(22)
         self.assertIn("BatchMode=yes", base)
+        self.assertIn("ServerAliveInterval=30", base)
+        self.assertIn("ServerAliveCountMax=6", base)
         self.assertNotIn("-t", base)
         self.assertNotIn("StrictHostKeyChecking=accept-new", base)
 
@@ -98,6 +100,21 @@ class TestDeployHelpers(unittest.TestCase):
         tty = deploy.ssh_opts(22, tty=True)
         self.assertIn("-t", tty)
         self.assertNotIn("BatchMode=yes", tty)
+
+    def test_build_tmux_weave_script(self) -> None:
+        import subprocess
+
+        att = deploy.build_tmux_weave_script("locezos --host box weave --sync", attach=True)
+        self.assertIn("tmux new-session -d -s locezos-deploy", att)
+        self.assertIn("tmux attach -t locezos-deploy", att)
+        self.assertIn("exit 75", att)
+        subprocess.run(["sh", "-n"], input=att, text=True, check=True)
+
+        bg = deploy.build_tmux_weave_script("locezos --host box weave --sync --yes", attach=False)
+        self.assertIn("tmux new-session -d -s locezos-deploy", bg)
+        self.assertNotIn("tmux attach", bg)
+        self.assertIn("/tmp/locezos-weave.log", bg)
+        subprocess.run(["sh", "-n"], input=bg, text=True, check=True)
 
 
 class TestInitHost(unittest.TestCase):
