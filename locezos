@@ -1197,6 +1197,10 @@ def ssh_target_host(target: str) -> str:
     return target.split("@", 1)[-1]
 
 
+def ssh_target_user(target: str) -> str:
+    return target.split("@", 1)[0] if "@" in target else "root"
+
+
 def ssh_opts(port: int, *, accept_new: bool = False, tty: bool = False) -> list[str]:
     opts = ["-o", "ConnectTimeout=10", "-p", str(port)]
     if not tty:
@@ -1277,7 +1281,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         heading("Deployment plan")
         if need_reinstall:
             warn(f"[REINSTALL] Wipe & install Gentoo (systemd) via bin456789/reinstall ({REINSTALL_URLS[args.binhost]})")
-            info(f"  --hostname {host_name} --ssh-port {args.ssh_port} --ssh-key {pubkey[:48]}...")
+            info(f"  --username {ssh_target_user(target)} --hostname {host_name} --ssh-port {args.ssh_port} --ssh-key {pubkey[:48]}...")
         else:
             ok("Remote is already Gentoo — skipping reinstall (in-place deployment)")
         info(f"Repo URL: {repo_url} -> ~/locezos (CLI alias: {alias})")
@@ -1305,18 +1309,23 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         reinstall_url = REINSTALL_URLS[args.binhost]
         reinstall_args = [
             "bash", "/tmp/reinstall.sh", "gentoo",
+            "--username", ssh_target_user(target),
             "--hostname", host_name,
             "--ssh-key", pubkey,
             "--ssh-port", str(args.ssh_port),
         ]
         reinstall_cmd = (
-            'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; '
-            f"curl -fsSL {shlex.quote(reinstall_url)} -o /tmp/reinstall.sh "
-            f"&& $SUDO {' '.join(shlex.quote(a) for a in reinstall_args)} "
-            f"&& (sleep 2; $SUDO reboot) &"
+            'set -eu; SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; '
+            f"curl -fsSL {shlex.quote(reinstall_url)} -o /tmp/reinstall.sh; "
+            f"$SUDO {' '.join(shlex.quote(a) for a in reinstall_args)}"
         )
         ssh_run_sh(target, args.ssh_port, reinstall_cmd)
-        ok("Reinstall triggered — remote is rebooting into Gentoo installer")
+        ssh_run_sh(
+            target, args.ssh_port,
+            'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; nohup sh -c "sleep 2; $SUDO reboot" >/dev/null 2>&1 &',
+            check=False,
+        )
+        ok("Reinstall staged — remote is rebooting into Gentoo installer")
 
         run(["ssh-keygen", "-R", ssh_host], check=False, capture=True)
         if args.ssh_port != 22:
