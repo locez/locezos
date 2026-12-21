@@ -34,8 +34,8 @@ git clone https://github.com/locez/locezos.git ~/locezos && cd ~/locezos
 # Install globally (optionally with your own command alias, e.g. NAME=irortos)
 make install                     # or: make install NAME=myos
 
-# Optional: keep your hosts in a separate fleet repo (see example: locez/locezos-blooms)
-# git clone https://github.com/locez/locezos-blooms.git ~/locezos-blooms && make -C ~/locezos-blooms link
+# Seed your own decoupled fleet repository (keeps upstream ~/locezos clean & supports custom mixins!)
+locezos seed ~/my-blooms         # default: ~/<alias>-blooms; auto-binds ~/.config/locezos/fleet
 
 # Scaffold a host profile with signed binpkgs + VPS hardening (presets: vps / server / desktop / minimal)
 locezos init --preset vps --binhost official     # Mainland China mirrors: --binhost ustc or --binhost tuna
@@ -65,6 +65,7 @@ locezos weave world [--sync] [--dry-run]   # Full: emerge -avuDN --with-bdeps=y 
 locezos prune [--dry-run]                  # Deselect world/profile overlaps + emerge -a --depclean
 
 # Other spells
+locezos seed [~/my-blooms]                 # Seed a standalone fleet repo (with custom mixins & auto-link)
 locezos init [host] [--preset vps]         # Scaffold a new host with auto-detected arch, binpkg & hardening
 locezos deploy root@host [--reinstall]     # Remote Gentoo reinstall (bin456789/reinstall) + LocezOS deploy
 locezos diff [all|portage|etc|kernel]      # Unified color diff
@@ -101,9 +102,9 @@ locezos check                              # emerge -pvuDN @world + eix-test-obs
 | `streaming` | OBS, Sunshine game streaming & `bilihud` danmaku HUD |
 | `gaming` | Steam, Lutris, Gamescope, Minecraft, Proton + 32-bit `abi_x86_32` multilib list |
 
-- **Fleet / host configurations (single-repo or decoupled fleet repo)**:
-  - Quickstart single-repo mode: `locezos init` scaffolds `profiles/hosts/<host>/` and `hosts/<host>/` right inside `~/locezos`.
-  - Recommended split-fleet mode: keep personal hosts in your own repo (e.g. [**`locez/locezos-blooms`**](https://github.com/locez/locezos-blooms) — managing `gentoo` x86_64 desktop, `mortis` ARM64 SBC, and `oblivionis` VPS) that inherits `locezos:mixins/*` cross-repo via Portage `profile-repo-deps`. Bind it via `make link` (`~/.config/locezos/fleet`), `LOCEZOS_FLEET`, or `--fleet <path>`.
+- **Fleet / host configurations & custom mixins (single-repo or decoupled fleet repo)**:
+  - Recommended split-fleet mode: run `locezos seed ~/my-blooms` to scaffold your own fleet repository (reference example: [**`locez/locezos-blooms`**](https://github.com/locez/locezos-blooms)). It inherits `locezos:mixins/*` cross-repo via Portage `profile-repo-deps`, and lets you define **your own custom mixins** under `<fleet>/profiles/mixins/<name>/` (or override/extend an upstream mixin by putting `locezos:mixins/<upstream>` in its `parent` file). `locezos init --mixins ...` discovers both upstream and custom fleet mixins automatically.
+  - Quickstart single-repo mode: skip `seed` and run `locezos init` directly to scaffold `profiles/hosts/<host>/` and `hosts/<host>/` inside `~/locezos`.
 - **`hosts/common/`**: shared Portage `repos.conf` definitions and whitelisted public-safe `/etc` configs (`pinentry-auto` GUI/TTY routing, locale defaults, and Fish shell completions).
 
 ---

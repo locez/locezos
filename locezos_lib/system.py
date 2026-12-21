@@ -106,5 +106,6 @@ def detect_cpu_flags(is_native: bool) -> str | None:
     line = cp.stdout.strip()
     if ":" not in line:
         return None
-    key, val = (part.strip() for part in line.split(":", 1))
-    return f'{key}="{val}"' if key and val else None
+    raw_key, val = (part.strip() for part in line.split(":", 1))
+    key = raw_key.split()[-1] if raw_key else ""
+    return f'{key}="{val}"' if key.startswith("CPU_FLAGS_") and val else None

@@ -53,7 +53,7 @@ function __locezos_hosts
     end
 end
 
-set -l commands bloom weave prune init deploy card status diff gather seal crossdev check
+set -l commands bloom weave prune seed init deploy card status diff gather seal crossdev check
 
 # Disable default file completions
 complete -c locezos -f
@@ -67,6 +67,7 @@ complete -c locezos -s h -l help -d "Show help message"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -d "✦ Transform & reconcile declared layers (default: all)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a weave    -d "✦ Sync Portage & weave packages (default: fast @profile; or world)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune    -d "✦ Deselect redundant world entries & run emerge --depclean"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seed     -d "✦ Seed a standalone personal fleet repository (with custom mixins support)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init     -d "✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a deploy   -d "✦ Deploy LocezOS to a remote VPS/host over SSH (optional Gentoo reinstall)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
@@ -97,6 +98,11 @@ complete -c locezos -n "__fish_seen_subcommand_from weave" -s n -l dry-run -d "P
 
 # prune options
 complete -c locezos -n "__fish_seen_subcommand_from prune" -s n -l dry-run -d "Preview world deselections & depclean without modifying the system"
+
+# seed options
+complete -c locezos -n "__fish_seen_subcommand_from seed" -l name -x -d "Portage repo name for the new fleet (default: directory name)"
+complete -c locezos -n "__fish_seen_subcommand_from seed" -l no-link -d "Do not write ~/.config/locezos/fleet"
+complete -c locezos -n "__fish_seen_subcommand_from seed" -l force -d "Overwrite scaffold files if fleet exists"
 
 # init options
 complete -c locezos -n "__fish_seen_subcommand_from init" -l preset -x -a "vps server desktop minimal" -d "Mixin preset (default: vps)"

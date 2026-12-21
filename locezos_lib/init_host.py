@@ -105,6 +105,131 @@ def write_hardening_configs(host_dir: Path, ssh_port: int, *, containers: bool) 
     )
 
 
+def discover_mixins() -> dict[str, str]:
+    """Return {mixin_name: parent_ref} merging upstream mixins with fleet custom mixins.
+
+    Fleet mixins under <fleet>/profiles/mixins/<name>/ can add new mixins or override
+    same-named upstream mixins (and may inherit from 'locezos:mixins/<name>' via parent).
+    """
+    upstream_prefix = f"{config.REPO_DST.name}:mixins/" if config.is_split_fleet() else "../../mixins/"
+    mixins: dict[str, str] = {}
+    upstream_root = config.REPO_ROOT / "profiles" / "mixins"
+    if upstream_root.is_dir():
+        for p in sorted(upstream_root.iterdir()):
+            if p.is_dir():
+                mixins[p.name] = f"{upstream_prefix}{p.name}"
+    if config.is_split_fleet():
+        fleet_root = config.FLEET_ROOT / "profiles" / "mixins"
+        if fleet_root.is_dir():
+            for p in sorted(fleet_root.iterdir()):
+                if p.is_dir():
+                    mixins[p.name] = f"../../mixins/{p.name}"
+    return mixins
+
+
+def cmd_seed(args: argparse.Namespace) -> None:
+    dest = Path(args.path or f"~/{config.PROG}-blooms").expanduser().resolve()
+    if dest == config.REPO_ROOT.resolve():
+        ui.die("cannot seed a fleet repository inside the upstream LocezOS repository itself")
+
+    repo_name = args.name or dest.name
+    if repo_name in ("gentoo", config.REPO_DST.name) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", repo_name):
+        ui.die(f"invalid fleet repo name '{repo_name}' (must be alphanumeric/dash/underscore and not 'gentoo' or '{config.REPO_DST.name}')")
+
+    if (dest / "profiles" / "repo_name").exists() and not args.force:
+        ui.die(f"fleet repository already exists at {dest} (pass --force to overwrite scaffold files)")
+
+    ui.banner(f"✿ {config.BRAND} · Seed ✦ fleet: {repo_name}")
+    (dest / "metadata").mkdir(parents=True, exist_ok=True)
+    (dest / "profiles" / "mixins").mkdir(parents=True, exist_ok=True)
+    (dest / "profiles" / "hosts").mkdir(parents=True, exist_ok=True)
+    (dest / "hosts" / "common" / "repos.conf").mkdir(parents=True, exist_ok=True)
+
+    (dest / "metadata" / "layout.conf").write_text(
+        f"masters = gentoo {config.REPO_DST.name}\n"
+        "profile-formats = portage-2 profile-set profile-repo-deps profile-default-eapi\n"
+        "profile_eapi_when_unspecified = 8\n",
+        encoding="utf-8",
+    )
+    (dest / "profiles" / "repo_name").write_text(f"{repo_name}\n", encoding="utf-8")
+    (dest / "profiles" / "profiles.desc").write_text(
+        f"# Host profiles for {repo_name} (populated automatically by '{config.PROG} init')\n",
+        encoding="utf-8",
+    )
+    (dest / "profiles" / "mixins" / "README.md").write_text(
+        f"# Custom Mixins ({repo_name})\n\n"
+        "Create any directory here (`profiles/mixins/<name>/`) to define your own reusable mixins.\n\n"
+        "- Add `packages`, `package.use`, `package.accept_keywords`, or `make.defaults`.\n"
+        f"- Optionally add a `parent` file containing `{config.REPO_DST.name}:mixins/<upstream>` to extend an upstream mixin.\n"
+        f"- Reference it in any host's `profiles/hosts/<host>/parent` as `../../mixins/<name>`, or pass `--mixins ...,<name>` to `{config.PROG} init`.\n",
+        encoding="utf-8",
+    )
+    (dest / "hosts" / "common" / "repos.conf" / f"{repo_name}.conf").write_text(
+        f"[{repo_name}]\n"
+        f"location = /var/db/repos/{repo_name}\n"
+        "auto-sync = no\n",
+        encoding="utf-8",
+    )
+    (dest / ".gitignore").write_text("*.bak\n*~\n.*.swp\n", encoding="utf-8")
+    (dest / "Makefile").write_text(
+        "HOST ?= $(shell hostname)\n"
+        f"CLI  := {config.PROG} --fleet $(CURDIR) --host $(HOST)\n\n"
+        ".PHONY: help link card status bloom bloom-dry weave weave-world prune diff gather seal\n\n"
+        "help:\n"
+        f"\t@echo \"{repo_name} — {config.BRAND} fleet repository\"\n"
+        "\t@echo \"  make link          Bind this repo as default fleet (~/.config/locezos/fleet)\"\n"
+        "\t@echo \"  make card          Show host card\"\n"
+        "\t@echo \"  make status        Inspect drift\"\n"
+        "\t@echo \"  make bloom         Reconcile configs\"\n"
+        "\t@echo \"  make weave         Install new/changed @profile packages\"\n\n"
+        "link:\n"
+        "\t@mkdir -p \"$(HOME)/.config/locezos\"\n"
+        "\t@printf '%s\\n' \"$(CURDIR)\" > \"$(HOME)/.config/locezos/fleet\"\n"
+        f"\t@echo \"Linked default {config.BRAND} fleet -> $(CURDIR)\"\n\n"
+        "card:\n\t@$(CLI) card\n\n"
+        "status:\n\t@$(CLI) status\n\n"
+        "bloom:\n\t@$(CLI) bloom\n\n"
+        "bloom-dry:\n\t@$(CLI) bloom --dry-run\n\n"
+        "weave:\n\t@$(CLI) weave\n\n"
+        "weave-world:\n\t@$(CLI) weave world\n\n"
+        "prune:\n\t@$(CLI) prune\n\n"
+        "diff:\n\t@$(CLI) diff\n\n"
+        "gather:\n\t@$(CLI) gather\n\n"
+        "seal:\n\t@$(CLI) seal\n",
+        encoding="utf-8",
+    )
+    (dest / "README.md").write_text(
+        f"# 🌸 {repo_name}\n\n"
+        f"Declarative Gentoo fleet repository powered by **LocezOS**.\n\n"
+        "## Quickstart\n\n"
+        "```bash\n"
+        "make link\n"
+        f"{config.PROG} init --preset vps\n"
+        f"{config.PROG} bloom && {config.PROG} weave --sync\n"
+        "```\n\n"
+        "## Custom Mixins\n\n"
+        "Place custom mixins under `profiles/mixins/<name>/` (with optional `parent` referencing "
+        f"`{config.REPO_DST.name}:mixins/<upstream>`), then include them via `../../mixins/<name>` or `{config.PROG} init --mixins ...`.\n",
+        encoding="utf-8",
+    )
+
+    if not (dest / ".git").exists() and shutil.which("git"):
+        system.run(["git", "-C", str(dest), "init", "-b", "main"], capture=True)
+        ui.ok(f"Initialized git repository at {dest}")
+
+    if not args.no_link:
+        cfg_path = config.FLEET_CONFIG_PATHS[0]
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(f"{dest}\n", encoding="utf-8")
+        ui.ok(f"Linked default fleet ({cfg_path}) -> {dest}")
+
+    ui.ok(f"Created Portage fleet repo '{repo_name}' (masters = gentoo {config.REPO_DST.name})")
+    ui.ok(f"Custom mixins directory ready: {dest / 'profiles' / 'mixins'}")
+    print()
+    ui.info("Next: scaffold your first host (or add custom mixins under profiles/mixins/<name>/):")
+    print(ui.paint("sakura", f"  {config.PROG} init --preset vps && {config.PROG} bloom && {config.PROG} weave --sync"))
+
+
 def cmd_init(args: argparse.Namespace) -> None:
     name = args.name or args.host
     if name == "common" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
@@ -115,13 +240,12 @@ def cmd_init(args: argparse.Namespace) -> None:
     if (host_dir.exists() or prof_dir.exists()) and not args.force:
         ui.die(f"host '{name}' already exists (pass --force to overwrite)")
 
-    mixins_root = config.REPO_ROOT / "profiles" / "mixins"
-    available_mixins = sorted(p.name for p in mixins_root.iterdir() if p.is_dir())
+    available_mixins = discover_mixins()
     if args.mixins:
         raw_mixins = [m.strip() for m in args.mixins.split(",") if m.strip()]
         unknown = [m for m in raw_mixins if m not in available_mixins]
         if unknown:
-            ui.die(f"unknown mixin(s): {', '.join(unknown)} (available: {', '.join(available_mixins)})")
+            ui.die(f"unknown mixin(s): {', '.join(unknown)} (available: {', '.join(sorted(available_mixins))})")
     else:
         raw_mixins = list(config.INIT_PRESETS[args.preset])
 
@@ -166,8 +290,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     host_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. profiles/hosts/<name>/
-    mixin_prefix = f"{config.REPO_DST.name}:mixins/" if config.is_split_fleet() else "../../mixins/"
-    parent_lines = [base_profile, *[f"{mixin_prefix}{m}" for m in mixins]]
+    parent_lines = [base_profile, *[available_mixins[m] for m in mixins]]
     (prof_dir / "parent").write_text("\n".join(parent_lines) + "\n", encoding="utf-8")
 
     md_lines = [f"# Hardware & host-specific defaults for {name} ({arch_label})"]

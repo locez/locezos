@@ -23,7 +23,9 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Profile `packages` must be a single file (not a directory).
 
 ## Standard Declarative Workflow
-0. **Bootstrap a new machine / VPS**:
+0. **Bootstrap a new fleet / machine / VPS**:
+   - New personal fleet repo: `locezos seed [~/my-blooms]` (creates Portage fleet repo with `masters = gentoo locezos`, custom `profiles/mixins/` dir, `repos.conf`, `Makefile`, `git init`, and binds `~/.config/locezos/fleet`).
+   - Custom fleet mixins: place new or overriding mixins in `<fleet>/profiles/mixins/<name>/` (optionally with `parent` referencing `locezos:mixins/<upstream>`); `locezos init` discovers and prioritizes them automatically.
    - Local on Gentoo: `locezos init [host] --preset vps|server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
    - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset vps] [--reinstall] [--name <alias>]`.
    - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` for `binpkg`, `sshd`/`nftables`/`fail2ban` for `hardening`, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).

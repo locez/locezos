@@ -156,6 +156,62 @@ class TestInitHost(unittest.TestCase):
             self.assertTrue((fleet / "hosts" / "edgevps" / "make.conf").is_file())
             self.assertFalse((framework / "hosts" / "edgevps").exists())
 
+    def test_seed_and_custom_fleet_mixins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            framework = _make_temp_repo(base / "locezos")
+            fleet_dir = base / "irortos-blooms"
+            cfg_file = base / "fleet.cfg"
+
+            parser = cli.build_parser()
+            seed_args = parser.parse_args(["seed", str(fleet_dir)])
+            buf = io.StringIO()
+            with (
+                mock.patch.object(config, "REPO_ROOT", framework),
+                mock.patch.object(config, "PROG", "irortos"),
+                mock.patch.object(config, "BRAND", "irortos"),
+                mock.patch.object(config, "FLEET_CONFIG_PATHS", (cfg_file,)),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(buf),
+            ):
+                init_host.cmd_seed(seed_args)
+
+            # Verify seeded fleet structure & auto-link
+            self.assertEqual((fleet_dir / "profiles" / "repo_name").read_text().strip(), "irortos-blooms")
+            self.assertIn("masters = gentoo locezos", (fleet_dir / "metadata" / "layout.conf").read_text())
+            self.assertIn("[irortos-blooms]", (fleet_dir / "hosts" / "common" / "repos.conf" / "irortos-blooms.conf").read_text())
+            self.assertIn("irortos --fleet", (fleet_dir / "Makefile").read_text())
+            self.assertEqual(cfg_file.read_text().strip(), str(fleet_dir.resolve()))
+            self.assertTrue((fleet_dir / ".git").is_dir())
+
+            # Refuse overwrite without --force, reject reserved repo name 'locezos'
+            with (
+                mock.patch.object(config, "REPO_ROOT", framework),
+                mock.patch.object(config, "FLEET_CONFIG_PATHS", (cfg_file,)),
+                contextlib.redirect_stdout(buf),
+                contextlib.redirect_stderr(buf),
+            ):
+                with self.assertRaises(SystemExit):
+                    init_host.cmd_seed(seed_args)
+                bad_args = parser.parse_args(["seed", str(base / "other"), "--name", "locezos"])
+                with self.assertRaises(SystemExit):
+                    init_host.cmd_seed(bad_args)
+
+            # Define custom fleet mixin ('homelab') and override an upstream mixin ('tools')
+            (fleet_dir / "profiles" / "mixins" / "homelab").mkdir()
+            (fleet_dir / "profiles" / "mixins" / "tools").mkdir()
+            self._run_init(
+                framework,
+                ["myvps", "--mixins", "binpkg,base,tools,homelab", "--arch", "amd64"],
+                fleet=fleet_dir,
+            )
+            parent_lines = (fleet_dir / "profiles" / "hosts" / "myvps" / "parent").read_text().splitlines()
+            self.assertIn("locezos:mixins/binpkg", parent_lines)
+            self.assertIn("locezos:mixins/base", parent_lines)
+            self.assertIn("../../mixins/tools", parent_lines)
+            self.assertIn("../../mixins/homelab", parent_lines)
+            self.assertNotIn("locezos:mixins/tools", parent_lines)
+
 
 class TestFleetResolution(unittest.TestCase):
     def test_resolve_fleet_priority_and_repos(self) -> None:
@@ -283,6 +339,14 @@ class TestSystemAndCli(unittest.TestCase):
                 [f"{host / 'repos.conf'}/", f"{fleet_common / 'repos.conf'}/", f"{common / 'repos.conf'}/"],
             )
 
+    def test_detect_cpu_flags_strips_atom_prefix(self) -> None:
+        cp = mock.Mock(stdout="*/* CPU_FLAGS_X86: aes avx avx2\n")
+        with mock.patch("shutil.which", return_value="/usr/bin/cpuid2cpuflags"), mock.patch.object(system, "run", return_value=cp):
+            self.assertEqual(system.detect_cpu_flags(True), 'CPU_FLAGS_X86="aes avx avx2"')
+        cp_plain = mock.Mock(stdout="CPU_FLAGS_ARM: neon sha1\n")
+        with mock.patch("shutil.which", return_value="/usr/bin/cpuid2cpuflags"), mock.patch.object(system, "run", return_value=cp_plain):
+            self.assertEqual(system.detect_cpu_flags(True), 'CPU_FLAGS_ARM="neon sha1"')
+
     def test_parser_all_subcommands(self) -> None:
         parser = cli.build_parser()
         cases = [
@@ -296,6 +360,7 @@ class TestSystemAndCli(unittest.TestCase):
             (["gather", "kernel", "--running"], "gather"),
             (["seal"], "seal"),
             (["crossdev", "--dry-run"], "crossdev"),
+            (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
             (["init", "myvps", "--preset", "vps", "--no-binpkg"], "init"),
             (["deploy", "root@example.com", "--reinstall", "--dry-run"], "deploy"),
             (["check"], "check"),

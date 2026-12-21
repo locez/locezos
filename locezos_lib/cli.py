@@ -244,6 +244,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("-n", "--dry-run", action="store_true", help="Run crossdev --show-target-cfg without sudo")
     p_cd.set_defaults(func=packages.cmd_crossdev)
 
+    p_seed = sub.add_parser("seed", help="✦ Seed a standalone personal fleet repository (with custom mixins support)")
+    p_seed.add_argument("path", nargs="?", help=f"Directory for the new fleet repo (default: ~/{config.PROG}-blooms)")
+    p_seed.add_argument("--name", help="Portage repo name for this fleet (default: directory name)")
+    p_seed.add_argument("--no-link", action="store_true", help="Do not bind as the default fleet in ~/.config/locezos/fleet")
+    p_seed.add_argument("--force", action="store_true", help="Overwrite scaffold files if a fleet already exists at path")
+    p_seed.set_defaults(func=init_host.cmd_seed)
+
     p_init = sub.add_parser("init", help="✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)")
     p_init.add_argument("name", nargs="?", help="Host name to create (default: current hostname)")
     p_init.add_argument("--preset", choices=tuple(config.INIT_PRESETS), default="vps", help="Mixin preset (default: vps)")
