@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""locezos - Declarative multi-host Gentoo system manager."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import difflib
+import filecmp
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent
+REPO_DST = Path("/var/db/repos/gentoo-config")
+PORTAGE_DST = Path("/etc/portage")
+WORLD_FILE = Path("/var/lib/portage/world")
+
+PORTAGE_FILES = ("make.conf", "sets.conf", "smart-live-rebuild.conf")
+PORTAGE_DIRS = (
+    "package.accept_keywords",
+    "package.use",
+    "package.mask",
+    "package.env",
+    "env",
+)
+PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
+
+USE_COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def heading(title: str) -> None:
+    print(c("1;36", f"==> {title}"))
+
+
+def ok(msg: str) -> None:
+    print(f"  {c('32', '[OK]')}      {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"  {c('33', '[CHANGE]')}  {msg}")
+
+
+def info(msg: str) -> None:
+    print(f"  {c('34', '[INFO]')}    {msg}")
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(c("31", f"Error: {msg}"), file=sys.stderr)
+    sys.exit(code)
+
+
+def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+    full = (["sudo", *cmd] if sudo and os.geteuid() != 0 else cmd)
+    return subprocess.run(
+        full,
+        check=check,
+        text=True,
+        capture_output=capture,
+    )
+
+
+def host_paths(host: str) -> tuple[Path, Path, Path]:
+    common = REPO_ROOT / "hosts" / "common"
+    host_dir = REPO_ROOT / "hosts" / host
+    prof_dir = REPO_ROOT / "profiles" / "hosts" / host
+    if not host_dir.is_dir():
+        available = sorted(
+            p.name for p in (REPO_ROOT / "hosts").iterdir()
+            if p.is_dir() and p.name != "common"
+        )
+        die(f"unknown host '{host}' (available: {', '.join(available)})")
+    if not prof_dir.is_dir():
+        die(f"missing profile directory: {prof_dir}")
+    return common, host_dir, prof_dir
+
+
+def read_entries(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    entries = []
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            entries.append(line)
+    return entries
+
+
+def collect_etc_map(common: Path, host_dir: Path) -> dict[Path, Path]:
+    """Return {relative_etc_path: source_path}, with host overriding common."""
+    result: dict[Path, Path] = {}
+    for base in (common / "etc", host_dir / "etc"):
+        if not base.is_dir():
+            continue
+        for src in sorted(base.rglob("*")):
+            if src.is_file():
+                result[src.relative_to(base)] = src
+    return dict(sorted(result.items()))
+
+
+def desired_mode(src: Path) -> int:
+    return 0o755 if os.access(src, os.X_OK) else 0o644
+
+
+def current_mode(dst: Path) -> int:
+    return stat.S_IMODE(dst.stat().st_mode)
+
+
+def rsync_excludes() -> list[str]:
+    args: list[str] = []
+    for pat in PORTAGE_EXCLUDES:
+        args.extend(["--exclude", pat])
+    return args
+
+
+def rsync_preview(args: list[str]) -> list[str]:
+    cp = run(["rsync", "-rci", "--dry-run", *args], check=False, capture=True)
+    if cp.returncode != 0:
+        return [f"(rsync exit {cp.returncode}: {cp.stderr.strip()})"]
+    return [line for line in cp.stdout.splitlines() if line.strip()]
+
+
+def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
+    changes: list[str] = []
+
+    if not REPO_DST.is_dir():
+        changes.append(f"[NEW]    {REPO_DST}/ (profile repository)")
+    else:
+        for line in rsync_preview(["--delete", str(REPO_ROOT / "metadata"), str(REPO_ROOT / "profiles"), f"{REPO_DST}/"]):
+            changes.append(f"repo:    {line}")
+
+    want_profile = f"../../var/db/repos/gentoo-config/profiles/hosts/{host}"
+    cur_profile = os.readlink(PORTAGE_DST / "make.profile") if (PORTAGE_DST / "make.profile").is_symlink() else "none"
+    if cur_profile != want_profile:
+        changes.append(f"profile: {cur_profile} -> {want_profile}")
+
+    repos_srcs = [f"{common / 'repos.conf'}/"]
+    if (host_dir / "repos.conf").is_dir():
+        repos_srcs.append(f"{host_dir / 'repos.conf'}/")
+    for line in rsync_preview(["--delete", *repos_srcs, f"{PORTAGE_DST / 'repos.conf'}/"]):
+        changes.append(f"repos:   {line}")
+
+    for fn in PORTAGE_FILES:
+        src = host_dir / fn
+        if src.is_file():
+            for line in rsync_preview([str(src), str(PORTAGE_DST / fn)]):
+                changes.append(f"portage: {line}")
+
+    for d in PORTAGE_DIRS:
+        src_dir = host_dir / d
+        if src_dir.is_dir():
+            dst_dir = PORTAGE_DST / d
+            if not dst_dir.is_dir():
+                changes.append(f"[NEW]    {dst_dir}/")
+            else:
+                for line in rsync_preview(["--delete", *rsync_excludes(), f"{src_dir}/", f"{dst_dir}/"]):
+                    changes.append(f"{d}: {line}")
+
+    return changes
+
+
+def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> None:
+    heading(f"Portage ({'dry-run, ' if dry_run else ''}HOST={host})")
+    if dry_run:
+        changes = portage_drift(host, common, host_dir)
+        if not changes:
+            ok("Portage profile & /etc/portage are up to date")
+        else:
+            for ch in changes:
+                warn(ch)
+        return
+
+    run(["mkdir", "-p", str(REPO_DST)], sudo=True)
+    run([
+        "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
+        str(REPO_ROOT / "metadata"), str(REPO_ROOT / "profiles"), f"{REPO_DST}/",
+    ], sudo=True)
+
+    run(["mkdir", "-p", str(PORTAGE_DST / "repos.conf")], sudo=True)
+    repos_srcs = [f"{common / 'repos.conf'}/"]
+    if (host_dir / "repos.conf").is_dir():
+        repos_srcs.append(f"{host_dir / 'repos.conf'}/")
+    run([
+        "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
+        *repos_srcs, f"{PORTAGE_DST / 'repos.conf'}/",
+    ], sudo=True)
+
+    want_profile = f"../../var/db/repos/gentoo-config/profiles/hosts/{host}"
+    run(["ln", "-sfn", want_profile, str(PORTAGE_DST / "make.profile")], sudo=True)
+
+    for fn in PORTAGE_FILES:
+        src = host_dir / fn
+        if src.is_file():
+            run([
+                "rsync", "-rpci", "--chown=root:root", "--chmod=F644",
+                str(src), str(PORTAGE_DST / fn),
+            ], sudo=True)
+
+    for d in PORTAGE_DIRS:
+        src_dir = host_dir / d
+        if src_dir.is_dir():
+            dst_dir = PORTAGE_DST / d
+            run(["mkdir", "-p", str(dst_dir)], sudo=True)
+            run([
+                "rsync", "-rpci", "--delete", *rsync_excludes(),
+                "--chown=root:root", "--chmod=D755,F644",
+                f"{src_dir}/", f"{dst_dir}/",
+            ], sudo=True)
+
+    ok(f"Synced Portage config for HOST={host}")
+
+
+def etc_drift(common: Path, host_dir: Path) -> list[tuple[str, Path, Path, int]]:
+    """Return list of (action, dst, src, want_mode) for changed/new /etc files."""
+    diffs: list[tuple[str, Path, Path, int]] = []
+    for rel, src in collect_etc_map(common, host_dir).items():
+        dst = Path("/etc") / rel
+        want = desired_mode(src)
+        if not dst.is_file():
+            diffs.append(("NEW", dst, src, want))
+        elif not filecmp.cmp(src, dst, shallow=False) or current_mode(dst) != want:
+            diffs.append(("UPDATE", dst, src, want))
+    return diffs
+
+
+def apply_etc(host: str, common: Path, host_dir: Path, dry_run: bool) -> None:
+    heading(f"/etc whitelisted configs ({'dry-run, ' if dry_run else ''}HOST={host})")
+    diffs = etc_drift(common, host_dir)
+    if not diffs:
+        ok("All managed /etc files are up to date")
+        return
+
+    for action, dst, src, mode in diffs:
+        rel_src = src.relative_to(REPO_ROOT)
+        if dry_run:
+            warn(f"[{action}] {dst} ({mode:o}) <- {rel_src}")
+        else:
+            info(f"Installing {dst} ({mode:o})")
+            run(["install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", str(src), str(dst)], sudo=True)
+
+    if not dry_run:
+        ok("Applied managed /etc files (reload systemd/sysctl/udev if changed)")
+
+
+def systemd_state(unit: str, user: bool) -> str:
+    cmd = ["systemctl", "--user", "is-enabled", unit] if user else ["systemctl", "is-enabled", unit]
+    cp = run(cmd, check=False, capture=True)
+    return cp.stdout.strip() or "not-found"
+
+
+def check_or_apply_services(host: str, host_dir: Path, *, apply: bool, dry_run: bool) -> None:
+    heading(f"Systemd services ({'apply' if apply and not dry_run else 'check'}, HOST={host})")
+    found_any = False
+    for filename, is_user in (("services", False), ("user-services", True)):
+        entries = read_entries(host_dir / filename)
+        if not entries:
+            continue
+        found_any = True
+        scope = "user" if is_user else "system"
+        for entry in entries:
+            want_disable = entry.startswith("-")
+            unit = entry[1:] if want_disable else entry
+            state = systemd_state(unit, is_user)
+            if want_disable:
+                if state in ("enabled", "enabled-runtime"):
+                    if apply and not dry_run:
+                        info(f"Disabling ({scope}) {unit}")
+                        cmd = ["systemctl", "--user", "disable", "--now", unit] if is_user else ["systemctl", "disable", "--now", unit]
+                        run(cmd, sudo=not is_user)
+                    else:
+                        warn(f"[DISABLE] ({scope}) {unit:<36} ({state})")
+                else:
+                    ok(f"({scope}) {unit:<38} ({state})")
+            else:
+                if state in ("enabled", "enabled-runtime", "static"):
+                    ok(f"({scope}) {unit:<38} ({state})")
+                else:
+                    if apply and not dry_run:
+                        info(f"Enabling ({scope}) {unit}")
+                        cmd = ["systemctl", "--user", "enable", "--now", unit] if is_user else ["systemctl", "enable", unit]
+                        run(cmd, sudo=not is_user)
+                    else:
+                        warn(f"[ENABLE]  ({scope}) {unit:<36} ({state})")
+    if not found_any:
+        info(f"No services declared for HOST={host}")
+
+
+def check_or_apply_eselect(host: str, host_dir: Path, *, apply: bool, dry_run: bool) -> None:
+    heading(f"eselect defaults ({'apply' if apply and not dry_run else 'check'}, HOST={host})")
+    entries = read_entries(host_dir / "eselect")
+    if not entries:
+        info(f"No eselect defaults declared for HOST={host}")
+        return
+    for entry in entries:
+        parts = entry.split(None, 1)
+        if len(parts) != 2:
+            die(f"invalid eselect entry in {host_dir / 'eselect'}: {entry!r}")
+        mod, target = parts
+        cp = run(["eselect", "--brief", mod, "show"], check=False, capture=True)
+        cur = "".join(cp.stdout.split()) or "unset"
+        if cur == target:
+            ok(f"{mod:<14} {cur}")
+        elif apply and not dry_run:
+            info(f"Setting eselect {mod} -> {target}")
+            run(["eselect", mod, "set", target], sudo=True)
+        else:
+            warn(f"[SET] {mod:<10} {cur} -> {target}")
+
+
+def check_world_drift() -> None:
+    heading("@profile vs /var/lib/portage/world")
+    if not WORLD_FILE.is_file():
+        info(f"{WORLD_FILE} not found")
+        return
+    world = set(read_entries(WORLD_FILE))
+    try:
+        import portage
+        from portage._sets import load_default_config
+
+        settings = portage.config()
+        trees = portage.create_trees()
+        prof = {str(a) for a in load_default_config(settings, trees["/"]).getSetAtoms("profile")}
+    except Exception as exc:
+        info(f"Skipped @profile check ({exc})")
+        return
+
+    cross = sorted(p for p in world if p.startswith("cross-"))
+    overlap = sorted(world & prof)
+    adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
+    ok(f"@profile declares {len(prof)} packages; world has {len(world)} entries ({len(cross)} crossdev)")
+    if overlap:
+        warn(f"{len(overlap)} world entries already covered by @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''}")
+    if adhoc:
+        info(f"{len(adhoc)} ad-hoc world package(s) not in mixins: {', '.join(adhoc)}")
+
+
+def show_unified_diff(src: Path, dst: Path) -> None:
+    src_lines = src.read_text(errors="replace").splitlines(keepends=True)
+    if dst.is_file():
+        dst_lines = dst.read_text(errors="replace").splitlines(keepends=True)
+        fromfile = str(dst)
+    else:
+        dst_lines = []
+        fromfile = f"{dst} (missing)"
+    diff = list(difflib.unified_diff(dst_lines, src_lines, fromfile=fromfile, tofile=str(src.relative_to(REPO_ROOT))))
+    for line in diff:
+        if line.startswith(("+++", "---")):
+            print(c("1", line), end="")
+        elif line.startswith("+"):
+            print(c("32", line), end="")
+        elif line.startswith("-"):
+            print(c("31", line), end="")
+        elif line.startswith("@@"):
+            print(c("36", line), end="")
+        else:
+            print(line, end="")
+
+
+def cmd_diff(args: argparse.Namespace) -> None:
+    common, host_dir, _ = host_paths(args.host)
+    if args.scope in ("all", "portage"):
+        for fn in PORTAGE_FILES:
+            src = host_dir / fn
+            if src.is_file():
+                show_unified_diff(src, PORTAGE_DST / fn)
+        for d in PORTAGE_DIRS:
+            src_dir = host_dir / d
+            if src_dir.is_dir():
+                for src in sorted(src_dir.rglob("*")):
+                    if src.is_file():
+                        show_unified_diff(src, PORTAGE_DST / d / src.relative_to(src_dir))
+    if args.scope in ("all", "etc"):
+        for rel, src in collect_etc_map(common, host_dir).items():
+            show_unified_diff(src, Path("/etc") / rel)
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    common, host_dir, _ = host_paths(args.host)
+    apply_portage(args.host, common, host_dir, dry_run=True)
+    apply_etc(args.host, common, host_dir, dry_run=True)
+    check_or_apply_services(args.host, host_dir, apply=False, dry_run=True)
+    check_or_apply_eselect(args.host, host_dir, apply=False, dry_run=True)
+    check_world_drift()
+
+
+def cmd_apply(args: argparse.Namespace) -> None:
+    common, host_dir, _ = host_paths(args.host)
+    targets = ["portage", "etc", "services", "eselect"] if args.target == "all" else [args.target]
+    for tgt in targets:
+        if tgt == "portage":
+            apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
+        elif tgt == "etc":
+            apply_etc(args.host, common, host_dir, dry_run=args.dry_run)
+        elif tgt == "services":
+            check_or_apply_services(args.host, host_dir, apply=True, dry_run=args.dry_run)
+        elif tgt == "eselect":
+            check_or_apply_eselect(args.host, host_dir, apply=True, dry_run=args.dry_run)
+
+
+def cmd_backup(args: argparse.Namespace) -> None:
+    host_paths(args.host)
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    archive = f"/root/portage-backup-{args.host}-{ts}.tar.gz"
+    heading(f"Backing up /etc/portage & world -> {archive}")
+    run(["tar", "-czf", archive, "-C", "/", "etc/portage", "var/lib/portage/world"], sudo=True)
+    ok(f"Backup saved to {archive}")
+
+
+def cmd_pull(args: argparse.Namespace) -> None:
+    _, host_dir, _ = host_paths(args.host)
+    heading(f"Pulling autounmask inboxes into {host_dir.relative_to(REPO_ROOT)}")
+    for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
+        src = PORTAGE_DST / rel
+        dst = host_dir / rel
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+    run(["git", "-C", str(REPO_ROOT), "status", "-s"])
+
+
+def cmd_crossdev(args: argparse.Namespace) -> None:
+    _, host_dir, _ = host_paths(args.host)
+    entries = read_entries(host_dir / "crossdev.targets")
+    if not entries:
+        info(f"No crossdev targets declared for HOST={args.host}")
+        return
+    for line in entries:
+        argv = line.split()
+        if args.dry_run:
+            heading(f"crossdev {line}")
+            run(["crossdev", "--show-target-cfg", *argv])
+        else:
+            heading(f"sudo crossdev {line}")
+            run(["crossdev", *argv], sudo=True)
+
+
+def cmd_check(_args: argparse.Namespace) -> None:
+    heading("emerge -pvuDN --with-bdeps=y @world")
+    run(["emerge", "-pvuDN", "--ask=n", "--with-bdeps=y", "@world"])
+    heading("eix-test-obsolete")
+    run(["eix-test-obsolete"])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="locezos",
+        description="Declarative multi-host Gentoo system manager (Portage Mixins, /etc, services, eselect, crossdev).",
+    )
+    p.add_argument(
+        "-H", "--host",
+        default=socket.gethostname(),
+        help="Target host name under hosts/ (default: current hostname)",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="Show drift across Portage, /etc, services, eselect, and @world").set_defaults(func=cmd_status)
+
+    p_diff = sub.add_parser("diff", help="Show unified diff against /etc/portage and/or /etc")
+    p_diff.add_argument("scope", nargs="?", choices=("all", "portage", "etc"), default="all")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_apply = sub.add_parser("apply", help="Apply declared configuration (portage, etc, services, eselect, or all)")
+    p_apply.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect"), default="all")
+    p_apply.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
+    p_apply.set_defaults(func=cmd_apply)
+
+    p_switch = sub.add_parser("switch", help="Alias for 'apply all' (reconcile Portage, /etc, services, and eselect)")
+    p_switch.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
+    p_switch.set_defaults(func=cmd_apply, target="all")
+
+    sub.add_parser("backup", help="Archive /etc/portage and /var/lib/portage/world to /root/").set_defaults(func=cmd_backup)
+    sub.add_parser("pull", help="Pull zz-autounmask inboxes from /etc/portage into repo").set_defaults(func=cmd_pull)
+
+    p_cd = sub.add_parser("crossdev", help="Provision or preview declared crossdev toolchains")
+    p_cd.add_argument("-n", "--dry-run", action="store_true", help="Run crossdev --show-target-cfg without sudo")
+    p_cd.set_defaults(func=cmd_crossdev)
+
+    sub.add_parser("check", help="Run emerge pretend @world and eix-test-obsolete").set_defaults(func=cmd_check)
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
+
+
+if __name__ == "__main__":
+    main()
