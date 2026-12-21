@@ -42,92 +42,131 @@ def load_manifest(root: Path) -> dict[str, dict]:
     return tomllib.loads(manifest.read_text(encoding="utf-8"))
 
 
+def _scan_mixins(
+    root: Path,
+    *,
+    source: str,
+    parent_prefix: str,
+    default_tier: str,
+    upstream: dict[str, MixinInfo] | None = None,
+) -> dict[str, MixinInfo]:
+    manifest = load_manifest(root)
+    mixins_root = root / "profiles" / "mixins"
+    result: dict[str, MixinInfo] = {}
+    if not mixins_root.is_dir():
+        return result
+    for p in sorted(mixins_root.iterdir()):
+        if not p.is_dir():
+            continue
+        meta = manifest.get(p.name, {})
+        base = upstream.get(p.name) if upstream else None
+        result[p.name] = MixinInfo(
+            name=p.name,
+            path=p,
+            source=source,
+            parent_ref=f"{parent_prefix}{p.name}",
+            tier=str(meta.get("tier", base.tier if base else default_tier)),
+            arches=tuple(meta.get("arches", base.arches if base else VALID_ARCHES)),
+            overlays=tuple(meta.get("overlays", base.overlays if base else ())),
+            binpkg_friendly=bool(meta.get("binpkg_friendly", base.binpkg_friendly if base else True)),
+            services=tuple(meta.get("services", base.services if base else ())),
+            summary=str(meta.get("summary", base.summary if base else "Custom garden mixin")),
+            overrides_upstream=base is not None,
+        )
+    return result
+
+
 def discover_mixins() -> dict[str, MixinInfo]:
     """Return {mixin_name: MixinInfo} merging upstream mixins with optional garden mixins."""
     split = config.is_split_garden()
     upstream_prefix = f"{config.REPO_DST.name}:mixins/" if split else "../../mixins/"
-    upstream_manifest = load_manifest(config.REPO_ROOT)
-    upstream_root = config.REPO_ROOT / "profiles" / "mixins"
-    result: dict[str, MixinInfo] = {}
-
-    if upstream_root.is_dir():
-        for p in sorted(upstream_root.iterdir()):
-            if not p.is_dir():
-                continue
-            meta = upstream_manifest.get(p.name, {})
-            result[p.name] = MixinInfo(
-                name=p.name,
-                path=p,
-                source=config.REPO_DST.name,
-                parent_ref=f"{upstream_prefix}{p.name}",
-                tier=str(meta.get("tier", "core")),
-                arches=tuple(meta.get("arches", VALID_ARCHES)),
-                overlays=tuple(meta.get("overlays", ())),
-                binpkg_friendly=bool(meta.get("binpkg_friendly", True)),
-                services=tuple(meta.get("services", ())),
-                summary=str(meta.get("summary", "")),
-            )
-
-    if split:
-        garden_manifest = load_manifest(config.GARDEN_ROOT)
-        garden_root = config.GARDEN_ROOT / "profiles" / "mixins"
-        garden_src = config.garden_repo_name()
-        if garden_root.is_dir():
-            for p in sorted(garden_root.iterdir()):
-                if not p.is_dir():
-                    continue
-                meta = garden_manifest.get(p.name, {})
-                base = result.get(p.name)
-                result[p.name] = MixinInfo(
-                    name=p.name,
-                    path=p,
-                    source=garden_src,
-                    parent_ref=f"../../mixins/{p.name}",
-                    tier=str(meta.get("tier", base.tier if base else "garden")),
-                    arches=tuple(meta.get("arches", base.arches if base else VALID_ARCHES)),
-                    overlays=tuple(meta.get("overlays", base.overlays if base else ())),
-                    binpkg_friendly=bool(meta.get("binpkg_friendly", base.binpkg_friendly if base else True)),
-                    services=tuple(meta.get("services", base.services if base else ())),
-                    summary=str(meta.get("summary", base.summary if base else "Custom garden mixin")),
-                    overrides_upstream=base is not None,
-                )
-    return result
+    up = _scan_mixins(
+        config.REPO_ROOT,
+        source=config.REPO_DST.name,
+        parent_prefix=upstream_prefix,
+        default_tier="core",
+    )
+    if not split:
+        return up
+    garden = _scan_mixins(
+        config.GARDEN_ROOT,
+        source=config.garden_repo_name(),
+        parent_prefix="../../mixins/",
+        default_tier="garden",
+        upstream=up,
+    )
+    return {**up, **garden}
 
 
 def cmd_mixins(args: argparse.Namespace) -> None:
-    all_mixins = discover_mixins()
-    filtered = [
-        info for info in all_mixins.values()
-        if (not args.arch or args.arch in info.arches)
-        and (not args.tier or info.tier == args.tier)
-        and (not args.pure or not info.overlays)
-    ]
+    split = config.is_split_garden()
+    upstream_prefix = f"{config.REPO_DST.name}:mixins/" if split else "../../mixins/"
+    up = _scan_mixins(
+        config.REPO_ROOT,
+        source=config.REPO_DST.name,
+        parent_prefix=upstream_prefix,
+        default_tier="core",
+    )
+    garden = (
+        _scan_mixins(
+            config.GARDEN_ROOT,
+            source=config.garden_repo_name(),
+            parent_prefix="../../mixins/",
+            default_tier="garden",
+            upstream=up,
+        )
+        if split
+        else {}
+    )
+
+    def _matches(m: MixinInfo, *, force_tier: str | None = None) -> bool:
+        tier = force_tier or m.tier
+        return (
+            (not args.arch or args.arch in m.arches)
+            and (not args.tier or tier == args.tier)
+            and (not args.pure or not m.overlays)
+        )
+
+    up_rows = [m for m in up.values() if _matches(m)]
+    garden_rows = [m for m in garden.values() if _matches(m, force_tier="garden")]
 
     scope_bits = [b for b in (args.tier, args.arch, "pure" if args.pure else None) if b]
     suffix = f" [{' · '.join(scope_bits)}]" if scope_bits else ""
-    ui.banner(f"✿ {config.BRAND} · Mixins ✦ {len(filtered)} available{suffix}")
+    count_label = f"{len(up_rows)} upstream" + (f" · {len(garden_rows)} garden" if garden_rows else "")
+    ui.banner(f"✿ {config.BRAND} · Mixins ✦ {count_label}{suffix}")
 
-    if not filtered:
+    if not up_rows and not garden_rows:
         ui.info("No mixins match the requested filter.")
         return
 
+    print(ui.paint("mist", f"  {'MIXIN':<15} {'ARCH':<12} {'EXTRA OVERLAY':<20} SUMMARY"))
+
+    def _print_row(m: MixinInfo, *, is_garden: bool = False) -> None:
+        arch_str = ",".join(m.arches)
+        if m.overlays:
+            ov_col = ui.paint("gold", f"{'+' + ','.join(m.overlays):<20}")
+        else:
+            ov_col = ui.paint("mint", f"{'— (gentoo)':<20}")
+        summary = f"↳ extends {m.name}: {m.summary}" if (is_garden and m.overrides_upstream) else m.summary
+        print(f"  {ui.paint('sakura', f'{m.name:<15}')} {ui.paint('mist', f'{arch_str:<12}')} {ov_col} {summary}")
+
     tier_labels = {
-        "core": "Core mixins (OS, CLI & server essentials)",
-        "desktop": "Desktop & media mixins",
-        "extra": "Extra / overlay mixins",
-        "garden": f"Custom garden mixins ({config.garden_repo_name()})",
+        "core": "Core (pure ::gentoo)",
+        "desktop": "Desktop (pure ::gentoo)",
+        "extra": "Extra (requires additional overlay)",
     }
-    for tier in VALID_TIERS:
-        group = [m for m in filtered if m.tier == tier]
+    for tier, heading_text in tier_labels.items():
+        group = [m for m in up_rows if m.tier == tier]
         if not group:
             continue
-        ui.heading(tier_labels[tier])
+        ui.heading(heading_text)
         for m in group:
-            arch_str = ",".join(m.arches)
-            ov_plain = ",".join(m.overlays) if m.overlays else "::gentoo"
-            ov_col = ui.paint("gold", f"{ov_plain:<19}") if m.overlays else ui.paint("mint", f"{ov_plain:<19}")
-            badge = ui.paint("star", f" ({m.source})") if m.overrides_upstream else ""
-            print(f"  {ui.paint('sakura', f'{m.name:<15}')} {ui.paint('mist', f'[{arch_str:<11}]')}  {ov_col}  {m.summary}{badge}")
+            _print_row(m)
+
+    if garden_rows:
+        ui.heading(f"Garden overrides & custom ({config.garden_repo_name()})")
+        for m in garden_rows:
+            _print_row(m, is_garden=True)
 
 
 def _lint_make_defaults(path: Path, rel: str) -> list[tuple[str, str, str]]:

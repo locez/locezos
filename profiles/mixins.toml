@@ -1,5 +1,5 @@
 # LocezOS Mixin Registry
-# Single source of truth for mixin tiers, supported architectures, overlay dependencies, and services.
+# Single source of truth for mixin tiers, supported architectures, extra overlays, and services.
 
 [binpkg]
 tier = "core"
@@ -7,7 +7,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Official Gentoo signed binary packages (getbinpkg + getuto)"
+summary = "Signed Gentoo binary packages (getbinpkg + getuto)"
 
 [hardening]
 tier = "core"
@@ -15,7 +15,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = ["nftables-load.service", "fail2ban.service"]
-summary = "Stateful nftables firewall, fail2ban (systemd) & pubkey-only sshd"
+summary = "nftables firewall, fail2ban (systemd) & pubkey-only sshd"
 
 [base]
 tier = "core"
@@ -23,7 +23,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Core OS, Portage & modern shell essentials (fish, helix, vim, tmux, git, rg, fd, eix, uv)"
+summary = "OS, Portage & shell essentials (fish, helix, tmux, git, rg)"
 
 [tools]
 tier = "core"
@@ -31,7 +31,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Interactive CLI & network utilities (bat, eza, btop, jq, fzf, starship, atuin, zoxide, mosh)"
+summary = "Interactive CLI & net tools (bat, eza, btop, fzf, atuin)"
 
 [gentoo-dev]
 tier = "core"
@@ -39,7 +39,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Gentoo maintenance & ebuild tooling (gentoolkit, genlop, cpuid2cpuflags, pkgdev, pkgcheck, mold)"
+summary = "Gentoo ebuild & maintenance tools (gentoolkit, pkgdev, mold)"
 
 [dev]
 tier = "core"
@@ -47,7 +47,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "General dev tools & runtimes (rust-bin USE, openjdk-bin, luarocks, git-delta, gh, strace)"
+summary = "Dev tools & runtimes (rust-bin USE, jdk, git-delta, gh)"
 
 [containers]
 tier = "core"
@@ -63,7 +63,7 @@ arches = ["amd64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Mobile, serial, device-tree & cross-compilation (android-tools, scrcpy, usbmuxd, crossdev, distcc)"
+summary = "Mobile, serial & cross-build (scrcpy, crossdev, distcc)"
 
 [desktop-plasma]
 tier = "desktop"
@@ -71,7 +71,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = ["NetworkManager.service", "sddm.service"]
-summary = "KDE Plasma Wayland desktop, PipeWire, Alacritty, Firefox & core programming fonts"
+summary = "KDE Plasma Wayland, PipeWire, Alacritty & Firefox"
 
 [cjk]
 tier = "desktop"
@@ -79,7 +79,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = false
 services = []
-summary = "CJK USE flag & Noto CJK fonts (keep separate from core mixins for VPS binpkg hit rate)"
+summary = "CJK USE flag & Noto CJK fonts (kept out of core for binpkg)"
 
 [media]
 tier = "desktop"
@@ -87,7 +87,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Core audio/video playback & downloaders (mpv, yt-dlp, libva-utils, portaudio)"
+summary = "Audio/video playback & downloaders (mpv, yt-dlp, portaudio)"
 
 [ai]
 tier = "extra"
@@ -95,7 +95,7 @@ arches = ["amd64", "arm64"]
 overlays = ["locez"]
 binpkg_friendly = true
 services = []
-summary = "AI coding agents & gateway (antigravity-cli, grok-cli, herdr, herdr-core, magpie-bin)"
+summary = "AI CLIs & gateway (antigravity, grok, herdr, magpie)"
 
 [input]
 tier = "extra"
@@ -103,7 +103,7 @@ arches = ["amd64"]
 overlays = ["locez"]
 binpkg_friendly = false
 services = []
-summary = "Fcitx5 + Rime + rime-ice Chinese input method stack"
+summary = "Fcitx5 + Rime (gentoo) + rime-ice (locez)"
 
 [im]
 tier = "extra"
@@ -111,7 +111,7 @@ arches = ["amd64"]
 overlays = ["locez"]
 binpkg_friendly = true
 services = []
-summary = "Instant messaging clients (Telegram, QQ, WeChat)"
+summary = "Telegram (gentoo) + QQ & WeChat (locez)"
 
 [streaming]
 tier = "extra"
@@ -119,7 +119,7 @@ arches = ["amd64"]
 overlays = ["locez"]
 binpkg_friendly = false
 services = []
-summary = "OBS Studio, Sunshine game streaming & bilihud danmaku HUD"
+summary = "OBS & Sunshine (gentoo) + bilihud (locez)"
 
 [gaming]
 tier = "extra"
@@ -127,4 +127,4 @@ arches = ["amd64"]
 overlays = ["steam-overlay", "locez"]
 binpkg_friendly = false
 services = []
-summary = "Steam, Lutris, Gamescope, Minecraft, Proton & 32-bit abi_x86_32 multilib"
+summary = "Steam, Lutris, Gamescope, Proton & 32-bit multilib"
