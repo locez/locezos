@@ -22,18 +22,25 @@ Declarative, NixOS-style multi-host Gentoo Portage configuration using native Po
 - `profiles/hosts/<host>/`: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware `CPU_FLAGS_*`/`VIDEO_CARDS`/`INPUT_DEVICES`, host-only packages & masks; individual packages inherited from mixins can be excluded via `-cat/pkg` in `packages`):
   - `gentoo`: x86_64 workstation (Ryzen 9 9950X3D + RTX 5070 Ti + Radeon 610M + ZFS + XanMod)
   - `mortis`: ARM64 server/SBC (RK3588 Cortex-A76/A55 + distcc + K8s/network stack)
-- `hosts/`: thin `/etc/portage` layer for settings outside Portage Profile spec (`make.conf`, `repos.conf/`, `*/*::locez` wildcard keywords, `package.env`/`env/`, empty `zz-autounmask` inboxes).
+- `hosts/`: thin `/etc/portage` layer (`make.conf`, `repos.conf/`, `*/*::locez` wildcard keywords, `package.env`/`env/`, `zz-autounmask`), declared `crossdev.targets`, whitelisted public-safe `/etc` configs (`hosts/{common,<host>}/etc/`), and declared `services`.
 
 ## Usage
 
 ```bash
-# Auto-detects HOST via $(hostname), or override with HOST=gentoo / HOST=mortis
+# Portage configuration
 make apply-dry
 make backup
 make apply
 make crossdev-dry   # Optional: preview declared crossdev toolchains
 make crossdev       # Optional: provision/update declared crossdev toolchains
 make check
+
+# Whitelisted /etc configs & systemd services (never deletes unmanaged /etc files)
+make apply-etc-dry
+make diff-etc
+make apply-etc
+make check-services
+make enable-services
 ```
 
 ## Notes

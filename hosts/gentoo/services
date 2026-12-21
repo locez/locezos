@@ -1,0 +1,16 @@
+# Core system & desktop services for host 'gentoo'
+# Checked via `make check-services`, enabled via `make enable-services`
+NetworkManager.service
+bluetooth.service
+distccd.service
+sddm.service
+sshd.service
+systemd-resolved.service
+systemd-timesyncd.service
+zfs-import-cache.service
+zfs-import.target
+zfs-mount.service
+zfs-share.service
+zfs-volume-wait.service
+zfs-zed.service
+zfs.target

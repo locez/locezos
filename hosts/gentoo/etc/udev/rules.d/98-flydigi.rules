@@ -1,0 +1,2 @@
+# Flydigi Apex 5 - Auto load xpad and bind device ID
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="37d7", ATTR{idProduct}=="2501", RUN+="/sbin/modprobe xpad", RUN+="/bin/sh -c 'echo 37d7 2501 > /sys/bus/usb/drivers/xpad/new_id'"

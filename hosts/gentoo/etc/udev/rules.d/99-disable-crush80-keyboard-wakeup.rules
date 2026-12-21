@@ -1,0 +1,2 @@
+SUBSYSTEM=="usb", ATTRS{idVendor}=="320f", ATTRS{idProduct}=="5055", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"
+SUBSYSTEM=="input", ATTRS{name}=="RDR Crush 80*", TEST=="device/power/wakeup", ATTR{device/power/wakeup}="disabled"

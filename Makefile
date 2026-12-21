@@ -7,20 +7,28 @@ PROFILE_REL := ../../var/db/repos/gentoo-config/profiles/hosts/$(HOST)
 
 EXCLUDES    := --exclude='cross-*' --exclude='clang.conf'
 
-.PHONY: help check-host diff apply-dry backup apply pull check crossdev-dry crossdev
+.PHONY: help check-host diff apply-dry backup apply pull check crossdev-dry crossdev \
+	diff-etc apply-etc-dry apply-etc check-services enable-services
 
 help:
 	@echo "Detected HOST=$(HOST) (override with HOST=gentoo or HOST=mortis)"
 	@echo ""
-	@echo "Targets:"
-	@echo "  make apply-dry     Preview sync to $(REPO_DST) and $(PORTAGE_DST) (no sudo)"
-	@echo "  make diff          Show unified diff against $(PORTAGE_DST) (no sudo)"
-	@echo "  make backup        Archive $(PORTAGE_DST) and /var/lib/portage/world to /root/"
-	@echo "  make apply         Sync profile repo, switch make.profile, and sync $(PORTAGE_DST)"
-	@echo "  make pull          Pull zz-autounmask changes from $(PORTAGE_DST) back into $(HOST_DIR)"
-	@echo "  make crossdev-dry  Preview declared crossdev toolchains for HOST=$(HOST) (no sudo)"
-	@echo "  make crossdev      Provision/update declared crossdev toolchains for HOST=$(HOST)"
-	@echo "  make check         Run emerge pretend world & eix-test-obsolete"
+	@echo "Portage targets:"
+	@echo "  make apply-dry       Preview sync to $(REPO_DST) and $(PORTAGE_DST) (no sudo)"
+	@echo "  make diff            Show unified diff against $(PORTAGE_DST) (no sudo)"
+	@echo "  make backup          Archive $(PORTAGE_DST) and /var/lib/portage/world to /root/"
+	@echo "  make apply           Sync profile repo, switch make.profile, and sync $(PORTAGE_DST)"
+	@echo "  make pull            Pull zz-autounmask changes from $(PORTAGE_DST) back into $(HOST_DIR)"
+	@echo "  make crossdev-dry    Preview declared crossdev toolchains for HOST=$(HOST) (no sudo)"
+	@echo "  make crossdev        Provision/update declared crossdev toolchains for HOST=$(HOST)"
+	@echo "  make check           Run emerge pretend world & eix-test-obsolete"
+	@echo ""
+	@echo "System /etc & services targets:"
+	@echo "  make diff-etc        Show unified diff of managed /etc files (no sudo)"
+	@echo "  make apply-etc-dry   Preview managed /etc file updates (no sudo, never deletes)"
+	@echo "  make apply-etc       Install managed /etc files as root:root 0644 (never deletes)"
+	@echo "  make check-services  Check whether declared systemd units are enabled (no sudo)"
+	@echo "  make enable-services Enable missing declared systemd units via systemctl"
 
 check-host:
 	@test -d "$(HOST_DIR)" || { echo "Error: unknown HOST='$(HOST)' (missing $(HOST_DIR))" >&2; exit 1; }
@@ -108,6 +116,75 @@ crossdev: check-host
 	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/crossdev.targets" | while read -r args; do \
 		echo "==> sudo crossdev $$args"; \
 		sudo crossdev $$args; \
+	done
+
+diff-etc: check-host
+	@for base in "$(COMMON_DIR)/etc" "$(HOST_DIR)/etc"; do \
+		[ -d "$$base" ] || continue; \
+		(cd "$$base" && find . -type f | sort) | while read -r rel; do \
+			rel="$${rel#./}"; \
+			if [ "$$base" = "$(COMMON_DIR)/etc" ] && [ -f "$(HOST_DIR)/etc/$$rel" ]; then continue; fi; \
+			if [ -f "/etc/$$rel" ]; then \
+				diff -u "/etc/$$rel" "$$base/$$rel" || true; \
+			else \
+				diff -u --label "/etc/$$rel (missing)" /dev/null "$$base/$$rel" || true; \
+			fi; \
+		done; \
+	done
+
+apply-etc-dry: check-host
+	@for base in "$(COMMON_DIR)/etc" "$(HOST_DIR)/etc"; do \
+		[ -d "$$base" ] || continue; \
+		(cd "$$base" && find . -type f | sort) | while read -r rel; do \
+			rel="$${rel#./}"; \
+			if [ "$$base" = "$(COMMON_DIR)/etc" ] && [ -f "$(HOST_DIR)/etc/$$rel" ]; then continue; fi; \
+			if [ ! -f "/etc/$$rel" ]; then \
+				echo "[NEW]    /etc/$$rel  <- $$base/$$rel"; \
+			elif ! cmp -s "$$base/$$rel" "/etc/$$rel"; then \
+				echo "[UPDATE] /etc/$$rel  <- $$base/$$rel"; \
+			fi; \
+		done; \
+	done
+
+apply-etc: check-host
+	@for base in "$(COMMON_DIR)/etc" "$(HOST_DIR)/etc"; do \
+		[ -d "$$base" ] || continue; \
+		(cd "$$base" && find . -type f | sort) | while read -r rel; do \
+			rel="$${rel#./}"; \
+			if [ "$$base" = "$(COMMON_DIR)/etc" ] && [ -f "$(HOST_DIR)/etc/$$rel" ]; then continue; fi; \
+			if [ ! -f "/etc/$$rel" ] || ! cmp -s "$$base/$$rel" "/etc/$$rel"; then \
+				echo "Installing /etc/$$rel"; \
+				sudo install -D -m 644 -o root -g root "$$base/$$rel" "/etc/$$rel"; \
+			fi; \
+		done; \
+	done
+	@echo "Applied managed /etc files for HOST=$(HOST) (reload systemd/sysctl/udev as needed)."
+
+check-services: check-host
+	@if [ ! -f "$(HOST_DIR)/services" ]; then \
+		echo "No services declared for HOST=$(HOST)."; \
+		exit 0; \
+	fi; \
+	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
+		state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
+		if [ "$$state" = "enabled" ] || [ "$$state" = "enabled-runtime" ] || [ "$$state" = "static" ]; then \
+			printf "[OK]      %-35s (%s)\n" "$$unit" "$$state"; \
+		else \
+			printf "[MISSING] %-35s (%s)\n" "$$unit" "$${state:-not-found}"; \
+		fi; \
+	done
+
+enable-services: check-host
+	@if [ ! -f "$(HOST_DIR)/services" ]; then \
+		echo "No services declared for HOST=$(HOST)."; \
+		exit 0; \
+	fi; \
+	grep -vE '^[[:space:]]*(#|$$)' "$(HOST_DIR)/services" | while read -r unit; do \
+		state=$$(systemctl is-enabled "$$unit" 2>/dev/null || true); \
+		if [ "$$state" != "enabled" ] && [ "$$state" != "static" ]; then \
+			echo "==> sudo systemctl enable $$unit"; \
+			sudo systemctl enable "$$unit"; \
+		fi; \
 	done
 
 check:
