@@ -2,7 +2,7 @@ HOST   ?= $(shell hostname)
 BINDIR ?= /usr/local/bin
 CLI    := ./locezos --host $(HOST)
 
-.PHONY: help install card status bloom bloom-dry diff gather seal crossdev crossdev-dry check
+.PHONY: help install card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check
 
 help:
 	@$(CLI) --help
@@ -22,6 +22,15 @@ bloom:
 
 bloom-dry:
 	@$(CLI) bloom --dry-run
+
+weave:
+	@$(CLI) weave
+
+weave-world:
+	@$(CLI) weave world
+
+prune:
+	@$(CLI) prune
 
 diff:
 	@$(CLI) diff

@@ -17,7 +17,7 @@ function __locezos_hosts
     end
 end
 
-set -l commands bloom card status diff gather seal crossdev check
+set -l commands bloom weave prune card status diff gather seal crossdev check
 
 # Disable default file completions
 complete -c locezos -f
@@ -28,6 +28,8 @@ complete -c locezos -s h -l help -d "Show help message"
 
 # Subcommands
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -d "✦ Transform & reconcile declared layers (default: all)"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a weave    -d "✦ Sync Portage & weave packages (default: fast @profile; or world)"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune    -d "✦ Deselect redundant world entries & run emerge --depclean"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff     -d "Show unified diff against /etc/portage, /etc, and/or kernel .config"
@@ -45,6 +47,16 @@ complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_s
 complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a eselect  -d "Apply declared eselect defaults"
 complete -c locezos -n "__fish_seen_subcommand_from bloom; and not __fish_seen_subcommand_from $bloom_targets" -a kernel   -d "Deploy tracked kernel .config into /usr/src/linux/.config"
 complete -c locezos -n "__fish_seen_subcommand_from bloom" -s n -l dry-run -d "Preview changes without modifying the system"
+
+# weave scopes & options
+set -l weave_scopes profile world
+complete -c locezos -n "__fish_seen_subcommand_from weave; and not __fish_seen_subcommand_from $weave_scopes" -a profile -d "Fast weave: install missing & changed-use @profile packages"
+complete -c locezos -n "__fish_seen_subcommand_from weave; and not __fish_seen_subcommand_from $weave_scopes" -a world   -d "Full weave: emerge -avuDN --with-bdeps=y @world"
+complete -c locezos -n "__fish_seen_subcommand_from weave" -s s -l sync    -d "Run emerge --sync before weaving"
+complete -c locezos -n "__fish_seen_subcommand_from weave" -s n -l dry-run -d "Preview emerge plan without modifying the system"
+
+# prune options
+complete -c locezos -n "__fish_seen_subcommand_from prune" -s n -l dry-run -d "Preview world deselections & depclean without modifying the system"
 
 # diff scopes
 set -l diff_scopes all portage etc kernel

@@ -441,7 +441,7 @@ def apply_kernel(host: str, host_dir: Path, *, dry_run: bool, explicit: bool) ->
     return True
 
 
-def load_profile_and_world() -> tuple[set[str] | None, set[str]]:
+def load_profile_and_world() -> tuple[set[str] | None, set[str], list[str]]:
     world = set(read_entries(WORLD_FILE)) if WORLD_FILE.is_file() else set()
     try:
         import portage
@@ -449,10 +449,23 @@ def load_profile_and_world() -> tuple[set[str] | None, set[str]]:
 
         settings = portage.config()
         trees = portage.create_trees()
-        prof = {str(a) for a in load_default_config(settings, trees["/"]).getSetAtoms("profile")}
-        return prof, world
+        atoms = load_default_config(settings, trees["/"]).getSetAtoms("profile")
+        vardb = trees["/"]["vartree"].dbapi
+        prof = {str(a) for a in atoms}
+        missing = sorted(str(a) for a in atoms if not vardb.match(a))
+        return prof, world, missing
     except Exception:
-        return None, world
+        return None, world, []
+
+
+def autounmask_drift(host_dir: Path) -> list[str]:
+    drifted: list[str] = []
+    for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
+        live = PORTAGE_DST / rel
+        repo = host_dir / rel
+        if live.is_file() and (not repo.is_file() or not filecmp.cmp(live, repo, shallow=False)):
+            drifted.append(rel)
+    return drifted
 
 
 def check_world_drift() -> None:
@@ -460,7 +473,7 @@ def check_world_drift() -> None:
     if not WORLD_FILE.is_file():
         info(f"{WORLD_FILE} not found")
         return
-    prof, world = load_profile_and_world()
+    prof, world, missing = load_profile_and_world()
     if prof is None:
         info("Skipped @profile check (Portage API unavailable)")
         return
@@ -469,8 +482,10 @@ def check_world_drift() -> None:
     overlap = sorted(world & prof)
     adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
     ok(f"@profile declares {len(prof)} packages; world has {len(world)} entries ({len(cross)} crossdev)")
+    if missing:
+        warn(f"{len(missing)} @profile package(s) not yet installed: {', '.join(missing[:8])}{' ...' if len(missing) > 8 else ''} (run 'locezos weave')")
     if overlap:
-        warn(f"{len(overlap)} world entries already covered by @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''}")
+        warn(f"{len(overlap)} world entries already covered by @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''} (run 'locezos prune')")
     if adhoc:
         info(f"{len(adhoc)} ad-hoc world package(s) not in mixins: {', '.join(adhoc)}")
 
@@ -509,7 +524,7 @@ def cmd_card(args: argparse.Namespace) -> None:
         for line in read_entries(prof_dir / "parent")
         if "mixins/" in line
     ]
-    prof, world = load_profile_and_world()
+    prof, world, missing = load_profile_and_world()
     svc_rows = inspect_services(host_dir)
     es_rows = inspect_eselect(host_dir)
     k_state, _, _, _ = inspect_kernel(host_dir)
@@ -533,7 +548,11 @@ def cmd_card(args: argparse.Namespace) -> None:
         "          ✦        ",
     ]
 
-    pkg_val = f"@profile {len(prof)} · world {len(world)}" if prof is not None else f"world {len(world)}"
+    if prof is not None:
+        prof_part = f"@profile {len(prof)}" + (f" ({paint('gold', f'{len(missing)} to weave')})" if missing else "")
+        pkg_val = f"{prof_part} · world {len(world)}"
+    else:
+        pkg_val = f"world {len(world)}"
     svc_ok = sum(1 for r in svc_rows if r[4])
     svc_val = f"{svc_ok}/{len(svc_rows)} ready" if svc_rows else "none"
     es_val = ", ".join(f"{m}={c}" for m, c, _, _ in es_rows) if es_rows else "none"
@@ -547,6 +566,8 @@ def cmd_card(args: argparse.Namespace) -> None:
 
     if total_drift > 0:
         bloom_val = paint("gold", f"✿ {total_drift} change(s) pending (run 'locezos bloom')")
+    elif missing:
+        bloom_val = paint("gold", f"✿ {len(missing)} package(s) to weave (run 'locezos weave')")
     elif k_state == "DIFF":
         bloom_val = paint("gold", "✿ kernel .config drifted (gather kernel / bloom kernel)")
     else:
@@ -663,6 +684,90 @@ def cmd_bloom(args: argparse.Namespace) -> None:
     else:
         print(paint("mint", f"✧ {args.host} is already in full bloom! ✧"))
 
+    if args.target in ("all", "portage"):
+        _, _, missing = load_profile_and_world()
+        if missing:
+            print(paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run 'locezos weave' to build! ✧"))
+
+
+def cmd_weave(args: argparse.Namespace) -> None:
+    common, host_dir, _ = host_paths(args.host)
+    mode = f"preview:{args.scope}" if args.dry_run else args.scope
+    banner(f"✿ LocezOS · Weave ✦ host: {args.host} [{mode}]")
+
+    portage_changed = apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
+    if args.dry_run and portage_changed:
+        info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
+
+    if args.sync:
+        heading("Syncing Portage repositories (emerge --sync)")
+        if args.dry_run:
+            warn("[SYNC] Would run 'sudo emerge --sync'")
+        else:
+            run(["emerge", "--sync"], sudo=True)
+
+    if args.scope == "profile":
+        emerge_flags = ["-pv", "--ask=n"] if args.dry_run else ["-av"]
+        emerge_cmd = ["emerge", *emerge_flags, "--changed-use", "--noreplace", "@profile"]
+    else:
+        emerge_flags = ["-pvuDN", "--ask=n"] if args.dry_run else ["-avuDN"]
+        emerge_cmd = ["emerge", *emerge_flags, "--with-bdeps=y", "@world"]
+
+    heading(" ".join(emerge_cmd))
+    run(emerge_cmd, sudo=not args.dry_run)
+
+    if not args.dry_run:
+        drifted = autounmask_drift(host_dir)
+        if drifted:
+            print()
+            warn(f"Autounmask updated: {', '.join(drifted)}")
+            info("Run 'locezos gather portage' to fold permanent rules into mixins/hosts")
+        print()
+        print(paint("sakura", f"✦ Weaving complete! {args.host}'s packages are woven cleanly. ✦"))
+    else:
+        print()
+        suffix = "" if args.scope == "profile" else " world"
+        print(paint("gold", f"✧ Preview ready — run 'locezos weave{suffix}' to weave! ✧"))
+
+
+def cmd_prune(args: argparse.Namespace) -> None:
+    common, host_dir, _ = host_paths(args.host)
+    mode = "preview" if args.dry_run else "apply"
+    banner(f"✿ LocezOS · Prune ✦ host: {args.host} [{mode}]")
+
+    portage_changed = apply_portage(args.host, common, host_dir, dry_run=args.dry_run)
+    if args.dry_run and portage_changed:
+        info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
+
+    heading("Pruning redundant /var/lib/portage/world entries")
+    prof, world, _ = load_profile_and_world()
+    if prof is None:
+        info("Skipped world overlap check (Portage API unavailable)")
+    else:
+        overlap = sorted(world & prof)
+        adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
+        if overlap:
+            if args.dry_run:
+                warn(f"[DESELECT] {len(overlap)} world entry(ies) already in @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''}")
+            else:
+                info(f"Deselecting {len(overlap)} world entry(ies) already covered by @profile")
+                run(["emerge", "--deselect=y", *overlap], sudo=True)
+                ok(f"Deselected {len(overlap)} redundant world entry(ies)")
+        else:
+            ok("No world entries overlap with @profile")
+        if adhoc:
+            info(f"Kept {len(adhoc)} ad-hoc sandbox package(s) in world: {', '.join(adhoc)}")
+
+    depclean_cmd = ["emerge", "-p", "--ask=n", "--verbose=n", "--depclean"] if args.dry_run else ["emerge", "-a", "--verbose=n", "--depclean"]
+    heading(" ".join(depclean_cmd))
+    run(depclean_cmd, sudo=not args.dry_run)
+
+    print()
+    if args.dry_run:
+        print(paint("gold", "✧ Preview ready — run 'locezos prune' to trim! ✧"))
+    else:
+        print(paint("sakura", f"✦ Pruning complete! {args.host} is neat and tidy. ✦"))
+
 
 def cmd_seal(args: argparse.Namespace) -> None:
     host_paths(args.host)
@@ -746,6 +851,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bloom.add_argument("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel"), default="all")
     p_bloom.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without modifying the system")
     p_bloom.set_defaults(func=cmd_bloom)
+
+    p_weave = sub.add_parser("weave", help="✦ Sync Portage & weave packages (default: fast @profile; or world)")
+    p_weave.add_argument("scope", nargs="?", choices=("profile", "world"), default="profile")
+    p_weave.add_argument("-s", "--sync", action="store_true", help="Run emerge --sync before weaving")
+    p_weave.add_argument("-n", "--dry-run", action="store_true", help="Preview emerge plan (-p) without modifying the system")
+    p_weave.set_defaults(func=cmd_weave)
+
+    p_prune = sub.add_parser("prune", help="✦ Deselect redundant world entries & run emerge --depclean")
+    p_prune.add_argument("-n", "--dry-run", action="store_true", help="Preview world deselections & depclean without modifying the system")
+    p_prune.set_defaults(func=cmd_prune)
 
     sub.add_parser("card", help="✿ Display LocezOS host card & active mixins").set_defaults(func=cmd_card)
     sub.add_parser("status", help="✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world").set_defaults(func=cmd_status)

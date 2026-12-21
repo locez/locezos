@@ -27,11 +27,16 @@ locezos card
 # Inspect drift across Portage, /etc, services, eselect, kernel & @world
 locezos status
 
-# Reconcile everything (or a single layer: portage / etc / services / eselect / kernel)
+# Reconcile configs (<1s; or a single layer: portage / etc / services / eselect / kernel)
 locezos bloom --dry-run
 locezos bloom
 locezos bloom etc
 locezos bloom kernel             # Deploy hosts/<host>/kernel/config -> /usr/src/linux/.config
+
+# Weave & prune packages
+locezos weave [--dry-run]                  # Fast: sync Portage + install missing/changed-use @profile pkgs
+locezos weave world [--sync] [--dry-run]   # Full: emerge -avuDN --with-bdeps=y @world
+locezos prune [--dry-run]                  # Deselect world/profile overlaps + emerge -a --depclean
 
 # Other spells
 locezos diff [all|portage|etc|kernel]      # Unified color diff
