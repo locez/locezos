@@ -96,7 +96,7 @@ PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
 INIT_PRESETS: dict[str, tuple[str, ...]] = {
     "vps": ("binpkg", "base", "tools", "hardening"),
     "server": ("binpkg", "base", "tools", "hardening", "containers"),
-    "desktop": ("binpkg", "base", "tools", "dev", "desktop-plasma", "input", "media"),
+    "desktop": ("binpkg", "base", "tools", "dev", "desktop-plasma", "media"),
     "minimal": ("binpkg", "base"),
 }
 

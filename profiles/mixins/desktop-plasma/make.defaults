@@ -1,1 +1,1 @@
-USE="vaapi egl nftables nfs samba -kwallet"
+USE="vaapi egl nftables -kwallet"

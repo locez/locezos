@@ -53,7 +53,7 @@ function __locezos_hosts
     end
 end
 
-set -l commands bloom weave prune seed init deploy card status diff gather seal crossdev check
+set -l commands bloom weave prune seed init deploy mixins lint card status diff gather seal crossdev check
 
 # Disable default file completions
 complete -c locezos -f
@@ -70,6 +70,8 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune    -
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seed     -d "✦ Seed a standalone personal garden repository (with custom mixins support)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init     -d "✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a deploy   -d "✦ Deploy LocezOS to a remote VPS/host over SSH (optional Gentoo reinstall)"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mixins   -d "✿ List available mixins (upstream + custom garden) with arches & overlays"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a lint     -d "✦ Validate Portage profile syntax, mixins.toml & hygiene rules"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status   -d "✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff     -d "Show unified diff against /etc/portage, /etc, and/or kernel .config"
@@ -130,6 +132,12 @@ complete -c locezos -n "__fish_seen_subcommand_from deploy" -l reinstall -d "For
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l skip-weave -d "Stop after blooming configs without running weave"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -s y -l yes -d "Skip interactive confirmation & emerge prompts"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -s n -l dry-run -d "Probe remote & preview deployment plan"
+
+# mixins & lint options
+complete -c locezos -n "__fish_seen_subcommand_from mixins" -l arch -x -a "amd64 arm64" -d "Filter by supported architecture"
+complete -c locezos -n "__fish_seen_subcommand_from mixins" -l tier -x -a "core desktop extra garden" -d "Filter by tier"
+complete -c locezos -n "__fish_seen_subcommand_from mixins" -l pure -d "Only show pure ::gentoo mixins (no overlays)"
+complete -c locezos -n "__fish_seen_subcommand_from lint"   -l strict -d "Treat warnings as errors"
 
 # diff scopes
 set -l diff_scopes all portage etc kernel

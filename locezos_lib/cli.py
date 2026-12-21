@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config, deploy, init_host, layers, packages, portage, system, ui
+from . import config, deploy, init_host, layers, mixins, packages, portage, system, ui
 
 
 def cmd_card(args: argparse.Namespace) -> None:
@@ -282,6 +282,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("-y", "--yes", action="store_true", help="Non-interactive (skip reinstall & emerge prompts)")
     p_dep.add_argument("-n", "--dry-run", action="store_true", help="Probe remote and print deployment plan without making changes")
     p_dep.set_defaults(func=deploy.cmd_deploy)
+
+    p_mix = sub.add_parser("mixins", help="✿ List available mixins (upstream + custom garden) with arches & overlays")
+    p_mix.add_argument("--arch", choices=mixins.VALID_ARCHES, help="Filter by supported architecture")
+    p_mix.add_argument("--tier", choices=mixins.VALID_TIERS, help="Filter by tier (core/desktop/extra/garden)")
+    p_mix.add_argument("--pure", action="store_true", help="Only show pure ::gentoo mixins (no external overlays)")
+    p_mix.set_defaults(func=mixins.cmd_mixins)
+
+    p_lint = sub.add_parser("lint", help="✦ Validate Portage profile syntax, mixins.toml & hygiene rules")
+    p_lint.add_argument("--strict", action="store_true", help="Treat warnings as errors")
+    p_lint.set_defaults(func=mixins.cmd_lint)
 
     sub.add_parser("check", help="Run emerge pretend @world and eix-test-obsolete").set_defaults(func=packages.cmd_check)
     return p

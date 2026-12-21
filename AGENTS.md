@@ -7,9 +7,9 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`profiles/mixins/<domain>/`**: Reusable cross-architecture feature modules (`binpkg`, `hardening`, `base`, `tools`, `gentoo-dev`, `dev`, `ai`, `containers`, `embedded`, `desktop-plasma`, `input`, `im`, `media`, `streaming`, `gaming`).
-  - `packages`: Atoms without `*` populate `@profile` (automatically included in `@world`).
-  - `package.use` / `package.accept_keywords` / `make.defaults`: Scoped to that domain.
+- **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: Reusable feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
+  - Keep `packages` alphabetically sorted, avoid global `USE` flags in core mixins (maximize `binpkg` hits), and document every `package.accept_keywords` entry with a `#` comment.
+  - Every upstream mixin directory must be registered in `profiles/mixins.toml` (`tier`, `arches`, `overlays`, `binpkg_friendly`, `services`, `summary`).
 - **`profiles/hosts/<host>/` & `hosts/<host>/`** (in your garden repository, e.g. `~/locezos-blooms`, or locally in single-repo mode):
   - Host profile entrypoints (`parent` composes Gentoo base profile + `locezos:mixins/<domain>` cross-repo, or `../../mixins/<domain>` in single-repo mode; hardware `make.defaults`; host-only `packages` / `package.use` / `package.mask`; exclude inherited packages via `-cat/pkg`).
   - Thin `/etc/portage/` overrides (`make.conf`, `repos.conf/`, optional `binrepos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`), whitelisted `/etc/` files under `etc/` (preserve `+x` bit), `services` / `user-services` (prefix with `-` to disable), `eselect`, `crossdev.targets`, and optional tracked `kernel/config`.
@@ -45,4 +45,4 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
    - Capture live updates back into the repo: `locezos gather [all|portage|kernel]` (`--running` reads `/proc/config.gz`).
    - `locezos bloom` never overwrites an existing modified `/usr/src/linux/.config` (only auto-seeds when missing); explicit `locezos bloom kernel` deploys it.
 6. **Before committing**:
-   - Run unit tests (`make test`) and syntax-check Fish completions (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.
+   - Run unit tests (`make test`), strict profile lint (`make lint` / `locezos lint --strict`), and syntax-check Fish completions (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.

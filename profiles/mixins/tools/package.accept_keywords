@@ -1,1 +1,3 @@
-app-shells/zoxide ~amd64
+# atuin & zoxide are stable on amd64, testing (~arm64) on arm64
+app-shells/atuin ~arm64
+app-shells/zoxide ~arm64

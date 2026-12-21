@@ -1,1 +1,2 @@
-media-fonts/lxgw-wenkai ~amd64
+# fira-sans is stable on amd64, testing (~arm64) on arm64
+media-fonts/fira-sans ~arm64

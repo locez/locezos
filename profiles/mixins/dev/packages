@@ -1,6 +1,5 @@
 dev-debug/strace
 dev-java/openjdk-bin
 dev-lua/luarocks
-dev-util/bbe
 dev-util/git-delta
 dev-util/github-cli

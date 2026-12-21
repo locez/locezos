@@ -1,0 +1,130 @@
+# LocezOS Mixin Registry
+# Single source of truth for mixin tiers, supported architectures, overlay dependencies, and services.
+
+[binpkg]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Official Gentoo signed binary packages (getbinpkg + getuto)"
+
+[hardening]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = ["nftables-load.service", "fail2ban.service"]
+summary = "Stateful nftables firewall, fail2ban (systemd) & pubkey-only sshd"
+
+[base]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Core OS, Portage & modern shell essentials (fish, helix, vim, tmux, git, rg, fd, eix, uv)"
+
+[tools]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Interactive CLI & network utilities (bat, eza, btop, jq, fzf, starship, atuin, zoxide, mosh)"
+
+[gentoo-dev]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Gentoo maintenance & ebuild tooling (gentoolkit, genlop, cpuid2cpuflags, pkgdev, pkgcheck, mold)"
+
+[dev]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "General dev tools & runtimes (rust-bin USE, openjdk-bin, luarocks, git-delta, gh, strace)"
+
+[containers]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = ["docker.service"]
+summary = "Docker, QEMU & Kubernetes CLI (kubectl, helm)"
+
+[embedded]
+tier = "core"
+arches = ["amd64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Mobile, serial, device-tree & cross-compilation (android-tools, scrcpy, usbmuxd, crossdev, distcc)"
+
+[desktop-plasma]
+tier = "desktop"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = ["NetworkManager.service", "sddm.service"]
+summary = "KDE Plasma Wayland desktop, PipeWire, Alacritty, Firefox & core programming fonts"
+
+[cjk]
+tier = "desktop"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = false
+services = []
+summary = "CJK USE flag & Noto CJK fonts (keep separate from core mixins for VPS binpkg hit rate)"
+
+[media]
+tier = "desktop"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Core audio/video playback & downloaders (mpv, yt-dlp, libva-utils, portaudio)"
+
+[ai]
+tier = "extra"
+arches = ["amd64", "arm64"]
+overlays = ["locez"]
+binpkg_friendly = true
+services = []
+summary = "AI coding agents & gateway (antigravity-cli, grok-cli, herdr, herdr-core, magpie-bin)"
+
+[input]
+tier = "extra"
+arches = ["amd64"]
+overlays = ["locez"]
+binpkg_friendly = false
+services = []
+summary = "Fcitx5 + Rime + rime-ice Chinese input method stack"
+
+[im]
+tier = "extra"
+arches = ["amd64"]
+overlays = ["locez"]
+binpkg_friendly = true
+services = []
+summary = "Instant messaging clients (Telegram, QQ, WeChat)"
+
+[streaming]
+tier = "extra"
+arches = ["amd64"]
+overlays = ["locez"]
+binpkg_friendly = false
+services = []
+summary = "OBS Studio, Sunshine game streaming & bilihud danmaku HUD"
+
+[gaming]
+tier = "extra"
+arches = ["amd64"]
+overlays = ["steam-overlay", "locez"]
+binpkg_friendly = false
+services = []
+summary = "Steam, Lutris, Gamescope, Minecraft, Proton & 32-bit abi_x86_32 multilib"

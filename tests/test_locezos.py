@@ -10,13 +10,25 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos_lib import cli, config, deploy, init_host, layers, portage, system
+from locezos_lib import cli, config, deploy, init_host, layers, mixins, portage, system
 
 
 def _make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool = True) -> Path:
     if with_mixins:
-        for mixin in ("binpkg", "base", "tools", "hardening", "containers", "desktop-plasma"):
+        for mixin in ("binpkg", "base", "tools", "hardening", "containers", "desktop-plasma", "dev", "media", "gaming"):
             (root / "profiles" / "mixins" / mixin).mkdir(parents=True, exist_ok=True)
+        (root / "profiles" / "mixins.toml").write_text(
+            '[binpkg]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Binpkgs"\n\n'
+            '[base]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Base"\n\n'
+            '[tools]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Tools"\n\n'
+            '[hardening]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["nftables-load.service", "fail2ban.service"]\nsummary = "Hardening"\n\n'
+            '[containers]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["docker.service"]\nsummary = "Containers"\n\n'
+            '[dev]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Dev"\n\n'
+            '[desktop-plasma]\ntier = "desktop"\narches = ["amd64", "arm64"]\nservices = ["NetworkManager.service", "sddm.service"]\nsummary = "Plasma"\n\n'
+            '[media]\ntier = "desktop"\narches = ["amd64", "arm64"]\nsummary = "Media"\n\n'
+            '[gaming]\ntier = "extra"\narches = ["amd64"]\noverlays = ["steam-overlay", "locez"]\nsummary = "Gaming"\n',
+            encoding="utf-8",
+        )
     else:
         (root / "profiles").mkdir(parents=True, exist_ok=True)
     (root / "profiles" / "repo_name").write_text(f"{repo_name}\n", encoding="utf-8")
@@ -212,6 +224,46 @@ class TestInitHost(unittest.TestCase):
             self.assertIn("../../mixins/homelab", parent_lines)
             self.assertNotIn("locezos:mixins/tools", parent_lines)
 
+            # Reject amd64-only mixin on arm64
+            with self.assertRaises(SystemExit) as ctx:
+                self._run_init(
+                    framework,
+                    ["armgamer", "--mixins", "binpkg,base,gaming", "--arch", "arm64"],
+                    garden=garden_dir,
+                )
+            self.assertEqual(ctx.exception.code, 1)
+
+
+class TestMixinsAndLint(unittest.TestCase):
+    def test_lint_catches_profile_syntax_and_hygiene_issues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_temp_repo(Path(tmp))
+            with mock.patch.object(config, "REPO_ROOT", repo):
+                # Clean repo has zero issues
+                self.assertEqual(mixins.lint_repo(repo, is_upstream=True), [])
+
+                # Introduce profile syntax violations
+                bad = repo / "profiles" / "mixins" / "base"
+                (bad / "package.use").write_text("*/* foo\napp-misc/foo VIDEO_CARDS: amdgpu\n", encoding="utf-8")
+                (bad / "package.accept_keywords").write_text("app-misc/foo ~amd64\n", encoding="utf-8")
+                (bad / "packages").write_text("sys-apps/z\napp-misc/a\napp-misc/a\n", encoding="utf-8")
+                (bad / "make.defaults").write_text('*/* CPU_FLAGS_X86="aes"\n', encoding="utf-8")
+                (bad / "parent").write_text("../../mixins/nonexistent\n", encoding="utf-8")
+
+                issues = mixins.lint_repo(repo, is_upstream=True)
+                msgs = "\n".join(f"{sev}:{msg}" for sev, _, msg in issues)
+                self.assertIn("ERROR:Portage profiles forbid '*/*' wildcards", msgs)
+                self.assertIn("ERROR:Portage profile package.use forbids 'USE_EXPAND:'", msgs)
+                self.assertIn("ERROR:duplicate package atom: app-misc/a", msgs)
+                self.assertIn("WARN:package list is not alphabetically sorted", msgs)
+                self.assertIn("WARN:add a '#' comment explaining why these keywords are required", msgs)
+                self.assertIn("ERROR:invalid make.defaults assignment", msgs)
+                self.assertIn("ERROR:referenced local mixin does not exist", msgs)
+
+    def test_real_upstream_repo_passes_lint_strictly(self) -> None:
+        issues = mixins.lint_repo(config.REPO_ROOT, is_upstream=True)
+        self.assertEqual(issues, [])
+
 
 class TestGardenResolution(unittest.TestCase):
     def test_resolve_garden_priority_and_repos(self) -> None:
@@ -363,6 +415,8 @@ class TestSystemAndCli(unittest.TestCase):
             (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
             (["init", "myvps", "--preset", "vps", "--no-binpkg"], "init"),
             (["deploy", "root@example.com", "--reinstall", "--dry-run"], "deploy"),
+            (["mixins", "--tier", "core", "--pure"], "mixins"),
+            (["lint", "--strict"], "lint"),
             (["check"], "check"),
         ]
         for argv, expected_cmd in cases:

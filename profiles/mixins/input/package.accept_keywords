@@ -1,2 +1,3 @@
+# librime-lua is testing (~amd64) in ::gentoo; rime-ice is a live ebuild in ::locez
 app-i18n/librime-lua ~amd64
 app-i18n/rime-ice **

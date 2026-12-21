@@ -68,6 +68,8 @@ locezos prune [--dry-run]                  # Deselect world/profile overlaps + e
 locezos seed [~/my-blooms]                 # Seed a standalone garden repo (with custom mixins & auto-link)
 locezos init [host] [--preset vps]         # Scaffold a new host with auto-detected arch, binpkg & hardening
 locezos deploy root@host [--reinstall]     # Remote Gentoo reinstall (bin456789/reinstall) + LocezOS deploy
+locezos mixins [--arch amd64] [--pure]     # List upstream & custom garden mixins with arches & overlays
+locezos lint [--strict]                    # Validate Portage profile syntax, mixins.toml & hygiene rules
 locezos diff [all|portage|etc|kernel]      # Unified color diff
 locezos gather [all|portage|kernel]        # Gather autounmask &/or latest kernel .config
 locezos gather kernel --running            # Gather directly from /proc/config.gz
@@ -82,25 +84,26 @@ locezos check                              # emerge -pvuDN @world + eix-test-obs
 
 - **`locezos` + `locezos_lib/`**: zero-dependency Python 3 CLI package orchestrating Portage profiles, whitelisted `/etc` configs, systemd system/user services, `eselect` defaults, tracked kernel `.config`, `crossdev` targets, host scaffolding (`init`), and remote SSH deployment (`deploy`) (`Makefile` is a thin entrypoint).
 - **`metadata/layout.conf` & `profiles/repo_name`**: turns this repository into a native Portage profile repo (`portage-2` + `profile-set` + `profile-repo-deps`) synced to `/var/db/repos/locezos`.
-- **`profiles/mixins/`**: cross-architecture, domain-focused composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`):
+- **`profiles/mixins/` & `profiles/mixins.toml`**: domain-focused composable modules (`packages` → `@profile` → `@world`, `package.use`, `package.accept_keywords`, `make.defaults`) backed by a machine-readable registry (run `locezos mixins` to inspect):
 
-| Mixin | Domain |
-| :--- | :--- |
-| `binpkg` | Official Gentoo signed binary packages (`FEATURES="getbinpkg binpkg-request-signature"` + `getuto`; ideal for VPS & fast setups) |
-| `hardening` | Declarative server/VPS hardening (`nftables` stateful firewall, `fail2ban` w/ systemd+nftables, pubkey-only `sshd`) |
-| `base` | Core OS, Gentoo & shell essentials (`sudo`, `fish`, `vim`, `helix`, `tmux`, `git`, `ripgrep`, `fd`, `htop`, `eix`, `uv`, `tsshd`) |
-| `tools` | Everyday interactive shell & network utilities (`bat`, `eza`, `dust`, `btop`, `jq`, `fzf`, `starship`, `atuin`, `zoxide`, `yadm`, `mosh`) |
-| `gentoo-dev` | Gentoo maintenance & overlay tooling (`gentoolkit`, `genlop`, `cpuid2cpuflags`, `smart-live-rebuild`, `pkgdev`, `pkgcheck`, `mold`) |
-| `dev` | General languages, git helpers & debugging (`rust-bin` USE, `openjdk-bin`, `luarocks`, `git-delta`, `github-cli`, `strace`, `bbe`) |
-| `ai` | AI coding agents & local gateway (`antigravity-cli`, `grok-cli`, `herdr`, `herdr-core`, `magpie-bin`) |
-| `containers` | Docker, QEMU & Kubernetes CLI (`kubectl`, `helm` with `~arm64` keywords) |
-| `embedded` | Mobile, serial, device-tree & cross-compilation (`android-tools`, `scrcpy`, `usbmuxd`, `minicom`, `dtc`, `u-boot-tools`, `crossdev`, `distcc`) |
-| `desktop-plasma` | KDE Plasma Wayland, terminals, fonts, browsers, PipeWire & remote desktop |
-| `input` | Desktop input methods & UX (Fcitx5 + Rime) |
-| `im` | Instant messaging clients (`telegram-desktop-bin`, `tencent-qq`, `wechat`) |
-| `media` | Music, video playback & lyrics overlay (`mpv`, `yt-dlp`, `cider`, `qqmusic`, `kotonoha`) |
-| `streaming` | OBS, Sunshine game streaming & `bilihud` danmaku HUD |
-| `gaming` | Steam, Lutris, Gamescope, Minecraft, Proton + 32-bit `abi_x86_32` multilib list |
+| Tier | Mixin | Arches | Overlays | Domain |
+| :--- | :--- | :--- | :--- | :--- |
+| `core` | `binpkg` | `amd64, arm64` | `::gentoo` | Official Gentoo signed binary packages (`getbinpkg` + `getuto`) |
+| `core` | `hardening` | `amd64, arm64` | `::gentoo` | Stateful `nftables` firewall, `fail2ban` (`systemd`), pubkey-only `sshd` |
+| `core` | `base` | `amd64, arm64` | `::gentoo` | Core OS, Portage & shell essentials (`sudo`, `fish`, `vim`, `helix`, `tmux`, `git`, `rg`, `fd`, `htop`, `eix`, `uv`) |
+| `core` | `tools` | `amd64, arm64` | `::gentoo` | Interactive CLI & network utilities (`bat`, `eza`, `btop`, `jq`, `fzf`, `starship`, `atuin`, `zoxide`, `mosh`) |
+| `core` | `gentoo-dev` | `amd64, arm64` | `::gentoo` | Gentoo maintenance & ebuild tooling (`gentoolkit`, `genlop`, `cpuid2cpuflags`, `pkgdev`, `pkgcheck`, `mold`) |
+| `core` | `dev` | `amd64, arm64` | `::gentoo` | General dev tools & runtimes (`rust-bin` USE, `openjdk-bin`, `luarocks`, `git-delta`, `gh`, `strace`) |
+| `core` | `containers` | `amd64, arm64` | `::gentoo` | Docker, QEMU & Kubernetes CLI (`kubectl`, `helm`) |
+| `core` | `embedded` | `amd64` | `::gentoo` | Mobile, serial, device-tree & cross-compilation (`android-tools`, `scrcpy`, `usbmuxd`, `crossdev`, `distcc`) |
+| `desktop` | `desktop-plasma` | `amd64, arm64` | `::gentoo` | KDE Plasma Wayland, PipeWire, Alacritty, Firefox & core programming fonts |
+| `desktop` | `cjk` | `amd64, arm64` | `::gentoo` | `USE="cjk"` & Noto CJK fonts (kept separate from `base` so VPS binpkg hit rate stays high) |
+| `desktop` | `media` | `amd64, arm64` | `::gentoo` | Core playback & downloaders (`mpv`, `yt-dlp`, `libva-utils`, `portaudio`) |
+| `extra` | `ai` | `amd64, arm64` | `locez` | AI coding agents & gateway (`antigravity-cli`, `grok-cli`, `herdr`, `herdr-core`, `magpie-bin`) |
+| `extra` | `input` | `amd64` | `locez` | Fcitx5 + Rime + `rime-ice` Chinese input method stack |
+| `extra` | `im` | `amd64` | `locez` | Instant messaging clients (`telegram-desktop-bin`, `tencent-qq`, `wechat`) |
+| `extra` | `streaming` | `amd64` | `locez` | OBS Studio, Sunshine game streaming & `bilihud` danmaku HUD |
+| `extra` | `gaming` | `amd64` | `steam-overlay`, `locez` | Steam, Lutris, Gamescope, Minecraft, Proton & 32-bit `abi_x86_32` multilib |
 
 - **Garden / host configurations & custom mixins (single-repo or decoupled garden repo)**:
   - Recommended split-garden mode: run `locezos seed ~/my-blooms` to scaffold your own garden repository (reference example: [**`locez/locezos-blooms`**](https://github.com/locez/locezos-blooms)). It inherits `locezos:mixins/*` cross-repo via Portage `profile-repo-deps`, and lets you define **your own custom mixins** under `<garden>/profiles/mixins/<name>/` (or override/extend an upstream mixin by putting `locezos:mixins/<upstream>` in its `parent` file). `locezos init --mixins ...` discovers both upstream and custom garden mixins automatically.

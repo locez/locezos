@@ -1,3 +1,4 @@
+# bilihud is a live ebuild in ::locez; sunshine & latest obs-studio are ~amd64
 app-misc/bilihud **
 media-video/obs-studio ~amd64
 net-misc/sunshine ~amd64

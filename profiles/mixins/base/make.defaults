@@ -1,1 +1,2 @@
-USE="cjk -handbook"
+# Keep base lean & binpkg-friendly (enable 'cjk' mixin explicitly when needed)
+USE="-handbook"

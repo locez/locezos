@@ -1,7 +1,4 @@
 media-libs/portaudio
-media-plugins/kotonoha
-media-sound/cider
-media-sound/qqmusic
 media-video/libva-utils
 media-video/mpv
 net-misc/yt-dlp

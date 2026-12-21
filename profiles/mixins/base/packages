@@ -8,7 +8,6 @@ app-portage/eix
 app-shells/fish
 dev-python/uv
 dev-vcs/git
-net-misc/tsshd
 sys-apps/fd
 sys-apps/ripgrep
 sys-fs/genfstab

@@ -9,7 +9,7 @@ import shutil
 import socket
 from pathlib import Path
 
-from . import config, system, ui
+from . import config, mixins as mixin_lib, system, ui
 
 
 def render_motd(host: str, arch_label: str, preset: str) -> str:
@@ -103,28 +103,6 @@ def write_hardening_configs(host_dir: Path, ssh_port: int, *, containers: bool) 
         "ExecReload=/usr/bin/nft -f /etc/nftables.conf\n",
         encoding="utf-8",
     )
-
-
-def discover_mixins() -> dict[str, str]:
-    """Return {mixin_name: parent_ref} merging upstream mixins with garden custom mixins.
-
-    Garden mixins under <garden>/profiles/mixins/<name>/ can add new mixins or override
-    same-named upstream mixins (and may inherit from 'locezos:mixins/<name>' via parent).
-    """
-    upstream_prefix = f"{config.REPO_DST.name}:mixins/" if config.is_split_garden() else "../../mixins/"
-    mixins: dict[str, str] = {}
-    upstream_root = config.REPO_ROOT / "profiles" / "mixins"
-    if upstream_root.is_dir():
-        for p in sorted(upstream_root.iterdir()):
-            if p.is_dir():
-                mixins[p.name] = f"{upstream_prefix}{p.name}"
-    if config.is_split_garden():
-        garden_root = config.GARDEN_ROOT / "profiles" / "mixins"
-        if garden_root.is_dir():
-            for p in sorted(garden_root.iterdir()):
-                if p.is_dir():
-                    mixins[p.name] = f"../../mixins/{p.name}"
-    return mixins
 
 
 def cmd_seed(args: argparse.Namespace) -> None:
@@ -240,7 +218,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     if (host_dir.exists() or prof_dir.exists()) and not args.force:
         ui.die(f"host '{name}' already exists (pass --force to overwrite)")
 
-    available_mixins = discover_mixins()
+    available_mixins = mixin_lib.discover_mixins()
     if args.mixins:
         raw_mixins = [m.strip() for m in args.mixins.split(",") if m.strip()]
         unknown = [m for m in raw_mixins if m not in available_mixins]
@@ -259,6 +237,11 @@ def cmd_init(args: argparse.Namespace) -> None:
     use_binpkg = "binpkg" in mixins
     arch, is_native = system.detect_arch(args.arch)
     arch_label = "x86_64" if arch == "amd64" else "aarch64"
+
+    for m in mixins:
+        info = available_mixins[m]
+        if arch not in info.arches:
+            ui.die(f"mixin '{m}' does not support arch '{arch}' (supported: {', '.join(info.arches)})")
 
     if args.v3 and arch != "amd64":
         ui.die("--v3 only applies to amd64 hosts")
@@ -290,7 +273,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     host_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. profiles/hosts/<name>/
-    parent_lines = [base_profile, *[available_mixins[m] for m in mixins]]
+    parent_lines = [base_profile, *[available_mixins[m].parent_ref for m in mixins]]
     (prof_dir / "parent").write_text("\n".join(parent_lines) + "\n", encoding="utf-8")
 
     md_lines = [f"# Hardware & host-specific defaults for {name} ({arch_label})"]
@@ -357,17 +340,19 @@ def cmd_init(args: argparse.Namespace) -> None:
     (use_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
 
     svc_lines = [f"# Enabled systemd services for {name}", "sshd.service", "systemd-timesyncd.service"]
+    for m in mixins:
+        for svc in available_mixins[m].services:
+            if svc not in svc_lines:
+                svc_lines.append(svc)
     if "hardening" in mixins:
-        svc_lines.extend(["nftables-load.service", "fail2ban.service"])
         write_hardening_configs(host_dir, args.ssh_port, containers=("containers" in mixins))
-    if "desktop-plasma" in mixins:
-        svc_lines.extend(["NetworkManager.service", "sddm.service"])
     (host_dir / "services").write_text("\n".join(svc_lines) + "\n", encoding="utf-8")
 
     motd_path = host_dir / "etc" / "motd"
     motd_path.parent.mkdir(parents=True, exist_ok=True)
     motd_path.write_text(render_motd(name, arch_label, args.preset), encoding="utf-8")
 
+    required_overlays = sorted({ov for m in mixins for ov in available_mixins[m].overlays})
     ui.ok(f"Created profile: {config.rel_display(prof_dir)} ({base_profile})")
     ui.ok(f"Selected mixins: {', '.join(mixins)}")
     ui.ok(f"Created host dir: {config.rel_display(host_dir)}")
@@ -375,6 +360,8 @@ def cmd_init(args: argparse.Namespace) -> None:
         ui.ok(f"Enabled Gentoo binpkg: {binpkg_variant} ({args.binhost})")
     if "hardening" in mixins:
         ui.ok(f"Scaffolded VPS hardening: sshd (pubkey-only, port {args.ssh_port}) + nftables + fail2ban")
+    if required_overlays:
+        ui.info(f"Selected mixins require overlay(s): {', '.join(required_overlays)} (ensure they are enabled in repos.conf)")
     print()
     flag = "" if name == socket.gethostname() else f" --host {name}"
     ui.info(f"Next: review {config.rel_display(host_dir)} & {config.rel_display(prof_dir)}, then run:")
