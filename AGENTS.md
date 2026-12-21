@@ -45,4 +45,5 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
    - Capture live updates back into the repo: `locezos gather [all|portage|kernel]` (`--running` reads `/proc/config.gz`).
    - `locezos bloom` never overwrites an existing modified `/usr/src/linux/.config` (only auto-seeds when missing); explicit `locezos bloom kernel` deploys it.
 6. **Before committing**:
-   - Run unit tests (`make test`), strict profile lint (`make lint` / `locezos lint --strict`), and syntax-check Fish completions (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.
+   - If you changed CLI commands/flags in `locezos_lib/cli.py`, regenerate completions (`make completions`).
+   - Run unit tests (`make test`, includes completion drift check), strict profile lint (`make lint`), and syntax-check Fish scripts (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.

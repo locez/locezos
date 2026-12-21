@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config, deploy, init_host, layers, mixins, packages, portage, system, ui
+from . import completions, config, deploy, init_host, layers, mixins, packages, portage, system, ui
 
 
 def cmd_card(args: argparse.Namespace) -> None:
@@ -55,8 +55,11 @@ def cmd_card(args: argparse.Namespace) -> None:
         pkg_val = f"{prof_part} · world {len(world)}"
     else:
         pkg_val = f"world {len(world)}"
-    svc_ok = sum(1 for r in svc_rows if r[4])
+    svc_ok = sum(1 for r in svc_rows if r[4] and not r[5])
+    svc_failed = sum(1 for r in svc_rows if r[5])
     svc_val = f"{svc_ok}/{len(svc_rows)} ready" if svc_rows else "none"
+    if svc_failed:
+        svc_val += f" ({ui.paint('coral', f'{svc_failed} failed')})"
     es_val = ", ".join(f"{m}={c}" for m, c, _, _ in es_rows) if es_rows else "none"
     kernel_val = f"{platform.machine()} · {platform.release()}"
     if k_state == "OK":
@@ -68,6 +71,8 @@ def cmd_card(args: argparse.Namespace) -> None:
 
     if total_drift > 0:
         bloom_val = ui.paint("gold", f"✿ {total_drift} change(s) pending (run '{config.PROG} bloom')")
+    elif svc_failed:
+        bloom_val = ui.paint("coral", f"✖ {svc_failed} service(s) failed (run '{config.PROG} status')")
     elif missing:
         bloom_val = ui.paint("gold", f"✿ {len(missing)} package(s) to weave (run '{config.PROG} weave')")
     elif k_state == "DIFF":
@@ -292,6 +297,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint = sub.add_parser("lint", help="✦ Validate Portage profile syntax, mixins.toml & hygiene rules")
     p_lint.add_argument("--strict", action="store_true", help="Treat warnings as errors")
     p_lint.set_defaults(func=mixins.cmd_lint)
+
+    p_comp = sub.add_parser("completions", help="✦ Generate shell completions automatically from CLI schema")
+    p_comp.add_argument("shell", nargs="?", choices=("fish",), default="fish", help="Target shell (default: fish)")
+    p_comp.add_argument("--name", help="Command name to bind completions to (default: current command name)")
+    p_comp.add_argument("--write", action="store_true", help="Write generated file into hosts/common/etc/fish/completions/")
+    p_comp.set_defaults(func=completions.cmd_completions)
 
     sub.add_parser("check", help="Run emerge pretend @world and eix-test-obsolete").set_defaults(func=packages.cmd_check)
     return p

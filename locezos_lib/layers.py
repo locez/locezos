@@ -47,9 +47,15 @@ def systemd_state(unit: str, user: bool) -> str:
     return cp.stdout.strip() or "not-found"
 
 
-def inspect_services(host_dir: Path) -> list[tuple[str, bool, bool, str, bool]]:
-    """Return list of (unit, is_user, want_disable, state, is_ok)."""
-    rows: list[tuple[str, bool, bool, str, bool]] = []
+def systemd_failed(unit: str, user: bool) -> bool:
+    cmd = ["systemctl", "--user", "is-failed", unit] if user else ["systemctl", "is-failed", unit]
+    cp = system.run(cmd, check=False, capture=True)
+    return cp.stdout.strip() == "failed"
+
+
+def inspect_services(host_dir: Path) -> list[tuple[str, bool, bool, str, bool, bool]]:
+    """Return list of (unit, is_user, want_disable, state, is_ok, is_failed)."""
+    rows: list[tuple[str, bool, bool, str, bool, bool]] = []
     for filename, is_user in (("services", False), ("user-services", True)):
         for entry in system.read_entries(host_dir / filename):
             want_disable = entry.startswith("-")
@@ -57,9 +63,11 @@ def inspect_services(host_dir: Path) -> list[tuple[str, bool, bool, str, bool]]:
             state = systemd_state(unit, is_user)
             if want_disable:
                 is_ok = state not in ("enabled", "enabled-runtime")
+                is_failed = False
             else:
                 is_ok = state in ("enabled", "enabled-runtime", "static")
-            rows.append((unit, is_user, want_disable, state, is_ok))
+                is_failed = systemd_failed(unit, is_user) if is_ok else False
+            rows.append((unit, is_user, want_disable, state, is_ok, is_failed))
     return rows
 
 
@@ -71,8 +79,11 @@ def check_or_apply_services(host: str, host_dir: Path, *, apply: bool, dry_run: 
         return False
 
     changed = False
-    for unit, is_user, want_disable, state, is_ok in rows:
+    for unit, is_user, want_disable, state, is_ok, is_failed in rows:
         scope = "user" if is_user else "system"
+        if is_failed:
+            print(f"  {ui.paint('coral', '✖ fail')}  ({scope}) {unit:<38} ({state}, FAILED!)")
+            continue
         if is_ok:
             ui.ok(f"({scope}) {unit:<38} ({state})")
             continue

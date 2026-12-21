@@ -94,29 +94,33 @@ PORTAGE_DIRS = (
 PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
 
 INIT_PRESETS: dict[str, tuple[str, ...]] = {
-    "server": ("binpkg", "base", "tools", "hardening"),
+    "server": ("binpkg", "base", "tools", "hardening", "tsshd"),
     "desktop": ("binpkg", "base", "tools", "dev", "desktop-plasma", "media"),
     "minimal": ("binpkg", "base"),
 }
 
 PRESET_SUMMARIES: dict[str, str] = {
-    "server": "VPS & headless servers: signed binpkg, modern CLI, sshd/nftables/fail2ban & TCP BBR",
+    "server": "VPS & headless servers: signed binpkg, modern CLI, hardening, tsshd & TCP BBR",
     "desktop": "KDE Plasma Wayland workstation: PipeWire, Alacritty, Firefox, dev tools & media",
     "minimal": "Minimal Gentoo foundation: signed binpkg + core shell essentials",
 }
 
-BINHOST_MIRRORS: dict[str, tuple[str, str]] = {
+# (binhost_base, gentoo_mirrors, gentoo_git_sync_uri)
+BINHOST_MIRRORS: dict[str, tuple[str, str, str]] = {
     "official": (
         "https://distfiles.gentoo.org",
         "https://distfiles.gentoo.org",
+        "https://github.com/gentoo-mirror/gentoo.git",
     ),
     "ustc": (
         "https://mirrors.ustc.edu.cn/gentoo",
         "https://mirrors.ustc.edu.cn/gentoo https://mirrors.tuna.tsinghua.edu.cn/gentoo https://distfiles.gentoo.org",
+        "https://mirrors.ustc.edu.cn/gentoo.git",
     ),
     "tuna": (
         "https://mirrors.tuna.tsinghua.edu.cn/gentoo",
         "https://mirrors.tuna.tsinghua.edu.cn/gentoo https://mirrors.ustc.edu.cn/gentoo https://distfiles.gentoo.org",
+        "https://mirrors.tuna.tsinghua.edu.cn/git/gentoo-portage.git",
     ),
 }
 

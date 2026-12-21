@@ -10,18 +10,19 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos_lib import cli, config, deploy, init_host, layers, mixins, portage, system
+from locezos_lib import cli, completions, config, deploy, init_host, layers, mixins, portage, system
 
 
 def _make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool = True) -> Path:
     if with_mixins:
-        for mixin in ("binpkg", "base", "tools", "hardening", "containers", "desktop-plasma", "dev", "media", "gaming"):
+        for mixin in ("binpkg", "base", "tools", "hardening", "tsshd", "containers", "desktop-plasma", "dev", "media", "gaming"):
             (root / "profiles" / "mixins" / mixin).mkdir(parents=True, exist_ok=True)
         (root / "profiles" / "mixins.toml").write_text(
             '[binpkg]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Binpkgs"\n\n'
             '[base]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Base"\n\n'
             '[tools]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Tools"\n\n'
             '[hardening]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["nftables-load.service", "fail2ban.service"]\nsummary = "Hardening"\n\n'
+            '[tsshd]\ntier = "extra"\narches = ["amd64", "arm64"]\noverlays = ["locez"]\nsummary = "tsshd"\n\n'
             '[containers]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["docker.service"]\nsummary = "Containers"\n\n'
             '[dev]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Dev"\n\n'
             '[desktop-plasma]\ntier = "desktop"\narches = ["amd64", "arm64"]\nservices = ["NetworkManager.service", "sddm.service"]\nsummary = "Plasma"\n\n'
@@ -62,9 +63,11 @@ class TestRenderHelpers(unittest.TestCase):
         vps_nft = init_host.render_nftables_conf(2222, containers=False)
         self.assertIn("tcp dport { 2222 } accept", vps_nft)
         self.assertIn("hook forward priority filter; policy drop;", vps_nft)
+        self.assertNotIn("61001-61999", vps_nft)
 
-        srv_nft = init_host.render_nftables_conf(22, containers=True)
+        srv_nft = init_host.render_nftables_conf(22, containers=True, tsshd=True)
         self.assertIn("tcp dport { 22 } accept", srv_nft)
+        self.assertIn("udp dport 61001-61999 accept", srv_nft)
         self.assertIn("hook forward priority filter; policy accept;", srv_nft)
 
 
@@ -134,8 +137,14 @@ class TestInitHost(unittest.TestCase):
             self.assertIn("PasswordAuthentication no", sshd)
             self.assertIn("port = 2222", (host_dir / "etc" / "fail2ban" / "jail.d" / "10-sshd.local").read_text())
             self.assertIn("tcp dport { 2222 } accept", (host_dir / "etc" / "nftables.conf").read_text())
+            self.assertIn("udp dport 61001-61999 accept", (host_dir / "etc" / "nftables.conf").read_text())
             self.assertTrue((host_dir / "etc" / "systemd" / "system" / "nftables-load.service.d" / "10-etc-conf.conf").is_file())
             self.assertIn("fail2ban.service", (host_dir / "services").read_text())
+            # Default binhost=official writes overseas GitHub sync mirror override
+            self.assertIn(
+                "github.com/gentoo-mirror/gentoo.git",
+                (host_dir / "repos.conf" / "gentoo.conf").read_text(),
+            )
 
     def test_init_no_binpkg_arm64_and_force_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -263,6 +272,12 @@ class TestMixinsAndLint(unittest.TestCase):
     def test_real_upstream_repo_passes_lint_strictly(self) -> None:
         issues = mixins.lint_repo(config.REPO_ROOT, is_upstream=True)
         self.assertEqual(issues, [])
+
+    def test_fish_completions_in_sync_with_cli(self) -> None:
+        with mock.patch.object(config, "PROG", "locezos"), mock.patch.object(config, "BRAND", "LocezOS"):
+            expected = completions.render_fish_completions(cli.build_parser(), "locezos")
+        actual = (config.REPO_ROOT / "hosts" / "common" / "etc" / "fish" / "completions" / "locezos.fish").read_text(encoding="utf-8")
+        self.assertEqual(actual, expected, "Fish completions are out of sync with cli.py — run 'make completions'")
 
 
 class TestGardenResolution(unittest.TestCase):
@@ -417,6 +432,7 @@ class TestSystemAndCli(unittest.TestCase):
             (["deploy", "root@example.com", "--reinstall", "--dry-run"], "deploy"),
             (["mixins", "--tier", "core", "--pure"], "mixins"),
             (["lint", "--strict"], "lint"),
+            (["completions", "fish", "--name", "myos"], "completions"),
             (["check"], "check"),
         ]
         for argv, expected_cmd in cases:

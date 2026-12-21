@@ -47,7 +47,7 @@
 
 | Preset | Mixins | Ready For |
 | :--- | :--- | :--- |
-| **`server`** *(default)* | `binpkg` · `base` · `tools` · `hardening` | Cloud VPS & headless servers (signed binpkgs, firewall, fail2ban, BBR, modern shell) |
+| **`server`** *(default)* | `binpkg` · `base` · `tools` · `hardening` · `tsshd` | Cloud VPS & headless servers (signed binpkgs, firewall, fail2ban, BBR, UDP `tsshd` roaming) |
 | **`desktop`** | `binpkg` · `base` · `tools` · `dev` · `desktop-plasma` · `media` | KDE Plasma Wayland workstation (PipeWire, Alacritty, Firefox, fonts, dev & media) |
 | **`minimal`** | `binpkg` · `base` | Minimal Gentoo canvas to compose your own spells from scratch |
 
@@ -102,6 +102,7 @@ locezos seed [~/my-blooms]                 # ✦ Seed a personal garden repo (wi
 locezos init [host] [--preset server]      # ✦ Scaffold a new host profile & /etc/portage
 locezos deploy root@host [--reinstall]     # ✦ Remote Gentoo reinstall + LocezOS deploy
 locezos lint [--strict]                    # ✦ Validate Portage profile syntax & mixins.toml
+locezos completions fish [--write]         # ✦ Auto-generate Fish completions from CLI schema
 locezos diff [all|portage|etc|kernel]      #   Unified color diff
 locezos gather [all|portage|kernel]        # ✦ Gather autounmask & kernel .config (--running)
 locezos seal                               # ✦ Backup /etc/portage & world to /root/
@@ -133,6 +134,7 @@ Run `locezos mixins` anytime for a live view of upstream mixins and your persona
 | `extra` | `im` | `amd64` | `+locez` | Telegram (`gentoo`) + QQ & WeChat (`locez`) |
 | `extra` | `streaming` | `amd64` | `+locez` | OBS & Sunshine (`gentoo`) + `bilihud` (`locez`) |
 | `extra` | `gaming` | `amd64` | `+steam-overlay,locez` | Steam, Lutris, Gamescope, Proton & 32-bit multilib |
+| `extra` | `tsshd` | `amd64, arm64` | `+locez` | Weak-network UDP roaming SSH server (`trzsz-ssh`, UDP `61001-61999`) |
 
 ---
 

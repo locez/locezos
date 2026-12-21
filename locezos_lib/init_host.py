@@ -30,9 +30,15 @@ def render_motd(host: str, arch_label: str, preset: str) -> str:
     )
 
 
-def render_nftables_conf(ssh_port: int, *, containers: bool) -> str:
+def render_nftables_conf(ssh_port: int, *, containers: bool, tsshd: bool = False) -> str:
     fwd_policy = "accept" if containers else "drop"
     fwd_note = "  # allow container/k0s bridge forwarding" if containers else ""
+    udp_rule = (
+        "\n        # Weak-network UDP roaming (tsshd / trzsz-ssh)\n"
+        "        udp dport 61001-61999 accept\n"
+        if tsshd
+        else ""
+    )
     return (
         "#!/usr/bin/nft -f\n"
         "# Managed by LocezOS hardening — edit open TCP/UDP ports per host\n\n"
@@ -49,7 +55,7 @@ def render_nftables_conf(ssh_port: int, *, containers: bool) -> str:
         "        ip6 nexthdr ipv6-icmp accept\n\n"
         "        # Open inbound ports (customize per host)\n"
         f"        tcp dport {{ {ssh_port} }} accept\n"
-        "        # tcp dport { 80, 443 } accept\n"
+        f"        # tcp dport {{ 80, 443 }} accept\n{udp_rule}"
         "    }\n\n"
         "    chain forward {\n"
         f"        type filter hook forward priority filter; policy {fwd_policy};{fwd_note}\n"
@@ -61,7 +67,7 @@ def render_nftables_conf(ssh_port: int, *, containers: bool) -> str:
     )
 
 
-def write_hardening_configs(host_dir: Path, ssh_port: int, *, containers: bool) -> None:
+def write_hardening_configs(host_dir: Path, ssh_port: int, *, containers: bool, tsshd: bool = False) -> None:
     etc_dir = host_dir / "etc"
     sshd_conf = etc_dir / "ssh" / "sshd_config.d" / "90-locezos-hardening.conf"
     sshd_conf.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +98,7 @@ def write_hardening_configs(host_dir: Path, ssh_port: int, *, containers: bool) 
 
     nft_conf = etc_dir / "nftables.conf"
     nft_conf.parent.mkdir(parents=True, exist_ok=True)
-    nft_conf.write_text(render_nftables_conf(ssh_port, containers=containers), encoding="utf-8")
+    nft_conf.write_text(render_nftables_conf(ssh_port, containers=containers, tsshd=tsshd), encoding="utf-8")
 
     nft_unit = etc_dir / "systemd" / "system" / "nftables-load.service.d" / "10-etc-conf.conf"
     nft_unit.parent.mkdir(parents=True, exist_ok=True)
@@ -265,7 +271,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     jobs = (os.cpu_count() or 2) if is_native else 2
     emerge_jobs = max(2, min(jobs, 4))
-    binhost_base, gentoo_mirrors = config.BINHOST_MIRRORS[args.binhost]
+    binhost_base, gentoo_mirrors, git_sync_uri = config.BINHOST_MIRRORS[args.binhost]
     cpu_flags_line = system.detect_cpu_flags(is_native)
 
     ui.banner(f"✿ {config.BRAND} · Init ✦ host: {name} [{args.preset}]")
@@ -328,6 +334,20 @@ def cmd_init(args: argparse.Namespace) -> None:
     elif binrepos_dir.is_dir():
         shutil.rmtree(binrepos_dir)
 
+    repos_dir = host_dir / "repos.conf"
+    gentoo_repo_conf = repos_dir / "gentoo.conf"
+    if args.binhost != "ustc":
+        repos_dir.mkdir(parents=True, exist_ok=True)
+        gentoo_repo_conf.write_text(
+            "[DEFAULT]\nmain-repo = gentoo\n\n"
+            "[gentoo]\nlocation = /var/db/repos/gentoo\n"
+            "sync-type = git\n"
+            f"sync-uri = {git_sync_uri}\n",
+            encoding="utf-8",
+        )
+    elif gentoo_repo_conf.is_file():
+        gentoo_repo_conf.unlink()
+
     kw_dir = host_dir / "package.accept_keywords"
     use_dir = host_dir / "package.use"
     kw_dir.mkdir(parents=True, exist_ok=True)
@@ -345,7 +365,9 @@ def cmd_init(args: argparse.Namespace) -> None:
             if svc not in svc_lines:
                 svc_lines.append(svc)
     if "hardening" in mixins:
-        write_hardening_configs(host_dir, args.ssh_port, containers=("containers" in mixins))
+        write_hardening_configs(
+            host_dir, args.ssh_port, containers=("containers" in mixins), tsshd=("tsshd" in mixins),
+        )
     (host_dir / "services").write_text("\n".join(svc_lines) + "\n", encoding="utf-8")
 
     motd_path = host_dir / "etc" / "motd"

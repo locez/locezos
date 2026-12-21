@@ -128,3 +128,11 @@ overlays = ["steam-overlay", "locez"]
 binpkg_friendly = false
 services = []
 summary = "Steam, Lutris, Gamescope, Proton & 32-bit multilib"
+
+[tsshd]
+tier = "extra"
+arches = ["amd64", "arm64"]
+overlays = ["locez"]
+binpkg_friendly = true
+services = []
+summary = "Weak-network UDP roaming SSH server (trzsz-ssh, UDP 61001-61999)"
