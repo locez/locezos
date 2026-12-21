@@ -26,13 +26,13 @@ def rsync_preview(args: list[str]) -> list[str]:
 
 def managed_repos() -> list[tuple[str, Path, Path]]:
     repos = [(config.REPO_DST.name, config.REPO_ROOT, config.REPO_DST)]
-    if config.is_split_fleet():
-        repos.append((config.fleet_repo_name(), config.FLEET_ROOT, config.fleet_repo_dst()))
+    if config.is_split_garden():
+        repos.append((config.garden_repo_name(), config.GARDEN_ROOT, config.garden_repo_dst()))
     return repos
 
 
 def repos_conf_srcs(commons: list[Path], host_dir: Path) -> list[str]:
-    """Return rsync source dirs in highest-to-lowest priority (host > fleet common > framework common)."""
+    """Return rsync source dirs in highest-to-lowest priority (host > garden common > framework common)."""
     srcs: list[str] = []
     for base in (host_dir, *reversed(commons)):
         rc = base / "repos.conf"
@@ -51,7 +51,7 @@ def portage_drift(host: str, commons: list[Path], host_dir: Path) -> list[str]:
             for line in rsync_preview(["--delete", str(repo_src / "metadata"), str(repo_src / "profiles"), f"{repo_dst}/"]):
                 changes.append(f"{label}: {line}")
 
-    prof_repo_dst = config.fleet_repo_dst()
+    prof_repo_dst = config.garden_repo_dst()
     want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{host}"
     cur_profile = os.readlink(config.PORTAGE_DST / "make.profile") if (config.PORTAGE_DST / "make.profile").is_symlink() else "none"
     if cur_profile != want_profile:
@@ -106,7 +106,7 @@ def apply_portage(host: str, commons: list[Path], host_dir: Path, dry_run: bool)
         *repos_conf_srcs(commons, host_dir), f"{config.PORTAGE_DST / 'repos.conf'}/",
     ], sudo=True)
 
-    prof_repo_dst = config.fleet_repo_dst()
+    prof_repo_dst = config.garden_repo_dst()
     want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{host}"
     system.run(["ln", "-sfn", want_profile, str(config.PORTAGE_DST / "make.profile")], sudo=True)
 

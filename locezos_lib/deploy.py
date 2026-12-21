@@ -123,13 +123,13 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     host_name = args.name_host or (remote_hn if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", remote_hn) else ssh_host.split(".")[0])
     alias = args.alias or config.PROG
     repo_url = args.repo_url or default_git_https_url(config.REPO_ROOT, "https://github.com/locez/locezos.git")
-    fleet_url = args.fleet_url or (default_git_https_url(config.FLEET_ROOT) if config.is_split_fleet() else None)
-    fleet_dir_name = (
-        config.FLEET_ROOT.name
-        if config.is_split_fleet()
-        else (Path(fleet_url.rstrip("/")).stem if fleet_url else None)
+    garden_url = args.garden_url or (default_git_https_url(config.GARDEN_ROOT) if config.is_split_garden() else None)
+    garden_dir_name = (
+        config.GARDEN_ROOT.name
+        if config.is_split_garden()
+        else (Path(garden_url.rstrip("/")).stem if garden_url else None)
     )
-    remote_fleet_dir = f"~/{fleet_dir_name}" if fleet_dir_name else "~/locezos"
+    remote_garden_dir = f"~/{garden_dir_name}" if garden_dir_name else "~/locezos"
     need_reinstall = args.reinstall or (remote_id != "gentoo")
 
     ui.ok(f"Connected: OS={remote_id} · arch={remote_arch} · hostname={remote_hn} · host_config={host_name}")
@@ -140,7 +140,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     if remote.get("HAS_KEYS") != "1" and not need_reinstall and not pubkey:
         ui.warn("Remote ~/.ssh/authorized_keys is empty; ensure key auth works before enabling SSH password hardening")
 
-    local_host_exists = (config.FLEET_ROOT / "hosts" / host_name).is_dir() and (config.FLEET_ROOT / "profiles" / "hosts" / host_name).is_dir()
+    local_host_exists = (config.GARDEN_ROOT / "hosts" / host_name).is_dir() and (config.GARDEN_ROOT / "profiles" / "hosts" / host_name).is_dir()
 
     if args.dry_run:
         ui.heading("Deployment plan")
@@ -150,10 +150,10 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         else:
             ui.ok("Remote is already Gentoo — skipping reinstall (in-place deployment)")
         ui.info(f"Repo URL: {repo_url} -> ~/locezos (CLI alias: {alias})")
-        if fleet_url:
-            ui.info(f"Fleet URL: {fleet_url} -> {remote_fleet_dir}")
+        if garden_url:
+            ui.info(f"Garden URL: {garden_url} -> {remote_garden_dir}")
         if local_host_exists:
-            ui.ok(f"Using existing local host config: {config.rel_display(config.FLEET_ROOT / 'hosts' / host_name)}")
+            ui.ok(f"Using existing local host config: {config.rel_display(config.GARDEN_ROOT / 'hosts' / host_name)}")
         else:
             ui.info(f"Will scaffold host on target: {alias} init {host_name} --preset {args.preset} --binhost {args.binhost}")
         ui.info(f"Will run: {alias} --host {host_name} bloom portage && bloom etc"
@@ -220,14 +220,14 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         accept_new = True
 
     ui.heading(f"Bootstrapping LocezOS on {target} (alias={alias})")
-    fleet_bootstrap = ""
-    if fleet_url and fleet_dir_name:
-        fdir = f'"$HOME/"{shlex.quote(fleet_dir_name)}'
-        fleet_bootstrap = (
-            f"if [ -d {fdir}/.git ]; then git -C {fdir} pull --ff-only; "
-            f"else git clone {shlex.quote(fleet_url)} {fdir}; fi; "
-            f"mkdir -p \"$HOME/.config/locezos\"; printf '%s\\n' {fdir} > \"$HOME/.config/locezos/fleet\"; "
-            f"$SUDO mkdir -p /etc/locezos; printf '%s\\n' {fdir} | $SUDO tee /etc/locezos/fleet >/dev/null; "
+    garden_bootstrap = ""
+    if garden_url and garden_dir_name:
+        gdir = f'"$HOME/"{shlex.quote(garden_dir_name)}'
+        garden_bootstrap = (
+            f"if [ -d {gdir}/.git ]; then git -C {gdir} pull --ff-only; "
+            f"else git clone {shlex.quote(garden_url)} {gdir}; fi; "
+            f"mkdir -p \"$HOME/.config/locezos\"; printf '%s\\n' {gdir} > \"$HOME/.config/locezos/garden\"; "
+            f"$SUDO mkdir -p /etc/locezos; printf '%s\\n' {gdir} | $SUDO tee /etc/locezos/garden >/dev/null; "
         )
     bootstrap_sh = (
         'set -eu; SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; '
@@ -239,24 +239,24 @@ def cmd_deploy(args: argparse.Namespace) -> None:
         f"if [ -d ~/locezos/.git ]; then git -C ~/locezos pull --ff-only; "
         f"else git clone {shlex.quote(repo_url)} ~/locezos; fi; "
         f"make -C ~/locezos install NAME={shlex.quote(alias)}; "
-        f"{fleet_bootstrap}"
+        f"{garden_bootstrap}"
     )
     ssh_run_sh(target, args.ssh_port, bootstrap_sh, accept_new=accept_new)
 
     if local_host_exists:
-        ui.heading(f"Syncing local host definition ({host_name}) to remote {remote_fleet_dir}")
+        ui.heading(f"Syncing local host definition ({host_name}) to remote {remote_garden_dir}")
         ssh_rsh = f"ssh {' '.join(ssh_opts(args.ssh_port, accept_new=accept_new))}"
         system.run([
             "rsync", "-az", "-e", ssh_rsh,
-            str(config.FLEET_ROOT / "hosts" / host_name), f"{target}:{remote_fleet_dir}/hosts/",
+            str(config.GARDEN_ROOT / "hosts" / host_name), f"{target}:{remote_garden_dir}/hosts/",
         ])
         system.run([
             "rsync", "-az", "-e", ssh_rsh,
-            str(config.FLEET_ROOT / "profiles" / "hosts" / host_name), f"{target}:{remote_fleet_dir}/profiles/hosts/",
+            str(config.GARDEN_ROOT / "profiles" / "hosts" / host_name), f"{target}:{remote_garden_dir}/profiles/hosts/",
         ])
         system.run([
             "rsync", "-az", "-e", ssh_rsh,
-            str(config.FLEET_ROOT / "profiles" / "profiles.desc"), f"{target}:{remote_fleet_dir}/profiles/profiles.desc",
+            str(config.GARDEN_ROOT / "profiles" / "profiles.desc"), f"{target}:{remote_garden_dir}/profiles/profiles.desc",
         ])
     else:
         ui.heading(f"Scaffolding host '{host_name}' on remote")

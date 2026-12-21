@@ -8,33 +8,33 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPO_DST = Path("/var/db/repos/locezos")
-FLEET_ROOT = REPO_ROOT
-FLEET_CONFIG_PATHS = (
-    Path.home() / ".config" / "locezos" / "fleet",
-    Path("/etc/locezos/fleet"),
+GARDEN_ROOT = REPO_ROOT
+GARDEN_CONFIG_PATHS = (
+    Path.home() / ".config" / "locezos" / "garden",
+    Path("/etc/locezos/garden"),
 )
 PROG = Path(sys.argv[0]).name or "locezos"
 BRAND = "LocezOS" if PROG == "locezos" else PROG
 
 
-def is_fleet_dir(path: Path) -> bool:
+def is_garden_dir(path: Path) -> bool:
     return (path / "hosts").is_dir() and (path / "profiles" / "repo_name").is_file()
 
 
-def resolve_fleet_root(explicit: str | Path | None = None) -> Path:
+def resolve_garden_root(explicit: str | Path | None = None) -> Path:
     if explicit is not None:
         return Path(explicit).expanduser().resolve()
-    env_val = os.environ.get("LOCEZOS_FLEET", "").strip()
+    env_val = os.environ.get("LOCEZOS_GARDEN", "").strip()
     if env_val:
         return Path(env_val).expanduser().resolve()
 
     repo_resolved = REPO_ROOT.resolve()
     cwd = Path.cwd().resolve()
     for cand in (cwd, *cwd.parents):
-        if cand != repo_resolved and is_fleet_dir(cand):
+        if cand != repo_resolved and is_garden_dir(cand):
             return cand
 
-    for cfg in FLEET_CONFIG_PATHS:
+    for cfg in GARDEN_CONFIG_PATHS:
         if cfg.is_file():
             for raw in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
                 line = raw.strip()
@@ -46,17 +46,17 @@ def resolve_fleet_root(explicit: str | Path | None = None) -> Path:
     return REPO_ROOT
 
 
-def set_fleet_root(path: Path) -> None:
-    global FLEET_ROOT
-    FLEET_ROOT = path.resolve()
+def set_garden_root(path: Path) -> None:
+    global GARDEN_ROOT
+    GARDEN_ROOT = path.resolve()
 
 
-def is_split_fleet() -> bool:
-    return FLEET_ROOT.resolve() != REPO_ROOT.resolve()
+def is_split_garden() -> bool:
+    return GARDEN_ROOT.resolve() != REPO_ROOT.resolve()
 
 
-def fleet_repo_name() -> str:
-    rn = FLEET_ROOT / "profiles" / "repo_name"
+def garden_repo_name() -> str:
+    rn = GARDEN_ROOT / "profiles" / "repo_name"
     if rn.is_file():
         name = rn.read_text(encoding="utf-8", errors="replace").strip()
         if name:
@@ -64,12 +64,12 @@ def fleet_repo_name() -> str:
     return REPO_DST.name
 
 
-def fleet_repo_dst() -> Path:
-    return Path("/var/db/repos") / fleet_repo_name() if is_split_fleet() else REPO_DST
+def garden_repo_dst() -> Path:
+    return Path("/var/db/repos") / garden_repo_name() if is_split_garden() else REPO_DST
 
 
 def rel_display(path: Path) -> str:
-    for base in (FLEET_ROOT, REPO_ROOT):
+    for base in (GARDEN_ROOT, REPO_ROOT):
         try:
             return str(path.relative_to(base))
         except ValueError:

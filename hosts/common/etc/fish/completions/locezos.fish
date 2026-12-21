@@ -3,9 +3,9 @@
 # Erase stale completions so hot-reloading in an existing shell never leaks old subcommands
 complete -c locezos -e
 
-function __locezos_fleet_dir
-    if set -q LOCEZOS_FLEET; and test -d "$LOCEZOS_FLEET"
-        echo "$LOCEZOS_FLEET"
+function __locezos_garden_dir
+    if set -q LOCEZOS_GARDEN; and test -d "$LOCEZOS_GARDEN"
+        echo "$LOCEZOS_GARDEN"
         return
     end
     set -l cmd (commandline -opc)[1]
@@ -25,7 +25,7 @@ function __locezos_fleet_dir
         end
         set dir (dirname "$dir")
     end
-    for cfg in "$HOME/.config/locezos/fleet" /etc/locezos/fleet
+    for cfg in "$HOME/.config/locezos/garden" /etc/locezos/garden
         if test -f "$cfg"
             set -l line (string trim -- (string match -v -r '^\s*(#|$)' < "$cfg" | head -n 1))
             if test -n "$line" -a -d "$line"
@@ -40,7 +40,7 @@ function __locezos_fleet_dir
 end
 
 function __locezos_hosts
-    set -l repo (__locezos_fleet_dir)
+    set -l repo (__locezos_garden_dir)
     if test -n "$repo" -a -d "$repo/hosts"
         for d in "$repo/hosts"/*
             if test -d "$d"
@@ -60,14 +60,14 @@ complete -c locezos -f
 
 # Global options
 complete -c locezos -s H -l host -x -a "(__locezos_hosts)" -d "Target host name"
-complete -c locezos -s F -l fleet -r -d "Host fleet repository path"
+complete -c locezos -s G -l garden -r -d "Host garden repository path"
 complete -c locezos -s h -l help -d "Show help message"
 
 # Subcommands
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a bloom    -d "✦ Transform & reconcile declared layers (default: all)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a weave    -d "✦ Sync Portage & weave packages (default: fast @profile; or world)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune    -d "✦ Deselect redundant world entries & run emerge --depclean"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seed     -d "✦ Seed a standalone personal fleet repository (with custom mixins support)"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seed     -d "✦ Seed a standalone personal garden repository (with custom mixins support)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init     -d "✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a deploy   -d "✦ Deploy LocezOS to a remote VPS/host over SSH (optional Gentoo reinstall)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card     -d "✿ Display LocezOS host card & active mixins"
@@ -100,9 +100,9 @@ complete -c locezos -n "__fish_seen_subcommand_from weave" -s n -l dry-run -d "P
 complete -c locezos -n "__fish_seen_subcommand_from prune" -s n -l dry-run -d "Preview world deselections & depclean without modifying the system"
 
 # seed options
-complete -c locezos -n "__fish_seen_subcommand_from seed" -l name -x -d "Portage repo name for the new fleet (default: directory name)"
-complete -c locezos -n "__fish_seen_subcommand_from seed" -l no-link -d "Do not write ~/.config/locezos/fleet"
-complete -c locezos -n "__fish_seen_subcommand_from seed" -l force -d "Overwrite scaffold files if fleet exists"
+complete -c locezos -n "__fish_seen_subcommand_from seed" -l name -x -d "Portage repo name for the new garden (default: directory name)"
+complete -c locezos -n "__fish_seen_subcommand_from seed" -l no-link -d "Do not write ~/.config/locezos/garden"
+complete -c locezos -n "__fish_seen_subcommand_from seed" -l force -d "Overwrite scaffold files if garden exists"
 
 # init options
 complete -c locezos -n "__fish_seen_subcommand_from init" -l preset -x -a "vps server desktop minimal" -d "Mixin preset (default: vps)"
@@ -124,7 +124,7 @@ complete -c locezos -n "__fish_seen_subcommand_from deploy" -l binhost -x -a "of
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l ssh-port -x -d "SSH port (default: 22)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l ssh-key -r -d "SSH public key or .pub file for reinstall"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l repo-url -x -d "Git HTTPS URL for LocezOS framework on remote"
-complete -c locezos -n "__fish_seen_subcommand_from deploy" -l fleet-url -x -d "Git HTTPS URL for fleet host config repo on remote"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l garden-url -x -d "Git HTTPS URL for garden host config repo on remote"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l no-binpkg -d "Compile from source instead of Gentoo binpkg"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l reinstall -d "Force full wipe & Gentoo reinstall via bin456789/reinstall"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l skip-weave -d "Stop after blooming configs without running weave"

@@ -129,8 +129,8 @@ def cmd_gather(args: argparse.Namespace) -> None:
             repo_cfg.write_text(live_text, encoding="utf-8")
             ui.ok(f"Gathered {rel_repo} <- {live_src}")
 
-    if (config.FLEET_ROOT / ".git").exists():
-        system.run(["git", "-C", str(config.FLEET_ROOT), "status", "-s"])
+    if (config.GARDEN_ROOT / ".git").exists():
+        system.run(["git", "-C", str(config.GARDEN_ROOT), "status", "-s"])
 
 
 def cmd_crossdev(args: argparse.Namespace) -> None:

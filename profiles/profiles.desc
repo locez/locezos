@@ -1,2 +1,2 @@
-# Host profiles live in your fleet repository (e.g. https://github.com/locez/locezos-blooms)
+# Host profiles live in your garden repository (e.g. https://github.com/locez/locezos-blooms)
 # or are created locally via 'locezos init <host>'.

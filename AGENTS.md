@@ -1,6 +1,6 @@
 # AGENTS.md — LocezOS Declarative Gentoo Playbook
 
-This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo distro engine: reusable Portage Profile Mixins (`profiles/mixins/`), shared defaults (`hosts/common/`), and the zero-dependency Python 3 CLI (`./locezos` + `locezos_lib/`). Personal host definitions live in a separate fleet repository (e.g. [`locez/locezos-blooms`](https://github.com/locez/locezos-blooms), bound via `~/.config/locezos/fleet`, `LOCEZOS_FLEET`, or `--fleet <path>`), while single-repo mode (`locezos init` directly inside `locezos`) remains supported out of the box.
+This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo distro engine: reusable Portage Profile Mixins (`profiles/mixins/`), shared defaults (`hosts/common/`), and the zero-dependency Python 3 CLI (`./locezos` + `locezos_lib/`). Personal host definitions live in a separate garden repository (e.g. [`locez/locezos-blooms`](https://github.com/locez/locezos-blooms), bound via `~/.config/locezos/garden`, `LOCEZOS_GARDEN`, or `--garden <path>`), while single-repo mode (`locezos init` directly inside `locezos`) remains supported out of the box.
 
 ## Public Repository Privacy Rule
 - **NEVER** commit secrets, credentials, private keys, tokens, LAN IPs, MAC addresses, or disk UUIDs.
@@ -10,10 +10,10 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - **`profiles/mixins/<domain>/`**: Reusable cross-architecture feature modules (`binpkg`, `hardening`, `base`, `tools`, `gentoo-dev`, `dev`, `ai`, `containers`, `embedded`, `desktop-plasma`, `input`, `im`, `media`, `streaming`, `gaming`).
   - `packages`: Atoms without `*` populate `@profile` (automatically included in `@world`).
   - `package.use` / `package.accept_keywords` / `make.defaults`: Scoped to that domain.
-- **`profiles/hosts/<host>/` & `hosts/<host>/`** (in your fleet repository, e.g. `~/locezos-blooms`, or locally in single-repo mode):
+- **`profiles/hosts/<host>/` & `hosts/<host>/`** (in your garden repository, e.g. `~/locezos-blooms`, or locally in single-repo mode):
   - Host profile entrypoints (`parent` composes Gentoo base profile + `locezos:mixins/<domain>` cross-repo, or `../../mixins/<domain>` in single-repo mode; hardware `make.defaults`; host-only `packages` / `package.use` / `package.mask`; exclude inherited packages via `-cat/pkg`).
   - Thin `/etc/portage/` overrides (`make.conf`, `repos.conf/`, optional `binrepos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`), whitelisted `/etc/` files under `etc/` (preserve `+x` bit), `services` / `user-services` (prefix with `-` to disable), `eselect`, `crossdev.targets`, and optional tracked `kernel/config`.
-- **`hosts/common/`** (in `locezos`; optionally extended/overridden by `<fleet>/hosts/common/`):
+- **`hosts/common/`** (in `locezos`; optionally extended/overridden by `<garden>/hosts/common/`):
   - Shared `repos.conf/` and whitelisted `/etc/` files (`gnupg/pinentry-auto`, `fish/completions/locezos.fish`, locale defaults).
 
 ## Portage Profile Syntax Constraints (Important)
@@ -23,9 +23,9 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Profile `packages` must be a single file (not a directory).
 
 ## Standard Declarative Workflow
-0. **Bootstrap a new fleet / machine / VPS**:
-   - New personal fleet repo: `locezos seed [~/my-blooms]` (creates Portage fleet repo with `masters = gentoo locezos`, custom `profiles/mixins/` dir, `repos.conf`, `Makefile`, `git init`, and binds `~/.config/locezos/fleet`).
-   - Custom fleet mixins: place new or overriding mixins in `<fleet>/profiles/mixins/<name>/` (optionally with `parent` referencing `locezos:mixins/<upstream>`); `locezos init` discovers and prioritizes them automatically.
+0. **Bootstrap a new garden / machine / VPS**:
+   - New personal garden repo: `locezos seed [~/my-blooms]` (creates Portage garden repo with `masters = gentoo locezos`, custom `profiles/mixins/` dir, `repos.conf`, `Makefile`, `git init`, and binds `~/.config/locezos/garden`).
+   - Custom garden mixins: place new or overriding mixins in `<garden>/profiles/mixins/<name>/` (optionally with `parent` referencing `locezos:mixins/<upstream>`); `locezos init` discovers and prioritizes them automatically.
    - Local on Gentoo: `locezos init [host] --preset vps|server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
    - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset vps] [--reinstall] [--name <alias>]`.
    - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` for `binpkg`, `sshd`/`nftables`/`fail2ban` for `hardening`, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).

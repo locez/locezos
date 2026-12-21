@@ -106,22 +106,22 @@ def write_hardening_configs(host_dir: Path, ssh_port: int, *, containers: bool) 
 
 
 def discover_mixins() -> dict[str, str]:
-    """Return {mixin_name: parent_ref} merging upstream mixins with fleet custom mixins.
+    """Return {mixin_name: parent_ref} merging upstream mixins with garden custom mixins.
 
-    Fleet mixins under <fleet>/profiles/mixins/<name>/ can add new mixins or override
+    Garden mixins under <garden>/profiles/mixins/<name>/ can add new mixins or override
     same-named upstream mixins (and may inherit from 'locezos:mixins/<name>' via parent).
     """
-    upstream_prefix = f"{config.REPO_DST.name}:mixins/" if config.is_split_fleet() else "../../mixins/"
+    upstream_prefix = f"{config.REPO_DST.name}:mixins/" if config.is_split_garden() else "../../mixins/"
     mixins: dict[str, str] = {}
     upstream_root = config.REPO_ROOT / "profiles" / "mixins"
     if upstream_root.is_dir():
         for p in sorted(upstream_root.iterdir()):
             if p.is_dir():
                 mixins[p.name] = f"{upstream_prefix}{p.name}"
-    if config.is_split_fleet():
-        fleet_root = config.FLEET_ROOT / "profiles" / "mixins"
-        if fleet_root.is_dir():
-            for p in sorted(fleet_root.iterdir()):
+    if config.is_split_garden():
+        garden_root = config.GARDEN_ROOT / "profiles" / "mixins"
+        if garden_root.is_dir():
+            for p in sorted(garden_root.iterdir()):
                 if p.is_dir():
                     mixins[p.name] = f"../../mixins/{p.name}"
     return mixins
@@ -130,16 +130,16 @@ def discover_mixins() -> dict[str, str]:
 def cmd_seed(args: argparse.Namespace) -> None:
     dest = Path(args.path or f"~/{config.PROG}-blooms").expanduser().resolve()
     if dest == config.REPO_ROOT.resolve():
-        ui.die("cannot seed a fleet repository inside the upstream LocezOS repository itself")
+        ui.die("cannot seed a garden repository inside the upstream LocezOS repository itself")
 
     repo_name = args.name or dest.name
     if repo_name in ("gentoo", config.REPO_DST.name) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", repo_name):
-        ui.die(f"invalid fleet repo name '{repo_name}' (must be alphanumeric/dash/underscore and not 'gentoo' or '{config.REPO_DST.name}')")
+        ui.die(f"invalid garden repo name '{repo_name}' (must be alphanumeric/dash/underscore and not 'gentoo' or '{config.REPO_DST.name}')")
 
     if (dest / "profiles" / "repo_name").exists() and not args.force:
-        ui.die(f"fleet repository already exists at {dest} (pass --force to overwrite scaffold files)")
+        ui.die(f"garden repository already exists at {dest} (pass --force to overwrite scaffold files)")
 
-    ui.banner(f"✿ {config.BRAND} · Seed ✦ fleet: {repo_name}")
+    ui.banner(f"✿ {config.BRAND} · Seed ✦ garden: {repo_name}")
     (dest / "metadata").mkdir(parents=True, exist_ok=True)
     (dest / "profiles" / "mixins").mkdir(parents=True, exist_ok=True)
     (dest / "profiles" / "hosts").mkdir(parents=True, exist_ok=True)
@@ -173,19 +173,19 @@ def cmd_seed(args: argparse.Namespace) -> None:
     (dest / ".gitignore").write_text("*.bak\n*~\n.*.swp\n", encoding="utf-8")
     (dest / "Makefile").write_text(
         "HOST ?= $(shell hostname)\n"
-        f"CLI  := {config.PROG} --fleet $(CURDIR) --host $(HOST)\n\n"
+        f"CLI  := {config.PROG} --garden $(CURDIR) --host $(HOST)\n\n"
         ".PHONY: help link card status bloom bloom-dry weave weave-world prune diff gather seal\n\n"
         "help:\n"
-        f"\t@echo \"{repo_name} — {config.BRAND} fleet repository\"\n"
-        "\t@echo \"  make link          Bind this repo as default fleet (~/.config/locezos/fleet)\"\n"
+        f"\t@echo \"{repo_name} — {config.BRAND} garden repository\"\n"
+        "\t@echo \"  make link          Bind this repo as default garden (~/.config/locezos/garden)\"\n"
         "\t@echo \"  make card          Show host card\"\n"
         "\t@echo \"  make status        Inspect drift\"\n"
         "\t@echo \"  make bloom         Reconcile configs\"\n"
         "\t@echo \"  make weave         Install new/changed @profile packages\"\n\n"
         "link:\n"
         "\t@mkdir -p \"$(HOME)/.config/locezos\"\n"
-        "\t@printf '%s\\n' \"$(CURDIR)\" > \"$(HOME)/.config/locezos/fleet\"\n"
-        f"\t@echo \"Linked default {config.BRAND} fleet -> $(CURDIR)\"\n\n"
+        "\t@printf '%s\\n' \"$(CURDIR)\" > \"$(HOME)/.config/locezos/garden\"\n"
+        f"\t@echo \"Linked default {config.BRAND} garden -> $(CURDIR)\"\n\n"
         "card:\n\t@$(CLI) card\n\n"
         "status:\n\t@$(CLI) status\n\n"
         "bloom:\n\t@$(CLI) bloom\n\n"
@@ -200,7 +200,7 @@ def cmd_seed(args: argparse.Namespace) -> None:
     )
     (dest / "README.md").write_text(
         f"# 🌸 {repo_name}\n\n"
-        f"Declarative Gentoo fleet repository powered by **LocezOS**.\n\n"
+        f"Declarative Gentoo garden repository powered by **LocezOS**.\n\n"
         "## Quickstart\n\n"
         "```bash\n"
         "make link\n"
@@ -218,12 +218,12 @@ def cmd_seed(args: argparse.Namespace) -> None:
         ui.ok(f"Initialized git repository at {dest}")
 
     if not args.no_link:
-        cfg_path = config.FLEET_CONFIG_PATHS[0]
+        cfg_path = config.GARDEN_CONFIG_PATHS[0]
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(f"{dest}\n", encoding="utf-8")
-        ui.ok(f"Linked default fleet ({cfg_path}) -> {dest}")
+        ui.ok(f"Linked default garden ({cfg_path}) -> {dest}")
 
-    ui.ok(f"Created Portage fleet repo '{repo_name}' (masters = gentoo {config.REPO_DST.name})")
+    ui.ok(f"Created Portage garden repo '{repo_name}' (masters = gentoo {config.REPO_DST.name})")
     ui.ok(f"Custom mixins directory ready: {dest / 'profiles' / 'mixins'}")
     print()
     ui.info("Next: scaffold your first host (or add custom mixins under profiles/mixins/<name>/):")
@@ -235,8 +235,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     if name == "common" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
         ui.die(f"invalid host name '{name}'")
 
-    host_dir = config.FLEET_ROOT / "hosts" / name
-    prof_dir = config.FLEET_ROOT / "profiles" / "hosts" / name
+    host_dir = config.GARDEN_ROOT / "hosts" / name
+    prof_dir = config.GARDEN_ROOT / "profiles" / "hosts" / name
     if (host_dir.exists() or prof_dir.exists()) and not args.force:
         ui.die(f"host '{name}' already exists (pass --force to overwrite)")
 
@@ -308,7 +308,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         encoding="utf-8",
     )
 
-    desc_path = config.FLEET_ROOT / "profiles" / "profiles.desc"
+    desc_path = config.GARDEN_ROOT / "profiles" / "profiles.desc"
     desc_text = desc_path.read_text(encoding="utf-8") if desc_path.is_file() else ""
     if f"hosts/{name}" not in desc_text:
         sep = "" if (not desc_text or desc_text.endswith("\n")) else "\n"

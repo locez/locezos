@@ -37,7 +37,7 @@ def cmd_card(args: argparse.Namespace) -> None:
     prof_repo = (
         cur_prof.split("/repos/", 1)[1].split("/profiles/", 1)[0]
         if "/repos/" in cur_prof and "/profiles/" in cur_prof
-        else config.fleet_repo_dst().name
+        else config.garden_repo_dst().name
     )
 
     art = [
@@ -206,8 +206,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target host name under hosts/ (default: current hostname)",
     )
     p.add_argument(
-        "-F", "--fleet",
-        help="Host fleet repository path (default: $LOCEZOS_FLEET, cwd, ~/.config/locezos/fleet, or repo root)",
+        "-G", "--garden",
+        help="Host garden repository path (default: $LOCEZOS_GARDEN, cwd, ~/.config/locezos/garden, or repo root)",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -244,11 +244,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("-n", "--dry-run", action="store_true", help="Run crossdev --show-target-cfg without sudo")
     p_cd.set_defaults(func=packages.cmd_crossdev)
 
-    p_seed = sub.add_parser("seed", help="✦ Seed a standalone personal fleet repository (with custom mixins support)")
-    p_seed.add_argument("path", nargs="?", help=f"Directory for the new fleet repo (default: ~/{config.PROG}-blooms)")
-    p_seed.add_argument("--name", help="Portage repo name for this fleet (default: directory name)")
-    p_seed.add_argument("--no-link", action="store_true", help="Do not bind as the default fleet in ~/.config/locezos/fleet")
-    p_seed.add_argument("--force", action="store_true", help="Overwrite scaffold files if a fleet already exists at path")
+    p_seed = sub.add_parser("seed", help="✦ Seed a standalone personal garden repository (with custom mixins support)")
+    p_seed.add_argument("path", nargs="?", help=f"Directory for the new garden repo (default: ~/{config.PROG}-blooms)")
+    p_seed.add_argument("--name", help="Portage repo name for this garden (default: directory name)")
+    p_seed.add_argument("--no-link", action="store_true", help="Do not bind as the default garden in ~/.config/locezos/garden")
+    p_seed.add_argument("--force", action="store_true", help="Overwrite scaffold files if a garden already exists at path")
     p_seed.set_defaults(func=init_host.cmd_seed)
 
     p_init = sub.add_parser("init", help="✦ Scaffold a new LocezOS host profile & config (VPS/server/desktop)")
@@ -277,7 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("--ssh-key", help="SSH public key or .pub file for reinstall (default: ssh-agent / ~/.ssh/id_*.pub)")
     p_dep.add_argument("--reinstall", action="store_true", help="Force full disk wipe & Gentoo reinstall via bin456789/reinstall")
     p_dep.add_argument("--repo-url", help="Git HTTPS URL for LocezOS framework on remote (default: origin HTTPS URL)")
-    p_dep.add_argument("--fleet-url", help="Git HTTPS URL for fleet host config repo on remote (default: active fleet origin)")
+    p_dep.add_argument("--garden-url", help="Git HTTPS URL for garden host config repo on remote (default: active garden origin)")
     p_dep.add_argument("--skip-weave", action="store_true", help="Stop after blooming configs without running weave")
     p_dep.add_argument("-y", "--yes", action="store_true", help="Non-interactive (skip reinstall & emerge prompts)")
     p_dep.add_argument("-n", "--dry-run", action="store_true", help="Probe remote and print deployment plan without making changes")
@@ -290,10 +290,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    fleet_path = config.resolve_fleet_root(args.fleet)
-    if args.fleet and not fleet_path.is_dir():
-        ui.die(f"fleet directory not found: {fleet_path}")
-    config.set_fleet_root(fleet_path)
+    garden_path = config.resolve_garden_root(args.garden)
+    if args.garden and not garden_path.is_dir():
+        ui.die(f"garden directory not found: {garden_path}")
+    config.set_garden_root(garden_path)
     try:
         args.func(args)
     except subprocess.CalledProcessError as exc:

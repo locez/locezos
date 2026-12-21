@@ -37,12 +37,12 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertNotIn("Powered by LocezOS", motd)
 
     def test_render_motd_custom_alias(self) -> None:
-        with mock.patch.object(config, "PROG", "irortos"), mock.patch.object(config, "BRAND", "irortos"):
+        with mock.patch.object(config, "PROG", "myos"), mock.patch.object(config, "BRAND", "myos"):
             motd = init_host.render_motd("vps01", "x86_64", "vps")
         lines = motd.splitlines()
         self.assertEqual(len(lines), 4)
         self.assertEqual(len({len(line) for line in lines}), 1)
-        self.assertIn("irortos · vps01 (x86_64)", motd)
+        self.assertIn("myos · vps01 (x86_64)", motd)
         self.assertIn("Powered by LocezOS", motd)
         self.assertIn("uptime stay long", motd)
 
@@ -86,13 +86,13 @@ class TestDeployHelpers(unittest.TestCase):
 
 
 class TestInitHost(unittest.TestCase):
-    def _run_init(self, repo: Path, argv: list[str], *, fleet: Path | None = None) -> None:
+    def _run_init(self, repo: Path, argv: list[str], *, garden: Path | None = None) -> None:
         parser = cli.build_parser()
         args = parser.parse_args(["init", *argv])
         buf = io.StringIO()
         with (
             mock.patch.object(config, "REPO_ROOT", repo),
-            mock.patch.object(config, "FLEET_ROOT", fleet or repo),
+            mock.patch.object(config, "GARDEN_ROOT", garden or repo),
             mock.patch.object(system, "detect_cpu_flags", return_value='CPU_FLAGS_X86="aes avx2"'),
             mock.patch.object(system, "detect_x86_64_v3", return_value=True),
             mock.patch("os.cpu_count", return_value=4),
@@ -142,52 +142,52 @@ class TestInitHost(unittest.TestCase):
             self.assertIn('COMMON_FLAGS="-mcpu=native -O2 -pipe"', (repo / "hosts" / "armbox" / "make.conf").read_text())
             self.assertIn("gentoo:default/linux/arm64/23.0/systemd", (repo / "profiles" / "hosts" / "armbox" / "parent").read_text())
 
-    def test_init_in_split_fleet_uses_cross_repo_mixins(self) -> None:
+    def test_init_in_split_garden_uses_cross_repo_mixins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             framework = _make_temp_repo(base / "locezos")
-            fleet = _make_temp_repo(base / "locezos-blooms", repo_name="locezos-blooms", with_mixins=False)
-            self._run_init(framework, ["edgevps", "--preset", "vps", "--arch", "amd64"], fleet=fleet)
+            garden = _make_temp_repo(base / "locezos-blooms", repo_name="locezos-blooms", with_mixins=False)
+            self._run_init(framework, ["edgevps", "--preset", "vps", "--arch", "amd64"], garden=garden)
 
-            parent_text = (fleet / "profiles" / "hosts" / "edgevps" / "parent").read_text()
+            parent_text = (garden / "profiles" / "hosts" / "edgevps" / "parent").read_text()
             self.assertIn("locezos:mixins/binpkg", parent_text)
             self.assertIn("locezos:mixins/hardening", parent_text)
             self.assertNotIn("../../mixins/", parent_text)
-            self.assertTrue((fleet / "hosts" / "edgevps" / "make.conf").is_file())
+            self.assertTrue((garden / "hosts" / "edgevps" / "make.conf").is_file())
             self.assertFalse((framework / "hosts" / "edgevps").exists())
 
-    def test_seed_and_custom_fleet_mixins(self) -> None:
+    def test_seed_and_custom_garden_mixins(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             framework = _make_temp_repo(base / "locezos")
-            fleet_dir = base / "irortos-blooms"
-            cfg_file = base / "fleet.cfg"
+            garden_dir = base / "myos-blooms"
+            cfg_file = base / "garden.cfg"
 
             parser = cli.build_parser()
-            seed_args = parser.parse_args(["seed", str(fleet_dir)])
+            seed_args = parser.parse_args(["seed", str(garden_dir)])
             buf = io.StringIO()
             with (
                 mock.patch.object(config, "REPO_ROOT", framework),
-                mock.patch.object(config, "PROG", "irortos"),
-                mock.patch.object(config, "BRAND", "irortos"),
-                mock.patch.object(config, "FLEET_CONFIG_PATHS", (cfg_file,)),
+                mock.patch.object(config, "PROG", "myos"),
+                mock.patch.object(config, "BRAND", "myos"),
+                mock.patch.object(config, "GARDEN_CONFIG_PATHS", (cfg_file,)),
                 contextlib.redirect_stdout(buf),
                 contextlib.redirect_stderr(buf),
             ):
                 init_host.cmd_seed(seed_args)
 
-            # Verify seeded fleet structure & auto-link
-            self.assertEqual((fleet_dir / "profiles" / "repo_name").read_text().strip(), "irortos-blooms")
-            self.assertIn("masters = gentoo locezos", (fleet_dir / "metadata" / "layout.conf").read_text())
-            self.assertIn("[irortos-blooms]", (fleet_dir / "hosts" / "common" / "repos.conf" / "irortos-blooms.conf").read_text())
-            self.assertIn("irortos --fleet", (fleet_dir / "Makefile").read_text())
-            self.assertEqual(cfg_file.read_text().strip(), str(fleet_dir.resolve()))
-            self.assertTrue((fleet_dir / ".git").is_dir())
+            # Verify seeded garden structure & auto-link
+            self.assertEqual((garden_dir / "profiles" / "repo_name").read_text().strip(), "myos-blooms")
+            self.assertIn("masters = gentoo locezos", (garden_dir / "metadata" / "layout.conf").read_text())
+            self.assertIn("[myos-blooms]", (garden_dir / "hosts" / "common" / "repos.conf" / "myos-blooms.conf").read_text())
+            self.assertIn("myos --garden", (garden_dir / "Makefile").read_text())
+            self.assertEqual(cfg_file.read_text().strip(), str(garden_dir.resolve()))
+            self.assertTrue((garden_dir / ".git").is_dir())
 
             # Refuse overwrite without --force, reject reserved repo name 'locezos'
             with (
                 mock.patch.object(config, "REPO_ROOT", framework),
-                mock.patch.object(config, "FLEET_CONFIG_PATHS", (cfg_file,)),
+                mock.patch.object(config, "GARDEN_CONFIG_PATHS", (cfg_file,)),
                 contextlib.redirect_stdout(buf),
                 contextlib.redirect_stderr(buf),
             ):
@@ -197,15 +197,15 @@ class TestInitHost(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     init_host.cmd_seed(bad_args)
 
-            # Define custom fleet mixin ('homelab') and override an upstream mixin ('tools')
-            (fleet_dir / "profiles" / "mixins" / "homelab").mkdir()
-            (fleet_dir / "profiles" / "mixins" / "tools").mkdir()
+            # Define custom garden mixin ('homelab') and override an upstream mixin ('tools')
+            (garden_dir / "profiles" / "mixins" / "homelab").mkdir()
+            (garden_dir / "profiles" / "mixins" / "tools").mkdir()
             self._run_init(
                 framework,
                 ["myvps", "--mixins", "binpkg,base,tools,homelab", "--arch", "amd64"],
-                fleet=fleet_dir,
+                garden=garden_dir,
             )
-            parent_lines = (fleet_dir / "profiles" / "hosts" / "myvps" / "parent").read_text().splitlines()
+            parent_lines = (garden_dir / "profiles" / "hosts" / "myvps" / "parent").read_text().splitlines()
             self.assertIn("locezos:mixins/binpkg", parent_lines)
             self.assertIn("locezos:mixins/base", parent_lines)
             self.assertIn("../../mixins/tools", parent_lines)
@@ -213,49 +213,49 @@ class TestInitHost(unittest.TestCase):
             self.assertNotIn("locezos:mixins/tools", parent_lines)
 
 
-class TestFleetResolution(unittest.TestCase):
-    def test_resolve_fleet_priority_and_repos(self) -> None:
+class TestGardenResolution(unittest.TestCase):
+    def test_resolve_garden_priority_and_repos(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             framework = _make_temp_repo(base / "locezos")
-            fleet = _make_temp_repo(base / "locezos-blooms", repo_name="locezos-blooms", with_mixins=False)
-            other = _make_temp_repo(base / "other-fleet", repo_name="other-fleet", with_mixins=False)
-            cfg_file = base / "fleet.cfg"
-            cfg_file.write_text(f"# personal fleet\n{fleet}\n", encoding="utf-8")
+            garden = _make_temp_repo(base / "locezos-blooms", repo_name="locezos-blooms", with_mixins=False)
+            other = _make_temp_repo(base / "other-garden", repo_name="other-garden", with_mixins=False)
+            cfg_file = base / "garden.cfg"
+            cfg_file.write_text(f"# personal garden\n{garden}\n", encoding="utf-8")
 
             with (
                 mock.patch.object(config, "REPO_ROOT", framework),
-                mock.patch.object(config, "FLEET_CONFIG_PATHS", (cfg_file,)),
+                mock.patch.object(config, "GARDEN_CONFIG_PATHS", (cfg_file,)),
                 mock.patch.dict("os.environ", {}, clear=False),
             ):
                 # 1. Explicit flag wins over everything
-                self.assertEqual(config.resolve_fleet_root(other), other.resolve())
+                self.assertEqual(config.resolve_garden_root(other), other.resolve())
 
-                # 2. LOCEZOS_FLEET env var wins over cwd/config
-                with mock.patch.dict("os.environ", {"LOCEZOS_FLEET": str(other)}):
-                    self.assertEqual(config.resolve_fleet_root(), other.resolve())
+                # 2. LOCEZOS_GARDEN env var wins over cwd/config
+                with mock.patch.dict("os.environ", {"LOCEZOS_GARDEN": str(other)}):
+                    self.assertEqual(config.resolve_garden_root(), other.resolve())
 
                 # 3. Config file is used when cwd is framework repo
                 with mock.patch("pathlib.Path.cwd", return_value=framework):
-                    self.assertEqual(config.resolve_fleet_root(), fleet.resolve())
+                    self.assertEqual(config.resolve_garden_root(), garden.resolve())
 
-                # 4. Cwd inside another fleet dir wins over config file
+                # 4. Cwd inside another garden dir wins over config file
                 with mock.patch("pathlib.Path.cwd", return_value=other / "hosts"):
-                    self.assertEqual(config.resolve_fleet_root(), other.resolve())
+                    self.assertEqual(config.resolve_garden_root(), other.resolve())
 
-                # 5. Split fleet metadata & managed repos
-                with mock.patch.object(config, "FLEET_ROOT", fleet):
-                    self.assertTrue(config.is_split_fleet())
-                    self.assertEqual(config.fleet_repo_name(), "locezos-blooms")
-                    self.assertEqual(config.fleet_repo_dst(), Path("/var/db/repos/locezos-blooms"))
+                # 5. Split garden metadata & managed repos
+                with mock.patch.object(config, "GARDEN_ROOT", garden):
+                    self.assertTrue(config.is_split_garden())
+                    self.assertEqual(config.garden_repo_name(), "locezos-blooms")
+                    self.assertEqual(config.garden_repo_dst(), Path("/var/db/repos/locezos-blooms"))
                     self.assertEqual([r[0] for r in portage.managed_repos()], ["locezos", "locezos-blooms"])
-                    self.assertEqual(config.rel_display(fleet / "hosts" / "gentoo"), "hosts/gentoo")
+                    self.assertEqual(config.rel_display(garden / "hosts" / "gentoo"), "hosts/gentoo")
                     self.assertEqual(config.rel_display(framework / "hosts" / "common"), "hosts/common")
 
                 # 6. Fallback to framework repo when no config exists
                 cfg_file.unlink()
                 with mock.patch("pathlib.Path.cwd", return_value=base):
-                    self.assertEqual(config.resolve_fleet_root(), framework)
+                    self.assertEqual(config.resolve_garden_root(), framework)
 
 
 class TestKernelInspect(unittest.TestCase):
@@ -323,20 +323,20 @@ class TestSystemAndCli(unittest.TestCase):
             self.assertEqual(etc_map[Path("foo/shared.conf")], host / "etc" / "foo" / "shared.conf")
             self.assertEqual(etc_map[Path("foo/only-common.conf")], common / "etc" / "foo" / "only-common.conf")
 
-            # 3-layer precedence: host > fleet_common > framework_common
-            fleet_common = base / "fleet_common"
-            (fleet_common / "etc" / "foo").mkdir(parents=True)
-            (fleet_common / "etc" / "foo" / "only-common.conf").write_text("fc\n", encoding="utf-8")
-            etc_map3 = system.collect_etc_map([common, fleet_common], host)
-            self.assertEqual(etc_map3[Path("foo/only-common.conf")], fleet_common / "etc" / "foo" / "only-common.conf")
+            # 3-layer precedence: host > garden_common > framework_common
+            garden_common = base / "garden_common"
+            (garden_common / "etc" / "foo").mkdir(parents=True)
+            (garden_common / "etc" / "foo" / "only-common.conf").write_text("gc\n", encoding="utf-8")
+            etc_map3 = system.collect_etc_map([common, garden_common], host)
+            self.assertEqual(etc_map3[Path("foo/only-common.conf")], garden_common / "etc" / "foo" / "only-common.conf")
             self.assertEqual(etc_map3[Path("foo/shared.conf")], host / "etc" / "foo" / "shared.conf")
 
-            # repos_conf_srcs priority: host > fleet_common > framework_common
-            for d in (common, fleet_common, host):
+            # repos_conf_srcs priority: host > garden_common > framework_common
+            for d in (common, garden_common, host):
                 (d / "repos.conf").mkdir(parents=True)
             self.assertEqual(
-                portage.repos_conf_srcs([common, fleet_common], host),
-                [f"{host / 'repos.conf'}/", f"{fleet_common / 'repos.conf'}/", f"{common / 'repos.conf'}/"],
+                portage.repos_conf_srcs([common, garden_common], host),
+                [f"{host / 'repos.conf'}/", f"{garden_common / 'repos.conf'}/", f"{common / 'repos.conf'}/"],
             )
 
     def test_detect_cpu_flags_strips_atom_prefix(self) -> None:

@@ -22,24 +22,24 @@ def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool
 
 def common_dirs() -> list[Path]:
     dirs = [config.REPO_ROOT / "hosts" / "common"]
-    if config.is_split_fleet():
-        fleet_common = config.FLEET_ROOT / "hosts" / "common"
-        if fleet_common.is_dir():
-            dirs.append(fleet_common)
+    if config.is_split_garden():
+        garden_common = config.GARDEN_ROOT / "hosts" / "common"
+        if garden_common.is_dir():
+            dirs.append(garden_common)
     return dirs
 
 
 def host_paths(host: str) -> tuple[list[Path], Path, Path]:
     commons = common_dirs()
-    hosts_base = config.FLEET_ROOT / "hosts"
+    hosts_base = config.GARDEN_ROOT / "hosts"
     host_dir = hosts_base / host
-    prof_dir = config.FLEET_ROOT / "profiles" / "hosts" / host
+    prof_dir = config.GARDEN_ROOT / "profiles" / "hosts" / host
     if not host_dir.is_dir():
         available = sorted(
             p.name for p in hosts_base.iterdir()
             if p.is_dir() and p.name != "common"
         ) if hosts_base.is_dir() else []
-        hint = f"available: {', '.join(available)}" if available else f"no hosts in {config.FLEET_ROOT} — pass --fleet <repo> or run '{config.PROG} init'"
+        hint = f"available: {', '.join(available)}" if available else f"no hosts in {config.GARDEN_ROOT} — pass --garden <repo> or run '{config.PROG} init'"
         ui.die(f"unknown host '{host}' ({hint})")
     if not prof_dir.is_dir():
         ui.die(f"missing profile directory: {prof_dir}")
@@ -58,7 +58,7 @@ def read_entries(path: Path) -> list[str]:
 
 
 def collect_etc_map(commons: list[Path], host_dir: Path) -> dict[Path, Path]:
-    """Return {relative_etc_path: source_path}, with host overriding fleet/framework common."""
+    """Return {relative_etc_path: source_path}, with host overriding garden/framework common."""
     result: dict[Path, Path] = {}
     for base in [*(c / "etc" for c in commons), host_dir / "etc"]:
         if not base.is_dir():
