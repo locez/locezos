@@ -24,29 +24,40 @@ def rsync_preview(args: list[str]) -> list[str]:
     return [line for line in cp.stdout.splitlines() if line.strip()]
 
 
-def repos_conf_srcs(common: Path, host_dir: Path) -> list[str]:
+def managed_repos() -> list[tuple[str, Path, Path]]:
+    repos = [(config.REPO_DST.name, config.REPO_ROOT, config.REPO_DST)]
+    if config.is_split_fleet():
+        repos.append((config.fleet_repo_name(), config.FLEET_ROOT, config.fleet_repo_dst()))
+    return repos
+
+
+def repos_conf_srcs(commons: list[Path], host_dir: Path) -> list[str]:
+    """Return rsync source dirs in highest-to-lowest priority (host > fleet common > framework common)."""
     srcs: list[str] = []
-    if (host_dir / "repos.conf").is_dir():
-        srcs.append(f"{host_dir / 'repos.conf'}/")
-    srcs.append(f"{common / 'repos.conf'}/")
+    for base in (host_dir, *reversed(commons)):
+        rc = base / "repos.conf"
+        if rc.is_dir():
+            srcs.append(f"{rc}/")
     return srcs
 
 
-def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
+def portage_drift(host: str, commons: list[Path], host_dir: Path) -> list[str]:
     changes: list[str] = []
 
-    if not config.REPO_DST.is_dir():
-        changes.append(f"[NEW]    {config.REPO_DST}/ (profile repository)")
-    else:
-        for line in rsync_preview(["--delete", str(config.REPO_ROOT / "metadata"), str(config.REPO_ROOT / "profiles"), f"{config.REPO_DST}/"]):
-            changes.append(f"repo:    {line}")
+    for label, repo_src, repo_dst in managed_repos():
+        if not repo_dst.is_dir():
+            changes.append(f"[NEW]    {repo_dst}/ (profile repository)")
+        else:
+            for line in rsync_preview(["--delete", str(repo_src / "metadata"), str(repo_src / "profiles"), f"{repo_dst}/"]):
+                changes.append(f"{label}: {line}")
 
-    want_profile = f"../../{config.REPO_DST.relative_to('/')}/profiles/hosts/{host}"
+    prof_repo_dst = config.fleet_repo_dst()
+    want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{host}"
     cur_profile = os.readlink(config.PORTAGE_DST / "make.profile") if (config.PORTAGE_DST / "make.profile").is_symlink() else "none"
     if cur_profile != want_profile:
         changes.append(f"profile: {cur_profile} -> {want_profile}")
 
-    for line in rsync_preview(["--delete", *repos_conf_srcs(common, host_dir), f"{config.PORTAGE_DST / 'repos.conf'}/"]):
+    for line in rsync_preview(["--delete", *repos_conf_srcs(commons, host_dir), f"{config.PORTAGE_DST / 'repos.conf'}/"]):
         changes.append(f"repos:   {line}")
 
     for fn in config.PORTAGE_FILES:
@@ -71,9 +82,9 @@ def portage_drift(host: str, common: Path, host_dir: Path) -> list[str]:
     return changes
 
 
-def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> bool:
+def apply_portage(host: str, commons: list[Path], host_dir: Path, dry_run: bool) -> bool:
     ui.heading(f"Portage ({'preview, ' if dry_run else ''}host={host})")
-    changes = portage_drift(host, common, host_dir)
+    changes = portage_drift(host, commons, host_dir)
     if not changes:
         ui.ok("Portage profile & /etc/portage are already in bloom")
         return False
@@ -82,19 +93,21 @@ def apply_portage(host: str, common: Path, host_dir: Path, dry_run: bool) -> boo
             ui.warn(ch)
         return True
 
-    system.run(["mkdir", "-p", str(config.REPO_DST)], sudo=True)
-    system.run([
-        "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
-        str(config.REPO_ROOT / "metadata"), str(config.REPO_ROOT / "profiles"), f"{config.REPO_DST}/",
-    ], sudo=True)
+    for _, repo_src, repo_dst in managed_repos():
+        system.run(["mkdir", "-p", str(repo_dst)], sudo=True)
+        system.run([
+            "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
+            str(repo_src / "metadata"), str(repo_src / "profiles"), f"{repo_dst}/",
+        ], sudo=True)
 
     system.run(["mkdir", "-p", str(config.PORTAGE_DST / "repos.conf")], sudo=True)
     system.run([
         "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
-        *repos_conf_srcs(common, host_dir), f"{config.PORTAGE_DST / 'repos.conf'}/",
+        *repos_conf_srcs(commons, host_dir), f"{config.PORTAGE_DST / 'repos.conf'}/",
     ], sudo=True)
 
-    want_profile = f"../../{config.REPO_DST.relative_to('/')}/profiles/hosts/{host}"
+    prof_repo_dst = config.fleet_repo_dst()
+    want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{host}"
     system.run(["ln", "-sfn", want_profile, str(config.PORTAGE_DST / "make.profile")], sudo=True)
 
     for fn in config.PORTAGE_FILES:

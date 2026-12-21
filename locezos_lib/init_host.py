@@ -110,8 +110,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     if name == "common" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
         ui.die(f"invalid host name '{name}'")
 
-    host_dir = config.REPO_ROOT / "hosts" / name
-    prof_dir = config.REPO_ROOT / "profiles" / "hosts" / name
+    host_dir = config.FLEET_ROOT / "hosts" / name
+    prof_dir = config.FLEET_ROOT / "profiles" / "hosts" / name
     if (host_dir.exists() or prof_dir.exists()) and not args.force:
         ui.die(f"host '{name}' already exists (pass --force to overwrite)")
 
@@ -166,7 +166,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     host_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. profiles/hosts/<name>/
-    parent_lines = [base_profile, *[f"../../mixins/{m}" for m in mixins]]
+    mixin_prefix = f"{config.REPO_DST.name}:mixins/" if config.is_split_fleet() else "../../mixins/"
+    parent_lines = [base_profile, *[f"{mixin_prefix}{m}" for m in mixins]]
     (prof_dir / "parent").write_text("\n".join(parent_lines) + "\n", encoding="utf-8")
 
     md_lines = [f"# Hardware & host-specific defaults for {name} ({arch_label})"]
@@ -184,7 +185,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         encoding="utf-8",
     )
 
-    desc_path = config.REPO_ROOT / "profiles" / "profiles.desc"
+    desc_path = config.FLEET_ROOT / "profiles" / "profiles.desc"
     desc_text = desc_path.read_text(encoding="utf-8") if desc_path.is_file() else ""
     if f"hosts/{name}" not in desc_text:
         sep = "" if (not desc_text or desc_text.endswith("\n")) else "\n"
@@ -244,14 +245,14 @@ def cmd_init(args: argparse.Namespace) -> None:
     motd_path.parent.mkdir(parents=True, exist_ok=True)
     motd_path.write_text(render_motd(name, arch_label, args.preset), encoding="utf-8")
 
-    ui.ok(f"Created profile: {prof_dir.relative_to(config.REPO_ROOT)} ({base_profile})")
+    ui.ok(f"Created profile: {config.rel_display(prof_dir)} ({base_profile})")
     ui.ok(f"Selected mixins: {', '.join(mixins)}")
-    ui.ok(f"Created host dir: {host_dir.relative_to(config.REPO_ROOT)}")
+    ui.ok(f"Created host dir: {config.rel_display(host_dir)}")
     if use_binpkg:
         ui.ok(f"Enabled Gentoo binpkg: {binpkg_variant} ({args.binhost})")
     if "hardening" in mixins:
         ui.ok(f"Scaffolded VPS hardening: sshd (pubkey-only, port {args.ssh_port}) + nftables + fail2ban")
     print()
     flag = "" if name == socket.gethostname() else f" --host {name}"
-    ui.info(f"Next: review {host_dir.relative_to(config.REPO_ROOT)} & {prof_dir.relative_to(config.REPO_ROOT)}, then run:")
+    ui.info(f"Next: review {config.rel_display(host_dir)} & {config.rel_display(prof_dir)}, then run:")
     print(ui.paint("sakura", f"  {config.PROG}{flag} bloom && {config.PROG}{flag} weave --sync && {config.PROG}{flag} bloom services"))

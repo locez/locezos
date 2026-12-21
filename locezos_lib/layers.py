@@ -9,9 +9,9 @@ from pathlib import Path
 from . import config, system, ui
 
 
-def etc_drift(common: Path, host_dir: Path) -> list[tuple[str, Path, Path, int]]:
+def etc_drift(commons: list[Path], host_dir: Path) -> list[tuple[str, Path, Path, int]]:
     diffs: list[tuple[str, Path, Path, int]] = []
-    for rel, src in system.collect_etc_map(common, host_dir).items():
+    for rel, src in system.collect_etc_map(commons, host_dir).items():
         dst = Path("/etc") / rel
         want = system.desired_mode(src)
         if not dst.is_file():
@@ -21,15 +21,15 @@ def etc_drift(common: Path, host_dir: Path) -> list[tuple[str, Path, Path, int]]
     return diffs
 
 
-def apply_etc(host: str, common: Path, host_dir: Path, dry_run: bool) -> bool:
+def apply_etc(host: str, commons: list[Path], host_dir: Path, dry_run: bool) -> bool:
     ui.heading(f"/etc whitelisted configs ({'preview, ' if dry_run else ''}host={host})")
-    diffs = etc_drift(common, host_dir)
+    diffs = etc_drift(commons, host_dir)
     if not diffs:
         ui.ok("All managed /etc files are already in bloom")
         return False
 
     for action, dst, src, mode in diffs:
-        rel_src = src.relative_to(config.REPO_ROOT)
+        rel_src = config.rel_display(src)
         if dry_run:
             ui.warn(f"[{action}] {dst} ({mode:o}) <- {rel_src}")
         else:
@@ -171,7 +171,7 @@ def apply_kernel(host: str, host_dir: Path, *, dry_run: bool, explicit: bool) ->
         ui.info(f"No kernel config tracked for host={host}")
         return False
 
-    rel_repo = repo_cfg.relative_to(config.REPO_ROOT)
+    rel_repo = config.rel_display(repo_cfg)
     if explicit and not config.KERNEL_LINK.is_dir():
         ui.warn(f"{config.KERNEL_LINK} not found; cannot deploy {rel_repo}")
         return False

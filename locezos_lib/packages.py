@@ -104,7 +104,7 @@ def cmd_gather(args: argparse.Namespace) -> None:
         ui.die("--running only applies when gathering kernel config")
 
     if args.scope in ("all", "portage"):
-        ui.heading(f"Gathering autounmask fragments -> {host_dir.relative_to(config.REPO_ROOT)}")
+        ui.heading(f"Gathering autounmask fragments -> {config.rel_display(host_dir)}")
         for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
             src = config.PORTAGE_DST / rel
             dst = host_dir / rel
@@ -114,7 +114,7 @@ def cmd_gather(args: argparse.Namespace) -> None:
 
     repo_cfg = layers.kernel_config_path(host_dir)
     if args.scope == "kernel" or args.running or (args.scope == "all" and repo_cfg.is_file()):
-        rel_repo = repo_cfg.relative_to(config.REPO_ROOT)
+        rel_repo = config.rel_display(repo_cfg)
         ui.heading(f"Gathering kernel .config -> {rel_repo}")
         live_text, live_src = layers.read_live_kernel_config(prefer_running=args.running)
         if live_text is None:
@@ -129,7 +129,8 @@ def cmd_gather(args: argparse.Namespace) -> None:
             repo_cfg.write_text(live_text, encoding="utf-8")
             ui.ok(f"Gathered {rel_repo} <- {live_src}")
 
-    system.run(["git", "-C", str(config.REPO_ROOT), "status", "-s"])
+    if (config.FLEET_ROOT / ".git").exists():
+        system.run(["git", "-C", str(config.FLEET_ROOT), "status", "-s"])
 
 
 def cmd_crossdev(args: argparse.Namespace) -> None:

@@ -1,7 +1,0 @@
-# Avoid pulling legacy xf86-video-ati (keep radeonsi for mesa only)
-x11-base/xorg-drivers -video_cards_radeonsi
-
-# Kernel & Boot
-sys-apps/systemd boot
-sys-kernel/installkernel dracut systemd-boot
-sys-kernel/xanmod-sources zfs

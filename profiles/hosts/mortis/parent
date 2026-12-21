@@ -1,3 +1,0 @@
-gentoo:default/linux/arm64/23.0/systemd
-../../mixins/base
-../../mixins/containers

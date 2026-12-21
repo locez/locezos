@@ -1,6 +1,0 @@
-#
-# This file is parsed by pam_env module
-#
-# Syntax: simple "KEY=VAL" pairs on separate lines
-#
-KUBECONFIG="/var/lib/k0s/pki/admin.conf"

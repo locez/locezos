@@ -1,4 +1,0 @@
-# Declared eselect defaults for host 'gentoo'
-# Format: <module> <target>
-# Checked via `make check-eselect`, applied via `make apply-eselect`
-pinentry pinentry-qt6

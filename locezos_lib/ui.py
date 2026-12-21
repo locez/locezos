@@ -95,4 +95,4 @@ def show_unified_diff(src: Path, dst: Path) -> None:
     else:
         dst_lines = []
         fromfile = f"{dst} (missing)"
-    print_unified_diff(dst_lines, src_lines, fromfile, str(src.relative_to(config.REPO_ROOT)))
+    print_unified_diff(dst_lines, src_lines, fromfile, config.rel_display(src))

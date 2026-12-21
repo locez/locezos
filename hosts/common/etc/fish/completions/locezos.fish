@@ -3,21 +3,50 @@
 # Erase stale completions so hot-reloading in an existing shell never leaks old subcommands
 complete -c locezos -e
 
-function __locezos_hosts
+function __locezos_fleet_dir
+    if set -q LOCEZOS_FLEET; and test -d "$LOCEZOS_FLEET"
+        echo "$LOCEZOS_FLEET"
+        return
+    end
     set -l cmd (commandline -opc)[1]
     set -l bin (command -v "$cmd" 2>/dev/null)
     if test -z "$bin"
         set bin (command -v locezos 2>/dev/null)
     end
+    set -l framework ""
     if test -n "$bin"
-        set -l repo (dirname (realpath "$bin"))
-        if test -d "$repo/hosts"
-            for d in "$repo/hosts"/*
-                if test -d "$d"
-                    set -l name (basename "$d")
-                    if test "$name" != common
-                        echo "$name"
-                    end
+        set framework (dirname (realpath "$bin"))
+    end
+    set -l dir (pwd -P)
+    while test -n "$dir" -a "$dir" != /
+        if test "$dir" != "$framework" -a -d "$dir/hosts" -a -f "$dir/profiles/repo_name"
+            echo "$dir"
+            return
+        end
+        set dir (dirname "$dir")
+    end
+    for cfg in "$HOME/.config/locezos/fleet" /etc/locezos/fleet
+        if test -f "$cfg"
+            set -l line (string trim -- (string match -v -r '^\s*(#|$)' < "$cfg" | head -n 1))
+            if test -n "$line" -a -d "$line"
+                echo "$line"
+                return
+            end
+        end
+    end
+    if test -n "$framework"
+        echo "$framework"
+    end
+end
+
+function __locezos_hosts
+    set -l repo (__locezos_fleet_dir)
+    if test -n "$repo" -a -d "$repo/hosts"
+        for d in "$repo/hosts"/*
+            if test -d "$d"
+                set -l name (basename "$d")
+                if test "$name" != common
+                    echo "$name"
                 end
             end
         end
@@ -31,6 +60,7 @@ complete -c locezos -f
 
 # Global options
 complete -c locezos -s H -l host -x -a "(__locezos_hosts)" -d "Target host name"
+complete -c locezos -s F -l fleet -r -d "Host fleet repository path"
 complete -c locezos -s h -l help -d "Show help message"
 
 # Subcommands
@@ -87,7 +117,8 @@ complete -c locezos -n "__fish_seen_subcommand_from deploy" -l mixins -x -d "Com
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l binhost -x -a "official ustc tuna" -d "Gentoo binpkg & reinstall mirror (default: official)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l ssh-port -x -d "SSH port (default: 22)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l ssh-key -r -d "SSH public key or .pub file for reinstall"
-complete -c locezos -n "__fish_seen_subcommand_from deploy" -l repo-url -x -d "Git HTTPS URL to clone on remote"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l repo-url -x -d "Git HTTPS URL for LocezOS framework on remote"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l fleet-url -x -d "Git HTTPS URL for fleet host config repo on remote"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l no-binpkg -d "Compile from source instead of Gentoo binpkg"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l reinstall -d "Force full wipe & Gentoo reinstall via bin456789/reinstall"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l skip-weave -d "Stop after blooming configs without running weave"

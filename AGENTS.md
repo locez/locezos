@@ -1,6 +1,6 @@
 # AGENTS.md — LocezOS Declarative Gentoo Playbook
 
-This repository (`locez/locezos`, **public**) declaratively manages multi-host Gentoo systems (`gentoo` x86_64 desktop, `mortis` aarch64 server) using native Portage Profile Mixins and the zero-dependency Python 3 CLI (`./locezos` + `locezos_lib/`).
+This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo distro engine: reusable Portage Profile Mixins (`profiles/mixins/`), shared defaults (`hosts/common/`), and the zero-dependency Python 3 CLI (`./locezos` + `locezos_lib/`). Personal host definitions live in a separate fleet repository (e.g. [`locez/locezos-blooms`](https://github.com/locez/locezos-blooms), bound via `~/.config/locezos/fleet`, `LOCEZOS_FLEET`, or `--fleet <path>`), while single-repo mode (`locezos init` directly inside `locezos`) remains supported out of the box.
 
 ## Public Repository Privacy Rule
 - **NEVER** commit secrets, credentials, private keys, tokens, LAN IPs, MAC addresses, or disk UUIDs.
@@ -10,12 +10,11 @@ This repository (`locez/locezos`, **public**) declaratively manages multi-host G
 - **`profiles/mixins/<domain>/`**: Reusable cross-architecture feature modules (`binpkg`, `hardening`, `base`, `tools`, `gentoo-dev`, `dev`, `ai`, `containers`, `embedded`, `desktop-plasma`, `input`, `im`, `media`, `streaming`, `gaming`).
   - `packages`: Atoms without `*` populate `@profile` (automatically included in `@world`).
   - `package.use` / `package.accept_keywords` / `make.defaults`: Scoped to that domain.
-- **`profiles/hosts/<host>/`**: Host profile entrypoints (`parent` composes Gentoo base profile + mixins; hardware `make.defaults`; host-only `packages` / `package.use` / `package.mask`).
-  - Exclude an inherited mixin package on a specific host with `-cat/pkg` in `profiles/hosts/<host>/packages`.
-- **`hosts/{common,<host>}/`**:
-  - Thin `/etc/portage/` overrides (`make.conf`, `repos.conf/`, optional `binrepos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`).
-  - Whitelisted `/etc/` files under `etc/` (preserve `+x` bit for executables like `gnupg/pinentry-auto`).
-  - `services` / `user-services` (prefix with `-` to disable conflicting units), `eselect`, `crossdev.targets`, and optional tracked `kernel/config` (`gentoo` only; `mortis` does not use a Gentoo kernel).
+- **`profiles/hosts/<host>/` & `hosts/<host>/`** (in your fleet repository, e.g. `~/locezos-blooms`, or locally in single-repo mode):
+  - Host profile entrypoints (`parent` composes Gentoo base profile + `locezos:mixins/<domain>` cross-repo, or `../../mixins/<domain>` in single-repo mode; hardware `make.defaults`; host-only `packages` / `package.use` / `package.mask`; exclude inherited packages via `-cat/pkg`).
+  - Thin `/etc/portage/` overrides (`make.conf`, `repos.conf/`, optional `binrepos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`), whitelisted `/etc/` files under `etc/` (preserve `+x` bit), `services` / `user-services` (prefix with `-` to disable), `eselect`, `crossdev.targets`, and optional tracked `kernel/config`.
+- **`hosts/common/`** (in `locezos`; optionally extended/overridden by `<fleet>/hosts/common/`):
+  - Shared `repos.conf/` and whitelisted `/etc/` files (`gnupg/pinentry-auto`, `fish/completions/locezos.fish`, locale defaults).
 
 ## Portage Profile Syntax Constraints (Important)
 - Profile `package.use` and `package.accept_keywords` do **NOT** allow `*/*` wildcards or `USE_EXPAND:` colon syntax.

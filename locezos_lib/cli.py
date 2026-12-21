@@ -34,6 +34,11 @@ def cmd_card(args: argparse.Namespace) -> None:
 
     cur_prof = os.readlink(config.PORTAGE_DST / "make.profile") if (config.PORTAGE_DST / "make.profile").is_symlink() else "unset"
     prof_label = cur_prof.split("profiles/", 1)[-1] if "profiles/" in cur_prof else cur_prof
+    prof_repo = (
+        cur_prof.split("/repos/", 1)[1].split("/profiles/", 1)[0]
+        if "/repos/" in cur_prof and "/profiles/" in cur_prof
+        else config.fleet_repo_dst().name
+    )
 
     art = [
         "      ✧    ✿    ✧  ",
@@ -88,7 +93,7 @@ def cmd_card(args: argparse.Namespace) -> None:
         ui.paint("sakura", f"✿ {config.BRAND}") + ui.paint("mist", " · ") + ui.paint("star", args.host) + powered,
         ui.paint("petal", "─" * 48),
         f"{ui.paint('sakura', 'Kernel  ')} {kernel_val}",
-        f"{ui.paint('sakura', 'Profile ')} {config.REPO_DST.name}:{prof_label}",
+        f"{ui.paint('sakura', 'Profile ')} {prof_repo}:{prof_label}",
         f"{ui.paint('sakura', 'Packages')} {pkg_val}",
         f"{ui.paint('sakura', 'Services')} {svc_val}",
         f"{ui.paint('sakura', 'eselect ')} {es_val}",
@@ -129,7 +134,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
             if args.scope == "kernel":
                 ui.info(f"No kernel config tracked for host={args.host}")
         elif state == "SEED":
-            ui.info(f"{config.KERNEL_DOTCONFIG} is missing; run '{config.PROG} bloom kernel' to seed from {repo_cfg.relative_to(config.REPO_ROOT)}")
+            ui.info(f"{config.KERNEL_DOTCONFIG} is missing; run '{config.PROG} bloom kernel' to seed from {config.rel_display(repo_cfg)}")
         elif state == "NO_LIVE":
             if args.scope == "kernel":
                 ui.info(f"Neither {config.KERNEL_DOTCONFIG} nor {config.PROC_CONFIG_GZ} found")
@@ -138,7 +143,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
                 live_text.splitlines(keepends=True),
                 repo_text.splitlines(keepends=True),
                 live_src,
-                str(repo_cfg.relative_to(config.REPO_ROOT)),
+                config.rel_display(repo_cfg),
             )
 
 
@@ -200,6 +205,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=socket.gethostname(),
         help="Target host name under hosts/ (default: current hostname)",
     )
+    p.add_argument(
+        "-F", "--fleet",
+        help="Host fleet repository path (default: $LOCEZOS_FLEET, cwd, ~/.config/locezos/fleet, or repo root)",
+    )
     sub = p.add_subparsers(dest="command", required=True)
 
     p_bloom = sub.add_parser("bloom", help="✦ Transform & reconcile declared layers (default: all)")
@@ -260,7 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("--ssh-port", type=int, default=22, help="SSH port (default: 22)")
     p_dep.add_argument("--ssh-key", help="SSH public key or .pub file for reinstall (default: ssh-agent / ~/.ssh/id_*.pub)")
     p_dep.add_argument("--reinstall", action="store_true", help="Force full disk wipe & Gentoo reinstall via bin456789/reinstall")
-    p_dep.add_argument("--repo-url", help="Git HTTPS URL to clone on remote (default: origin HTTPS URL)")
+    p_dep.add_argument("--repo-url", help="Git HTTPS URL for LocezOS framework on remote (default: origin HTTPS URL)")
+    p_dep.add_argument("--fleet-url", help="Git HTTPS URL for fleet host config repo on remote (default: active fleet origin)")
     p_dep.add_argument("--skip-weave", action="store_true", help="Stop after blooming configs without running weave")
     p_dep.add_argument("-y", "--yes", action="store_true", help="Non-interactive (skip reinstall & emerge prompts)")
     p_dep.add_argument("-n", "--dry-run", action="store_true", help="Probe remote and print deployment plan without making changes")
@@ -273,6 +283,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    fleet_path = config.resolve_fleet_root(args.fleet)
+    if args.fleet and not fleet_path.is_dir():
+        ui.die(f"fleet directory not found: {fleet_path}")
+    config.set_fleet_root(fleet_path)
     try:
         args.func(args)
     except subprocess.CalledProcessError as exc:

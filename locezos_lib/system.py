@@ -20,19 +20,30 @@ def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool
     return subprocess.run(full, check=check, text=True, capture_output=capture)
 
 
-def host_paths(host: str) -> tuple[Path, Path, Path]:
-    common = config.REPO_ROOT / "hosts" / "common"
-    host_dir = config.REPO_ROOT / "hosts" / host
-    prof_dir = config.REPO_ROOT / "profiles" / "hosts" / host
+def common_dirs() -> list[Path]:
+    dirs = [config.REPO_ROOT / "hosts" / "common"]
+    if config.is_split_fleet():
+        fleet_common = config.FLEET_ROOT / "hosts" / "common"
+        if fleet_common.is_dir():
+            dirs.append(fleet_common)
+    return dirs
+
+
+def host_paths(host: str) -> tuple[list[Path], Path, Path]:
+    commons = common_dirs()
+    hosts_base = config.FLEET_ROOT / "hosts"
+    host_dir = hosts_base / host
+    prof_dir = config.FLEET_ROOT / "profiles" / "hosts" / host
     if not host_dir.is_dir():
         available = sorted(
-            p.name for p in (config.REPO_ROOT / "hosts").iterdir()
+            p.name for p in hosts_base.iterdir()
             if p.is_dir() and p.name != "common"
-        )
-        ui.die(f"unknown host '{host}' (available: {', '.join(available)})")
+        ) if hosts_base.is_dir() else []
+        hint = f"available: {', '.join(available)}" if available else f"no hosts in {config.FLEET_ROOT} — pass --fleet <repo> or run '{config.PROG} init'"
+        ui.die(f"unknown host '{host}' ({hint})")
     if not prof_dir.is_dir():
         ui.die(f"missing profile directory: {prof_dir}")
-    return common, host_dir, prof_dir
+    return commons, host_dir, prof_dir
 
 
 def read_entries(path: Path) -> list[str]:
@@ -46,10 +57,10 @@ def read_entries(path: Path) -> list[str]:
     return entries
 
 
-def collect_etc_map(common: Path, host_dir: Path) -> dict[Path, Path]:
-    """Return {relative_etc_path: source_path}, with host overriding common."""
+def collect_etc_map(commons: list[Path], host_dir: Path) -> dict[Path, Path]:
+    """Return {relative_etc_path: source_path}, with host overriding fleet/framework common."""
     result: dict[Path, Path] = {}
-    for base in (common / "etc", host_dir / "etc"):
+    for base in [*(c / "etc" for c in commons), host_dir / "etc"]:
         if not base.is_dir():
             continue
         for src in sorted(base.rglob("*")):

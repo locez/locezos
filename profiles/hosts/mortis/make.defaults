@@ -1,3 +1,0 @@
-# Hardware (RK3588 Cortex-A76/A55)
-CPU_FLAGS_ARM="-* aes asimddp crc32 edsp neon sha1 sha2 v8 vfp vfp-d32 vfpv3 vfpv4"
-VIDEO_CARDS="lima"

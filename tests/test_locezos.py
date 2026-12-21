@@ -10,12 +10,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos_lib import cli, config, deploy, init_host, layers, system
+from locezos_lib import cli, config, deploy, init_host, layers, portage, system
 
 
-def _make_temp_repo(root: Path) -> Path:
-    for mixin in ("binpkg", "base", "tools", "hardening", "containers", "desktop-plasma"):
-        (root / "profiles" / "mixins" / mixin).mkdir(parents=True, exist_ok=True)
+def _make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool = True) -> Path:
+    if with_mixins:
+        for mixin in ("binpkg", "base", "tools", "hardening", "containers", "desktop-plasma"):
+            (root / "profiles" / "mixins" / mixin).mkdir(parents=True, exist_ok=True)
+    else:
+        (root / "profiles").mkdir(parents=True, exist_ok=True)
+    (root / "profiles" / "repo_name").write_text(f"{repo_name}\n", encoding="utf-8")
     (root / "profiles" / "profiles.desc").write_text("# arch profile status\n", encoding="utf-8")
     (root / "hosts" / "common" / "etc").mkdir(parents=True, exist_ok=True)
     return root
@@ -82,12 +86,13 @@ class TestDeployHelpers(unittest.TestCase):
 
 
 class TestInitHost(unittest.TestCase):
-    def _run_init(self, repo: Path, argv: list[str]) -> None:
+    def _run_init(self, repo: Path, argv: list[str], *, fleet: Path | None = None) -> None:
         parser = cli.build_parser()
         args = parser.parse_args(["init", *argv])
         buf = io.StringIO()
         with (
             mock.patch.object(config, "REPO_ROOT", repo),
+            mock.patch.object(config, "FLEET_ROOT", fleet or repo),
             mock.patch.object(system, "detect_cpu_flags", return_value='CPU_FLAGS_X86="aes avx2"'),
             mock.patch.object(system, "detect_x86_64_v3", return_value=True),
             mock.patch("os.cpu_count", return_value=4),
@@ -136,6 +141,65 @@ class TestInitHost(unittest.TestCase):
             self.assertFalse((repo / "hosts" / "armbox" / "binrepos.conf").exists())
             self.assertIn('COMMON_FLAGS="-mcpu=native -O2 -pipe"', (repo / "hosts" / "armbox" / "make.conf").read_text())
             self.assertIn("gentoo:default/linux/arm64/23.0/systemd", (repo / "profiles" / "hosts" / "armbox" / "parent").read_text())
+
+    def test_init_in_split_fleet_uses_cross_repo_mixins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            framework = _make_temp_repo(base / "locezos")
+            fleet = _make_temp_repo(base / "locezos-blooms", repo_name="locezos-blooms", with_mixins=False)
+            self._run_init(framework, ["edgevps", "--preset", "vps", "--arch", "amd64"], fleet=fleet)
+
+            parent_text = (fleet / "profiles" / "hosts" / "edgevps" / "parent").read_text()
+            self.assertIn("locezos:mixins/binpkg", parent_text)
+            self.assertIn("locezos:mixins/hardening", parent_text)
+            self.assertNotIn("../../mixins/", parent_text)
+            self.assertTrue((fleet / "hosts" / "edgevps" / "make.conf").is_file())
+            self.assertFalse((framework / "hosts" / "edgevps").exists())
+
+
+class TestFleetResolution(unittest.TestCase):
+    def test_resolve_fleet_priority_and_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            framework = _make_temp_repo(base / "locezos")
+            fleet = _make_temp_repo(base / "locezos-blooms", repo_name="locezos-blooms", with_mixins=False)
+            other = _make_temp_repo(base / "other-fleet", repo_name="other-fleet", with_mixins=False)
+            cfg_file = base / "fleet.cfg"
+            cfg_file.write_text(f"# personal fleet\n{fleet}\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(config, "REPO_ROOT", framework),
+                mock.patch.object(config, "FLEET_CONFIG_PATHS", (cfg_file,)),
+                mock.patch.dict("os.environ", {}, clear=False),
+            ):
+                # 1. Explicit flag wins over everything
+                self.assertEqual(config.resolve_fleet_root(other), other.resolve())
+
+                # 2. LOCEZOS_FLEET env var wins over cwd/config
+                with mock.patch.dict("os.environ", {"LOCEZOS_FLEET": str(other)}):
+                    self.assertEqual(config.resolve_fleet_root(), other.resolve())
+
+                # 3. Config file is used when cwd is framework repo
+                with mock.patch("pathlib.Path.cwd", return_value=framework):
+                    self.assertEqual(config.resolve_fleet_root(), fleet.resolve())
+
+                # 4. Cwd inside another fleet dir wins over config file
+                with mock.patch("pathlib.Path.cwd", return_value=other / "hosts"):
+                    self.assertEqual(config.resolve_fleet_root(), other.resolve())
+
+                # 5. Split fleet metadata & managed repos
+                with mock.patch.object(config, "FLEET_ROOT", fleet):
+                    self.assertTrue(config.is_split_fleet())
+                    self.assertEqual(config.fleet_repo_name(), "locezos-blooms")
+                    self.assertEqual(config.fleet_repo_dst(), Path("/var/db/repos/locezos-blooms"))
+                    self.assertEqual([r[0] for r in portage.managed_repos()], ["locezos", "locezos-blooms"])
+                    self.assertEqual(config.rel_display(fleet / "hosts" / "gentoo"), "hosts/gentoo")
+                    self.assertEqual(config.rel_display(framework / "hosts" / "common"), "hosts/common")
+
+                # 6. Fallback to framework repo when no config exists
+                cfg_file.unlink()
+                with mock.patch("pathlib.Path.cwd", return_value=base):
+                    self.assertEqual(config.resolve_fleet_root(), framework)
 
 
 class TestKernelInspect(unittest.TestCase):
@@ -199,9 +263,25 @@ class TestSystemAndCli(unittest.TestCase):
             (common / "etc" / "foo" / "only-common.conf").write_text("c\n", encoding="utf-8")
             (host / "etc" / "foo" / "shared.conf").write_text("host\n", encoding="utf-8")
 
-            etc_map = system.collect_etc_map(common, host)
+            etc_map = system.collect_etc_map([common], host)
             self.assertEqual(etc_map[Path("foo/shared.conf")], host / "etc" / "foo" / "shared.conf")
             self.assertEqual(etc_map[Path("foo/only-common.conf")], common / "etc" / "foo" / "only-common.conf")
+
+            # 3-layer precedence: host > fleet_common > framework_common
+            fleet_common = base / "fleet_common"
+            (fleet_common / "etc" / "foo").mkdir(parents=True)
+            (fleet_common / "etc" / "foo" / "only-common.conf").write_text("fc\n", encoding="utf-8")
+            etc_map3 = system.collect_etc_map([common, fleet_common], host)
+            self.assertEqual(etc_map3[Path("foo/only-common.conf")], fleet_common / "etc" / "foo" / "only-common.conf")
+            self.assertEqual(etc_map3[Path("foo/shared.conf")], host / "etc" / "foo" / "shared.conf")
+
+            # repos_conf_srcs priority: host > fleet_common > framework_common
+            for d in (common, fleet_common, host):
+                (d / "repos.conf").mkdir(parents=True)
+            self.assertEqual(
+                portage.repos_conf_srcs([common, fleet_common], host),
+                [f"{host / 'repos.conf'}/", f"{fleet_common / 'repos.conf'}/", f"{common / 'repos.conf'}/"],
+            )
 
     def test_parser_all_subcommands(self) -> None:
         parser = cli.build_parser()

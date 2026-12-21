@@ -1,1 +1,0 @@
-dokeymap root=ZFS=zroot/root rootfstype=zfs rootflags=rw,relatime,xattr,posixacl,casesensitive

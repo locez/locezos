@@ -34,6 +34,9 @@ git clone https://github.com/locez/locezos.git ~/locezos && cd ~/locezos
 # Install globally (optionally with your own command alias, e.g. NAME=irortos)
 make install                     # or: make install NAME=myos
 
+# Optional: keep your hosts in a separate fleet repo (see example: locez/locezos-blooms)
+# git clone https://github.com/locez/locezos-blooms.git ~/locezos-blooms && make -C ~/locezos-blooms link
+
 # Scaffold a host profile with signed binpkgs + VPS hardening (presets: vps / server / desktop / minimal)
 locezos init --preset vps --binhost official     # Mainland China mirrors: --binhost ustc or --binhost tuna
 
@@ -98,10 +101,10 @@ locezos check                              # emerge -pvuDN @world + eix-test-obs
 | `streaming` | OBS, Sunshine game streaming & `bilihud` danmaku HUD |
 | `gaming` | Steam, Lutris, Gamescope, Minecraft, Proton + 32-bit `abi_x86_32` multilib list |
 
-- **`profiles/hosts/<host>/`**: per-host entrypoints (`parent` composing Gentoo base profile + selected mixins, hardware flags, host-only packages/masks; inherited packages can be excluded via `-cat/pkg`):
-  - **`gentoo`**: x86_64 workstation (Ryzen 9 9950X3D + RTX 5070 Ti + Radeon 610M + ZFS + XanMod)
-  - **`mortis`**: ARM64 server/SBC (RK3588 Cortex-A76/A55 + distcc + K8s/network stack)
-- **`hosts/`**: thin `/etc/portage` overrides, whitelisted public-safe `/etc` configs (`hosts/{common,<host>}/etc/`, including `pinentry-auto` GUI/TTY routing, `motd`, and fish completions), optional tracked kernel `.config` (`hosts/<host>/kernel/config`), declared `services` / `user-services` (prefix with `-` to disable conflicting units), `eselect` defaults, and `crossdev.targets`.
+- **Fleet / host configurations (single-repo or decoupled fleet repo)**:
+  - Quickstart single-repo mode: `locezos init` scaffolds `profiles/hosts/<host>/` and `hosts/<host>/` right inside `~/locezos`.
+  - Recommended split-fleet mode: keep personal hosts in your own repo (e.g. [**`locez/locezos-blooms`**](https://github.com/locez/locezos-blooms) — managing `gentoo` x86_64 desktop, `mortis` ARM64 SBC, and `oblivionis` VPS) that inherits `locezos:mixins/*` cross-repo via Portage `profile-repo-deps`. Bind it via `make link` (`~/.config/locezos/fleet`), `LOCEZOS_FLEET`, or `--fleet <path>`.
+- **`hosts/common/`**: shared Portage `repos.conf` definitions and whitelisted public-safe `/etc` configs (`pinentry-auto` GUI/TTY routing, locale defaults, and Fish shell completions).
 
 ---
 
