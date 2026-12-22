@@ -249,19 +249,51 @@ class HostDraft:
         return f"Removed USE rule for '{atom}' (draft)"
 
     def toggle_service(self, unit: str) -> str:
+        """Toggle service cleanly in-place:
+        - Mixin-provided (or originally disabled) unit: enabled <-> disabled (-unit).
+        - Unmanaged unit (not in any active mixin): unmanaged <-> enabled (so Space twice = 0 diff!).
+        """
         eff = self.effective_services()
-        if unit in eff:
-            cur_dis, _ = eff[unit]
-            self.services[unit] = not cur_dis
-            return f"{'Enabled' if cur_dis else 'Disabled'} {unit} (draft)"
+        from_mixin = any(u == unit for m in self.mixins for u, _ in self.mixin_services_map.get(m, ()))
+        if from_mixin or self.orig_services.get(unit) is True:
+            cur_dis = eff[unit][0] if unit in eff else False
+            new_dis = not cur_dis
+            # If new state matches mixin default, drop redundant host override
+            mixin_default = next((d for m in reversed(self.mixins) for u, d in self.mixin_services_map.get(m, ()) if u == unit), None)
+            if mixin_default is not None and new_dis == mixin_default and unit not in self.orig_services:
+                self.services.pop(unit, None)
+            else:
+                self.services[unit] = new_dis
+            return f"{'Disabled' if new_dis else 'Enabled'} {unit} (draft)"
+
+        if unit in self.services and not self.services[unit]:
+            del self.services[unit]
+            return f"Unchecked {unit} (draft)"
         self.services[unit] = False
         return f"Enabled {unit} (draft)"
+
+    def disable_service(self, unit: str) -> str:
+        self.services[unit] = True
+        return f"Force-disabled -{unit} (draft)"
 
     def clear_service_override(self, unit: str) -> str:
         if unit in self.services:
             del self.services[unit]
             return f"Cleared host override for {unit} (draft)"
         return f"'{unit}' has no host override to clear"
+
+    def toggle_overlay(self, name: str, registry_map: dict[str, tuple[str, str, str, str]]) -> str:
+        if name in self.overlays:
+            del self.overlays[name]
+            return f"Removed overlay '{name}' (draft)"
+        if name in self.orig_overlays:
+            self.overlays[name] = self.orig_overlays[name]
+            return f"Restored overlay '{name}' (draft)"
+        if name in registry_map:
+            _, _, stype, suri = registry_map[name]
+            self.overlays[name] = (stype, suri)
+            return f"Declared overlay '{name}' (draft)"
+        return f"'{name}' is declared in shared/common repos.conf"
 
     def add_overlay(self, name: str, sync_type: str, sync_uri: str) -> tuple[bool, str]:
         name = name.strip()
@@ -460,12 +492,14 @@ class MixStudioApp:
 
         self.tab = 0
         self.drill_mixin: str | None = None
+        self.saved_mixin_cursor = 0
+        self.saved_mixin_scroll = 0
         self.open_find_on_start = False
         self.cursor = 0
         self.scroll = 0
         self.filter_text = ""
         self.filtering = False
-        self.status_msg = "↑↓ Move · Space Toggle · Enter Open mixin · Tab Switch tab · s Save · q Quit"
+        self.status_msg = "↑↓ Move · ←→/Tab Switch tabs · Space Toggle · Enter Open/Edit · s Save · q Quit"
         self.result_action: str = "quit"  # "quit" | "save" | "save_apply"
 
         if start_section:
@@ -559,27 +593,42 @@ class MixStudioApp:
             return items
 
         if self.tab == 1:
-            for a in sorted(self.draft.added):
+            # Pin initial host overrides in place so Space/d toggling is always reversible before saving!
+            all_added = sorted(self.draft.orig_added | self.draft.added)
+            for a in all_added:
                 if q and q not in a.lower():
                     continue
-                extra = ""
-                if a in self.draft.picked_from:
-                    extra = f"  (picked: {self.draft.picked_from[a]})"
-                elif a in self.draft.overlay_pkg_kw:
-                    extra = f"  (::{self.draft.overlay_pkg_kw[a]})"
-                items.append((f"+:{a}", "[+]", f"{a}{extra}", 2))
-            for a in sorted(self.draft.excluded):
+                if a in self.draft.added:
+                    extra = ""
+                    if a in self.draft.picked_from:
+                        extra = f"  (picked: {self.draft.picked_from[a]})"
+                    elif a in self.draft.overlay_pkg_kw:
+                        extra = f"  (::{self.draft.overlay_pkg_kw[a]})"
+                    elif a not in self.draft.orig_added:
+                        extra = "  (new)"
+                    items.append((f"+:{a}", "[✓]", f"{a}{extra}", 2))
+                else:
+                    items.append((f"+:{a}", "[✖]", f"{a}  (will remove — Space to keep)", 4))
+            all_excl = sorted(self.draft.orig_excluded | self.draft.excluded)
+            for a in all_excl:
                 if q and q not in a.lower():
                     continue
-                items.append((f"-:{a}", "[-]", f"{a}  (excluded from mixin)", 4))
+                if a in self.draft.excluded:
+                    items.append((f"-:{a}", "[-]", f"{a}  (excluded from mixin)", 4))
+                else:
+                    items.append((f"-:{a}", "[✓]", f"{a}  (will restore — Space to exclude)", 2))
             return items
 
         if self.tab == 2:
-            for atom in sorted(self.draft.use_rules):
-                flags_str = " ".join(self.draft.use_rules[atom])
+            for atom in sorted(set(self.draft.orig_use) | set(self.draft.use_rules)):
+                flags = self.draft.use_rules.get(atom)
+                flags_str = " ".join(flags) if flags is not None else " ".join(self.draft.orig_use[atom])
                 if q and q not in atom.lower() and q not in flags_str.lower():
                     continue
-                items.append((atom, "[✦]", f"{atom:<30} {flags_str}", 5))
+                if flags is None:
+                    items.append((atom, "[✖]", f"{atom:<30} (will delete — Space to restore)", 4))
+                else:
+                    items.append((atom, "[✓]", f"{atom:<30} {flags_str}", 5))
             return items
 
         if self.tab == 3:
@@ -659,7 +708,7 @@ class MixStudioApp:
                 lines.append(("  Space : exclude (-cat/pkg) or restore", 6))
             else:
                 lines.append(("  Space : cherry-pick (+ matching USE/kw)", 6))
-            lines.append(("  u     : edit USE flags for this pkg", 6))
+            lines.append(("  Enter : edit USE flags for this pkg", 6))
             lines.append(("  t     : toggle entire mixin on/off", 6))
             lines.append(("  ←/Esc : back to Mixins list", 6))
             return lines
@@ -698,11 +747,27 @@ class MixStudioApp:
             lines.append((f"✿ Host Package Overrides ({self.draft.host})", 1))
             lines.append((f"Effective @profile pkgs: ~{eff_count}", 5))
             lines.append((f"Host added: {len(self.draft.added)}  ·  Excluded: {len(self.draft.excluded)}", 6))
+            if sel_id and ":" in sel_id:
+                sign, atom = sel_id.split(":", 1)
+                lines.append(("", 6))
+                lines.append((f"Selected: {atom}", 5))
+                if sign == "+":
+                    state = "kept (host package)" if atom in self.draft.added else "marked for removal"
+                    lines.append((f"Status:   {state}", 2 if atom in self.draft.added else 4))
+                    if atom in self.draft.picked_from:
+                        lines.append((f"Source:   cherry-picked from '{self.draft.picked_from[atom]}'", 3))
+                    elif atom in self.draft.overlay_pkg_kw:
+                        lines.append((f"Overlay:  ::{self.draft.overlay_pkg_kw[atom]} (single-pkg keyword)", 3))
+                else:
+                    state = "excluded (-cat/pkg)" if atom in self.draft.excluded else "will restore to mixin"
+                    lines.append((f"Status:   {state}", 4 if atom in self.draft.excluded else 2))
+                if atom in self.draft.use_rules:
+                    lines.append((f"Host USE: {' '.join(self.draft.use_rules[atom])}", 2))
             lines.append(("", 6))
             lines.append(("Actions:", 3))
             lines.append(("  a     : search Portage (eix) & add any pkg", 6))
-            lines.append(("  Space : remove added pkg / restore excluded", 6))
-            lines.append(("  u     : edit USE flags for selected pkg", 6))
+            lines.append(("  Enter : edit USE flags for selected pkg", 6))
+            lines.append(("  Space : toggle keep / remove (reversible)", 6))
             return lines
 
         if self.tab == 2:
@@ -736,6 +801,7 @@ class MixStudioApp:
                 lines.append(("", 6))
             lines.append(("Actions:", 3))
             lines.append(("  Space : toggle enable / disable", 6))
+            lines.append(("  x     : force-disable (-unit)", 6))
             lines.append(("  d     : clear host override", 6))
             return lines
 
@@ -763,16 +829,16 @@ class MixStudioApp:
         if self.filtering:
             return " Type to filter · Enter: done · Esc: clear filter"
         if self.tab == 0 and self.drill_mixin:
-            return " ↑↓ Move · Space Pick/Exclude · u USE · t Toggle mixin · ←/Esc Back · s Save · q Quit"
+            return " ↑↓ Move · Space Pick/Exclude · Enter Edit USE · t Toggle mixin · ←/Esc Back · s Save · q Quit"
         if self.tab == 0:
-            return " ↑↓ Move · Space Toggle mixin · Enter Open pkgs · Tab Switch tab · / Filter · s Save · q Quit"
+            return " ↑↓ Move · Space Toggle · Enter Open pkgs · ←→/Tab Tabs · / Filter · s Save · q Quit"
         if self.tab == 1:
-            return " ↑↓ Move · a Add/Search pkg · Space Remove/Restore · u USE · Tab Switch · s Save · q Quit"
+            return " ↑↓ Move · a Add/Search pkg · Enter Edit USE · Space Keep/Remove · ←→/Tab Tabs · s Save · q Quit"
         if self.tab == 2:
-            return " ↑↓ Move · a Add rule · Enter Edit flags · d Delete · Tab Switch · s Save · q Quit"
+            return " ↑↓ Move · a Add rule · Enter Edit flags · Space/d Delete/Undo · ←→/Tab Tabs · s Save · q Quit"
         if self.tab == 3:
-            return " ↑↓ Move · Space Enable/Disable · d Clear override · / Filter · Tab Switch · s Save · q Quit"
-        return " ↑↓ Move · Space Toggle overlay · a Custom Git URL · / Filter · Tab Switch · s Save · q Quit"
+            return " ↑↓ Move · Space Toggle · x Force-disable · d Clear override · ←→/Tab Tabs · s Save · q Quit"
+        return " ↑↓ Move · Space Toggle overlay · a Custom Git URL · ←→/Tab Tabs · / Filter · s Save · q Quit"
 
     def _draw(self, stdscr, items: list[tuple[str, str, str, int]]) -> None:
         stdscr.erase()
@@ -918,14 +984,14 @@ class MixStudioApp:
         results: list[tuple[str, str]] = []
         sel = 0
         last_q = ""
-        msg = "Type ≥2 chars to search Portage (e.g. fastfetch or app-misc/mc)"
+        msg = "Type ≥2 chars to search Portage (or cat/pkg::overlay directly)"
 
         while True:
             if len(query) >= 2 and query != last_q:
-                results = mix_ui.search_packages(self.ctx, query, limit=60)
+                results = mix_ui.search_packages(self.ctx, query.split("::", 1)[0], limit=60)
                 sel = 0
                 last_q = query
-                msg = f"{len(results)} match(es) — ↑↓ select · Enter add · Ctrl-O add ::overlay · Esc close"
+                msg = f"{len(results)} match(es) — ↑↓ select · Enter add · Tab add ::overlay · Esc close"
             elif len(query) < 2:
                 results = []
                 last_q = query
@@ -939,14 +1005,16 @@ class MixStudioApp:
 
             list_h = max(1, bh - 6)
             start = max(0, sel - list_h + 1)
+            inh = self.draft.active_inherited_pkgs()
             for i in range(list_h):
                 idx = start + i
                 if idx >= len(results):
                     break
                 atom, desc = results[idx]
                 is_cur = idx == sel
-                line = f"{'▸' if is_cur else ' '} {atom:<30} {desc}"
-                attr = (curses.color_pair(7) | curses.A_BOLD) if is_cur else curses.color_pair(6)
+                mark = "[✓]" if (atom in self.draft.added or (atom in inh and atom not in self.draft.excluded)) else "[ ]"
+                line = f"{'▸' if is_cur else ' '} {mark} {atom:<28} {desc}"
+                attr = (curses.color_pair(7) | curses.A_BOLD) if is_cur else (curses.color_pair(2) if mark == "[✓]" else curses.color_pair(6))
                 self._safe_add(win, 4 + i, 2, _pad(line, bw - 4), attr)
 
             self._safe_add(win, bh - 2, 2, _clip(msg, bw - 4), curses.color_pair(3))
@@ -960,7 +1028,11 @@ class MixStudioApp:
             elif ch == curses.KEY_DOWN:
                 sel = min(max(0, len(results) - 1), sel + 1)
             elif ch in ("\n", "\r", curses.KEY_ENTER):
-                if results and 0 <= sel < len(results):
+                if "::" in query and "/" in query:
+                    ok, info = self.draft.add_host_package(query)
+                    self.status_msg = info
+                    msg = f"{'✦' if ok else '✖'} {info}  (add more or Esc to close)"
+                elif results and 0 <= sel < len(results):
                     atom = results[sel][0]
                     ok, info = self.draft.add_host_package(atom)
                     self.status_msg = info
@@ -969,7 +1041,7 @@ class MixStudioApp:
                     ok, info = self.draft.add_host_package(query)
                     self.status_msg = info
                     msg = f"{'✦' if ok else '✖'} {info}"
-            elif ch == "\x0f":  # Ctrl-O: add selected with ::overlay
+            elif ch == "\t":  # Tab: add selected package with ::overlay
                 if results and 0 <= sel < len(results):
                     atom = results[sel][0]
                     ov = self._prompt_text(stdscr, f"Overlay for {atom}", "Overlay name (e.g. guru, locez):")
@@ -1115,7 +1187,7 @@ class MixStudioApp:
                 self.filtering = True
                 continue
 
-            # Tab switching (1-5, Tab, Shift-Tab)
+            # Tab switching (1-5, Tab/Shift-Tab, and ←/→ at top level)
             if ch in ("1", "2", "3", "4", "5"):
                 self.tab = int(ch) - 1
                 self.drill_mixin = None
@@ -1123,14 +1195,14 @@ class MixStudioApp:
                 self.cursor = 0
                 self.scroll = 0
                 continue
-            if ch == "\t":
+            if ch == "\t" or (ch in (curses.KEY_RIGHT, "l") and not self.drill_mixin):
                 self.tab = (self.tab + 1) % len(TABS)
                 self.drill_mixin = None
                 self.filter_text = ""
                 self.cursor = 0
                 self.scroll = 0
                 continue
-            if ch == curses.KEY_BTAB:
+            if ch == curses.KEY_BTAB or (ch in (curses.KEY_LEFT, "h") and not self.drill_mixin):
                 self.tab = (self.tab - 1) % len(TABS)
                 self.drill_mixin = None
                 self.filter_text = ""
@@ -1138,15 +1210,15 @@ class MixStudioApp:
                 self.scroll = 0
                 continue
 
-            # Esc / Back
+            # Esc / Back (from drill-down or clear filter)
             if ch in ("\x1b", curses.KEY_LEFT, "h", curses.KEY_BACKSPACE, "\x7f"):
                 if self.filter_text:
                     self.filter_text = ""
                     self.cursor = 0
                 elif self.tab == 0 and self.drill_mixin:
                     self.drill_mixin = None
-                    self.cursor = 0
-                    self.scroll = 0
+                    self.cursor = self.saved_mixin_cursor
+                    self.scroll = self.saved_mixin_scroll
                     self.status_msg = "Back to Mixins"
                 elif ch == "\x1b":
                     ans = self._confirm_quit_modal(stdscr)
@@ -1176,11 +1248,15 @@ class MixStudioApp:
 
             sel_id = items[self.cursor][0] if items and 0 <= self.cursor < len(items) else None
 
-            # Per-tab intuitive actions
+            # Universal contract across all tabs:
+            #   Space = toggle checkbox in place (reversible!)
+            #   Enter = open / edit (NEVER silently deletes!)
+            #   a     = add new
+            #   d     = delete / clear override
             if self.tab == 0 and self.drill_mixin:
                 if ch == " " and sel_id:
                     self.status_msg = self.draft.toggle_mixin_package(self.drill_mixin, sel_id)
-                elif ch in ("u", "U") and sel_id:
+                elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
                     self._edit_use_flow(stdscr, sel_id)
                 elif ch in ("t", "T"):
                     self.status_msg = self.draft.toggle_mixin(self.drill_mixin)
@@ -1189,25 +1265,38 @@ class MixStudioApp:
             if self.tab == 0:
                 if ch == " " and sel_id:
                     self.status_msg = self.draft.toggle_mixin(sel_id)
-                elif ch in ("\n", "\r", curses.KEY_ENTER, curses.KEY_RIGHT, "l") and sel_id:
+                elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
                     if not self.mixin_details[sel_id]["packages"]:
                         self.status_msg = f"'{sel_id}' has no packages (USE/services/etc only) — press Space to toggle"
                     else:
+                        self.saved_mixin_cursor = self.cursor
+                        self.saved_mixin_scroll = self.scroll
                         self.drill_mixin = sel_id
                         self.filter_text = ""
                         self.cursor = 0
                         self.scroll = 0
-                        self.status_msg = f"Customizing '{sel_id}' — Space to pick/exclude packages"
+                        self.status_msg = f"Customizing '{sel_id}' — Space to pick/exclude, Enter to edit USE"
                 continue
 
             if self.tab == 1:
                 if ch in ("a", "A"):
                     self._search_and_add_package_modal(stdscr)
-                elif ch in (" ", "d", "D", "\n", "\r", curses.KEY_ENTER) and sel_id:
-                    sign, atom = sel_id.split(":", 1)
-                    self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=(sign == "-"))
-                elif ch in ("u", "U") and sel_id:
+                elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
                     self._edit_use_flow(stdscr, sel_id.split(":", 1)[1])
+                elif ch in (" ", "d", "D") and sel_id:
+                    sign, atom = sel_id.split(":", 1)
+                    if sign == "+":
+                        if atom in self.draft.added:
+                            self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=False)
+                        else:
+                            self.draft.added.add(atom)
+                            self.status_msg = f"Kept host package '{atom}' (draft)"
+                    else:
+                        if atom in self.draft.excluded:
+                            self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=True)
+                        else:
+                            self.draft.excluded.add(atom)
+                            self.status_msg = f"Re-excluded '-{atom}' (draft)"
                 continue
 
             if self.tab == 2:
@@ -1215,15 +1304,21 @@ class MixStudioApp:
                     atom = self._prompt_text(stdscr, "Add package.use rule", "Package atom (e.g. media-video/mpv):")
                     if atom:
                         self._edit_use_flow(stdscr, atom)
-                elif ch in ("\n", "\r", curses.KEY_ENTER, " ") and sel_id:
+                elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
                     self._edit_use_flow(stdscr, sel_id)
-                elif ch in ("d", "D") and sel_id:
-                    self.status_msg = self.draft.remove_use_rule(sel_id)
+                elif ch in (" ", "d", "D") and sel_id:
+                    if sel_id in self.draft.use_rules:
+                        self.status_msg = self.draft.remove_use_rule(sel_id)
+                    elif sel_id in self.draft.orig_use:
+                        self.draft.use_rules[sel_id] = list(self.draft.orig_use[sel_id])
+                        self.status_msg = f"Restored USE rule for '{sel_id}' (draft)"
                 continue
 
             if self.tab == 3:
-                if ch in (" ", "\n", "\r", curses.KEY_ENTER) and sel_id:
+                if ch == " " and sel_id:
                     self.status_msg = self.draft.toggle_service(sel_id)
+                elif ch in ("x", "X") and sel_id:
+                    self.status_msg = self.draft.disable_service(sel_id)
                 elif ch in ("d", "D") and sel_id:
                     self.status_msg = self.draft.clear_service_override(sel_id)
                 continue
@@ -1242,14 +1337,10 @@ class MixStudioApp:
                                     _, self.status_msg = self.draft.add_overlay(name, found[0], found[1])
                                 else:
                                     self.status_msg = f"Overlay '{name}' not found in Gentoo registry — provide Git URL"
-                elif ch in (" ", "\n", "\r", curses.KEY_ENTER, "d", "D") and sel_id:
-                    if sel_id in self.draft.overlays:
-                        self.status_msg = self.draft.remove_overlay(sel_id)
-                    elif sel_id in self.registry_map:
-                        _, _, stype, suri = self.registry_map[sel_id]
-                        _, self.status_msg = self.draft.add_overlay(sel_id, stype, suri)
-                    else:
-                        self.status_msg = f"'{sel_id}' is declared in shared/common repos.conf"
+                elif ch == " " and sel_id:
+                    self.status_msg = self.draft.toggle_overlay(sel_id, self.registry_map)
+                elif ch in ("d", "D") and sel_id:
+                    self.status_msg = self.draft.remove_overlay(sel_id)
                 continue
 
 

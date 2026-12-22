@@ -793,6 +793,24 @@ class TestMixCommand(unittest.TestCase):
             self.assertEqual(draft.mixins, draft.orig_mixins)
             self.assertEqual(draft.diff_lines(), [])
 
+            # Toggling an unmanaged service twice cleanly returns to ZERO diff (no surprise -unit!)
+            draft.toggle_service("docker.service")
+            self.assertEqual(draft.services.get("docker.service"), False)
+            draft.toggle_service("docker.service")
+            self.assertNotIn("docker.service", draft.services)
+            self.assertEqual(draft.diff_lines(), [])
+
+            # Toggling a custom overlay off and back on restores orig_overlays cleanly
+            draft.orig_overlays["myov"] = ("git", "https://example.com/myov.git")
+            draft.overlays["myov"] = ("git", "https://example.com/myov.git")
+            draft.toggle_overlay("myov", {})
+            self.assertNotIn("myov", draft.overlays)
+            draft.toggle_overlay("myov", {})
+            self.assertEqual(draft.overlays["myov"], ("git", "https://example.com/myov.git"))
+            self.assertEqual(draft.diff_lines(), [])
+            del draft.orig_overlays["myov"]
+            del draft.overlays["myov"]
+
             # Draft edits NEVER touch disk until commit()!
             draft.toggle_mixin_package("gaming", "gui-wm/gamescope")   # cherry-pick from inactive
             draft.toggle_mixin_package("tools", "net-misc/telnet-bsd") # exclude from active
