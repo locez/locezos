@@ -10,8 +10,30 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config, ui
+from . import config, grimoire, ui
 from .context import Context, HostSpec
+
+class VirtualEtcPath(type(Path())):
+    """Path subclass carrying inline/sourced unified host.toml /etc metadata."""
+
+    def __init__(self, *args, data: bytes | None = None, mode: int = 0o644, is_tmpl: bool = False, real_src: Path | None = None) -> None:
+        super().__init__(*args)
+        self.etc_data = data
+        self.etc_mode = mode
+        self.etc_is_tmpl = is_tmpl
+        self.etc_real_src = real_src
+
+    @property
+    def suffix(self) -> str:
+        return ".tmpl" if (self.etc_data is not None or self.etc_is_tmpl) else super().suffix
+
+    def read_bytes(self) -> bytes:
+        if self.etc_data is not None:
+            return self.etc_data
+        return self.etc_real_src.read_bytes() if self.etc_real_src is not None else super().read_bytes()
+
+    def read_text(self, encoding: str = "utf-8", errors: str = "strict") -> str:
+        return self.read_bytes().decode(encoding, errors)
 
 def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False, stdin_text: str | None = None) -> subprocess.CompletedProcess:
     if not capture:
@@ -26,6 +48,8 @@ def read_entries(path: Path) -> list[str]:
 def load_host_config(spec: HostSpec) -> dict:
     return load_toml(spec.host_dir / "host.toml")
 def desired_mode(src: Path) -> int:
+    if isinstance(src, VirtualEtcPath):
+        return src.etc_mode
     return stat.S_IMODE(src.stat().st_mode) & 0o755
 def current_mode(dst: Path) -> int:
     return stat.S_IMODE(dst.stat().st_mode)
@@ -79,6 +103,9 @@ def scan_cfg_protect(root: Path, *, limit: int | None = None) -> list[Path]:
     return sorted(found)
 
 def active_mixin_names(spec: HostSpec) -> list[str]:
+    if grimoire.is_unified_host(spec.host_dir):
+        raw = (grimoire.load_host_toml(spec.host_dir).get("host") or {}).get("mixins", ())
+        return [str(m) for m in raw] if isinstance(raw, list) else []
     return [ln.split("mixins/", 1)[1] for ln in read_entries(spec.prof_dir / "parent") if "mixins/" in ln]
 
 def parse_port(val: object, label: str = "port") -> int:
@@ -105,12 +132,32 @@ def walk_profile_dag(root, get_parents) -> list:
             _walk(p)
     return order
 
-def resolve_mixin_chain(ctx: Context, prof_dir: Path) -> tuple[Path, ...]:
-    if not (prof_dir / "parent").is_file():
-        return ()
+def resolve_mixin_chain(ctx: Context, prof_dir: Path, *, host_dir: Path | None = None) -> tuple[Path, ...]:
     up_pfx, g_pfx = f"{ctx.repo_dst.name}:mixins/", (f"{ctx.garden_repo_name}:mixins/" if ctx.is_split_garden else None)
     mroots = {ctx.framework_root: (ctx.framework_root / "profiles" / "mixins").resolve(), ctx.garden_root: (ctx.garden_root / "profiles" / "mixins").resolve()}
+    prof_res = prof_dir.resolve()
+    hdir = host_dir
+    if hdir is None and prof_res.parent == (ctx.garden_root / "profiles" / "hosts").resolve():
+        hdir = ctx.garden_root / "hosts" / prof_res.name
+    uni_mixins: list[str] | None = None
+    if hdir is not None and grimoire.is_unified_host(hdir):
+        raw = (grimoire.load_host_toml(hdir).get("host") or {}).get("mixins", ())
+        uni_mixins = [str(m) for m in raw] if isinstance(raw, list) else []
+    elif not (prof_dir / "parent").is_file():
+        return ()
+
+    def _resolve_mixin_name(name: str) -> Path | None:
+        if not config.REPO_NAME_RE.match(name):
+            return None
+        for repo in ((ctx.garden_root, ctx.framework_root) if ctx.is_split_garden else (ctx.framework_root,)):
+            m_root, tgt = mroots[repo], (mroots[repo] / name).resolve()
+            if tgt.is_dir() and tgt != m_root and tgt.is_relative_to(m_root):
+                return tgt
+        return None
+
     def _parents(cur: Path) -> list[Path]:
+        if uni_mixins is not None and cur == prof_res:
+            return [t for m in uni_mixins if (t := _resolve_mixin_name(m)) is not None]
         repo = ctx.framework_root if cur.is_relative_to(mroots[ctx.framework_root]) else ctx.garden_root
         in_m, refs = cur.is_relative_to(mroots[repo]), []
         for ln in read_entries(cur / "parent"):
@@ -128,7 +175,7 @@ def resolve_mixin_chain(ctx: Context, prof_dir: Path) -> tuple[Path, ...]:
             if tgt.is_dir() and tgt != m_root and tgt.is_relative_to(m_root):
                 refs.append(tgt)
         return refs
-    return tuple(walk_profile_dag(prof_dir.resolve(), _parents))
+    return tuple(walk_profile_dag(prof_res, _parents))
 
 def resolve_host(ctx: Context, host: str) -> HostSpec:
     if not host or host == "common" or not config.HOST_NAME_RE.match(host):
@@ -137,9 +184,9 @@ def resolve_host(ctx: Context, host: str) -> HostSpec:
     if not host_dir.is_dir() or not host_dir.resolve().is_relative_to(hosts_base.resolve()):
         avail = config.list_hosts(ctx.garden_root)
         ui.die(f"unknown host '{host}' ({f'available: {", ".join(avail)}' if avail else f'no hosts in {ctx.garden_root} — pass --garden <repo> or run {ctx.prog!r} init'})")
-    if not prof_dir.is_dir():
+    if not prof_dir.is_dir() and not grimoire.is_unified_host(host_dir):
         ui.die(f"missing profile directory: {prof_dir}")
-    return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir))
+    return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir, host_dir=host_dir))
 
 def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
     result: dict[Path, Path] = {}
@@ -147,6 +194,13 @@ def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
         if (etc_dir := b / "etc").is_dir():
             for src in sorted((Path(e.path) for e in _walk_files(etc_dir)), key=lambda p: (p.suffix != ".tmpl", p)):
                 result[etc_rel_path(etc_dir, src)] = src
+    if grimoire.is_unified_host(spec.host_dir):
+        data = grimoire.load_host_toml(spec.host_dir)
+        for target_rel, raw_bytes, mode, is_tmpl, src_path in grimoire.resolve_etc_entries(data, spec.host_dir):
+            if src_path is not None:
+                result[Path(target_rel)] = VirtualEtcPath(src_path, data=None, mode=mode, is_tmpl=is_tmpl, real_src=src_path)
+            else:
+                result[Path(target_rel)] = VirtualEtcPath(spec.host_dir / "host.toml", data=raw_bytes, mode=mode, is_tmpl=is_tmpl)
     return dict(sorted(result.items()))
 
 def resolve_network_policy(ctx: Context, mixin_names: tuple[str, ...] | list[str], net_cfg: dict, *, manifests: dict[str, dict] | None = None) -> dict[str, object]:
@@ -190,8 +244,14 @@ def build_etc_template_vars(ctx: Context, spec: HostSpec) -> dict[str, str]:
 
 def render_etc_map(ctx: Context, spec: HostSpec) -> tuple[dict[Path, Path], dict[str, str] | None]:
     etc_map = collect_etc_map(spec)
-    return etc_map, (build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None)
+    need_tmpl = any(p.etc_is_tmpl if isinstance(p, VirtualEtcPath) else p.suffix == ".tmpl" for p in etc_map.values())
+    return etc_map, (build_etc_template_vars(ctx, spec) if need_tmpl else None)
 def read_etc_content(ctx: Context, spec: HostSpec, src: Path, tmpl_vars: dict[str, str] | None = None) -> bytes:
+    if isinstance(src, VirtualEtcPath):
+        raw = src.read_bytes()
+        if not src.etc_is_tmpl:
+            return raw
+        return Template(raw.decode("utf-8")).safe_substitute(build_etc_template_vars(ctx, spec) if tmpl_vars is None else tmpl_vars).encode("utf-8")
     if src.suffix != ".tmpl":
         return src.read_bytes()
     return Template(src.read_text(encoding="utf-8")).safe_substitute(build_etc_template_vars(ctx, spec) if tmpl_vars is None else tmpl_vars).encode("utf-8")
@@ -208,6 +268,8 @@ def collect_service_entries(spec: HostSpec, filename: str) -> list[tuple[str, bo
     merged: dict[str, bool] = {}
     for base in (*spec.active_mixins, spec.host_dir):
         merged.update(read_service_map(base / filename))
+    if filename in ("services", "user-services") and grimoire.is_unified_host(spec.host_dir):
+        merged.update(grimoire.extract_service_entries(grimoire.load_host_toml(spec.host_dir), user=(filename == "user-services")))
     return list(merged.items())
 def read_use_rules(path: Path) -> dict[str, list[str]]:
     files = [path] if path.is_file() else (sorted(Path(e.path) for e in _walk_files(path)) if path.is_dir() else [])

@@ -12,6 +12,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent.parent
 TEMPLATES_DIR, SCRIPTS_DIR = PACKAGE_ROOT / "templates", PACKAGE_ROOT / "scripts"
 VALID_TIERS, VALID_ARCHES = ("core", "desktop", "extra", "garden"), ("amd64", "arm64")
+BASE_PROFILE: dict[str, str] = {"amd64": "gentoo:default/linux/amd64/23.0/systemd", "arm64": "gentoo:default/linux/arm64/23.0/systemd"}
 REPO_DST, PORTAGE_DST = Path("/var/db/repos/locezos"), Path("/etc/portage")
 GARDEN_CONFIG_PATHS = (Path.home() / ".config" / "locezos" / "garden", Path("/etc/locezos/garden"))
 WORLD_FILE, KERNEL_LINK = Path("/var/lib/portage/world"), Path("/usr/src/linux")
@@ -47,11 +48,31 @@ def validate_port_spec(token: str) -> bool:
     return all(p.isdigit() and 1 <= int(p) <= 65535 for p in parts) and (len(parts) == 1 or int(parts[0]) <= int(parts[1]))
 def read_entries(path: Path) -> list[str]:
     return [s for raw in path.read_text(encoding="utf-8", errors="replace").splitlines() if (s := raw.strip()) and not s.startswith("#")] if path.is_file() else []
-def list_hosts(garden_root: Path) -> list[str]:
+def _has_unified_host_table(host_dir: Path) -> bool:
+    ht = host_dir / "host.toml"
+    if not ht.is_file():
+        return False
+    import tomllib
     try:
-        return sorted(e.name for e in os.scandir(garden_root / "hosts") if e.name != "common" and e.is_dir())
+        return isinstance(tomllib.loads(ht.read_text(encoding="utf-8")).get("host"), dict)
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+def list_hosts(garden_root: Path) -> list[str]:
+    found: set[str] = set()
+    try:
+        for e in os.scandir(garden_root / "profiles" / "hosts"):
+            if e.name != "common" and e.is_dir() and HOST_NAME_RE.match(e.name):
+                found.add(e.name)
     except OSError:
-        return []
+        pass
+    try:
+        for e in os.scandir(garden_root / "hosts"):
+            if e.name != "common" and e.is_dir() and HOST_NAME_RE.match(e.name):
+                if e.name in found or _has_unified_host_table(Path(e.path)):
+                    found.add(e.name)
+    except OSError:
+        pass
+    return sorted(found)
 def load_presets(framework_root: Path | None = None, garden_root: Path | None = None) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
     import tomllib
     fw = (framework_root or REPO_ROOT).resolve()
