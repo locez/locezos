@@ -115,6 +115,8 @@ locezos mix [show|ui|search|add|rm|pick|use|service|adopt|inspect|overlay]
                                            # ✿ Compose mixins, pkgs, USE, services & overlays (-a to apply)
 locezos status [--json]                    # ✧ Inspect drift across every layer (or JSON)
 locezos doctor [--json] [--strict]         # ✦ Health check (dispatch-conf, news, preserved-rebuild, git, lint)
+locezos context [--json]                   # ✧ Single-shot host & garden snapshot (AI-native context)
+locezos verify [--weave] [--json]          # ✦ Unified pre-approval gate (strict lint + bloom plan + git + emerge -p)
 locezos probe [--json]                     # ✧ Hardware probe (CPU, RAM jobs, GPU VIDEO_CARDS, laptop/BT/Wi-Fi)
 locezos update [--no-bloom] [--dry-run]    # ✦ Git-pull LocezOS & garden repos, then bloom configs
 locezos garden [status|doctor|bloom|update] # ✿ Parallel multi-host fleet orchestration & health checks
@@ -165,8 +167,9 @@ Run `locezos mixins` anytime for a live view of upstream mixins and your persona
 
 ---
 
-## ✦ Safety Guarantees
+## ✦ AI-Native Workflow & Safety Guarantees
 
+- **Built-in Agent Skills (`make install-skills`)**: Ships [`skills/locezos/`](skills/locezos/SKILL.md) (host operator) and [`skills/locezos-garden/`](skills/locezos-garden/SKILL.md) (multi-host garden architect & placement playbook). Any AI agent can orient with `locezos context --json`, edit declarative Git files, self-check with `locezos verify [--weave] --json`, and hand you a clean `git diff` + impact brief to approve.
 - **Zero collateral overwrites & safe orphan pruning**: `locezos bloom portage` ignores unmanaged tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `env/clang.conf`); `locezos bloom etc` tracks managed files in `/var/lib/locezos/managed-etc.json`, pruning removed mixin files only when untouched on disk and never touching hand-edited or unmanaged `/etc` files.
 - **Anti-clobber kernel `.config`**: `locezos bloom` only seeds `/usr/src/linux/.config` when missing; it never overwrites a modified `.config` unless you explicitly run `locezos bloom kernel`.
 - **Clean `@world` hygiene**: ad-hoc `emerge` experiments stay isolated in `/var/lib/portage/world`, while `locezos gather` and `locezos prune` fold or trim them cleanly.

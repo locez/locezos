@@ -81,6 +81,18 @@ def build_parser(*, prog: str | None = None, brand: str | None = None) -> argpar
     p_doc.add_argument("--strict", action="store_true", help="Exit non-zero if any check warns or fails")
     p_doc.set_defaults(handler="doctor:cmd_doctor")
 
+    p_ctx = sub.add_parser("context", help="✧ Emit full host & garden context snapshot (ideal for AI agents via --json)")
+    p_ctx.add_argument("--json", action="store_true", help="Output machine-readable JSON snapshot")
+    p_ctx.add_argument("--no-doctor", action="store_true", help="Skip doctor health checks for faster output")
+    p_ctx.add_argument("--no-probe", action="store_true", help="Skip local hardware probe")
+    p_ctx.set_defaults(handler="ai:cmd_context")
+
+    p_ver = sub.add_parser("verify", help="✦ Unified pre-approval gate: strict lint + bloom dry-run + git diff (+ optional emerge -p)")
+    p_ver.add_argument("--weave", action="store_true", help="Also run non-destructive 'emerge -pv @profile' dependency resolution check")
+    p_ver.add_argument("--no-strict", action="store_true", help="Allow lint warnings without failing exit code")
+    p_ver.add_argument("--json", action="store_true", help="Output structured JSON verification report")
+    p_ver.set_defaults(handler="ai:cmd_verify")
+
     p_prb = sub.add_parser("probe", help="✧ Inspect detected local hardware (CPU, RAM, GPU, laptop/BT/Wi-Fi)")
     p_prb.add_argument("--json", action="store_true", help="Output structured JSON hardware profile")
     p_prb.set_defaults(handler="hardware:cmd_probe")

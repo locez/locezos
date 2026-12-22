@@ -7,7 +7,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `cli_parser`, `complete_engine`, `system`, `hardware`, `portage`, `mixins`, `layers`, `packages`, `mix_ops`, `draft`, `mix_tui_modals`, `mix_tui`, `mix`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
+- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `cli_parser`, `complete_engine`, `system`, `hardware`, `portage`, `mixins`, `layers`, `packages`, `mix_ops`, `draft`, `mix_tui_modals`, `mix_tui`, `mix`, `ai`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/`, standalone POSIX `scripts/*.sh` (for SSH `deploy`), and built-in Agent Skills (`skills/locezos/` & `skills/locezos-garden/`).
   - **Frozen Core Engine & Unidirectional DAG Rule**: Keep the Python engine thin, generic, data-driven, and strictly acyclic (zero circular imports, zero cross-module `_private` calls, enforced by AST test). Multi-shell completions (Fish/Zsh/Bash) share one fast Python engine (`locezos __complete`). Add new features via data (`profiles/mixins/`, `profiles/mixins.toml`, `profiles/hardware.toml`, `etc/*.tmpl`, `hosts/<host>/host.toml`) or standalone `<garden>/plugins/<name>` scripts rather than adding domain-specific `if/else` logic to Python.
 - **`profiles/mixins/<domain>/`, `profiles/mixins.toml` & `profiles/hardware.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
   - Mixins may ship static `etc/` files, parameterized `etc/*.tmpl` files (rendered dynamically by `locezos bloom` from `hosts/<host>/host.toml` + active mixins' `open_tcp`/`open_udp`/`forward_policy` metadata), and `services` / `user-services` alongside Portage files.
@@ -46,7 +46,10 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
    - Or edit shared `profiles/mixins/<domain>/packages` directly for fleet-wide changes.
    - Preview without root changes: `locezos bloom portage --dry-run` and `locezos weave --dry-run`.
    - Apply config & build only new/changed `@profile` packages: `locezos weave` (catches autounmask `._cfg0000_*` updates and checks `@preserved-rebuild` automatically).
-2. **Health checks, self-update & multi-host fleet**:
+2. **Health checks, AI workflow, self-update & multi-host fleet**:
+   - `locezos context --json`: single-shot structured host + garden + hardware + drift + placement-rules snapshot for AI agents.
+   - `locezos verify [--weave] [--json]`: unified pre-approval verification gate (strict schema/profile lint across `mixins.toml`/`hardware.toml`/`host.toml`/`garden.toml`, `bloom --dry-run` impact & hooks, git status, optional `emerge -pv @profile`).
+   - `make install-skills`: installs the `locezos` (host operator) & `locezos-garden` (fleet architect & placement guide) skills for AI coding agents.
    - `locezos doctor [--json] [--strict]`: checks `/etc` `._cfg0000_*`, unread `eselect news`, `@preserved-rebuild`, `binpkg` GPG trust, `zz-autounmask` drift, failed systemd units, strict lint, and git sync state.
    - `locezos update [--no-bloom] [--dry-run]`: pulls `locezos` + `garden` (`--ff-only`) and blooms configs.
    - `locezos garden [status|doctor|bloom|update] [--hosts h1,h2] [--json] [--strict]`: parallel SSH fleet orchestration & health checks using optional `<garden>/garden.toml` (falls back to `<garden>/hosts/*`).

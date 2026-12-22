@@ -115,6 +115,8 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (["card", "--json"], "card"),
             (["status", "--json"], "status"),
             (["doctor", "--json", "--strict"], "doctor"),
+            (["context", "--json", "--no-doctor", "--no-probe"], "context"),
+            (["verify", "--weave", "--json"], "verify"),
             (["probe", "--json"], "probe"),
             (["update", "--no-bloom", "--dry-run"], "update"),
             (["garden", "status", "--hosts", "gentoo,mortis", "--json"], "garden"),
@@ -165,15 +167,38 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (bad / "packages").write_text("sys-apps/z\napp-misc/a\napp-misc/a\n", encoding="utf-8")
             (bad / "make.defaults").write_text('*/* CPU_FLAGS_X86="aes"\n', encoding="utf-8")
             (bad / "parent").write_text("../../mixins/nonexistent\n", encoding="utf-8")
+            (repo / "hosts" / "badbox").mkdir(parents=True, exist_ok=True)
+            (repo / "hosts" / "badbox" / "host.toml").write_text(
+                '[network]\nssh_port = 99999\nopen_ports = [80]\nforward_policy = "allow"\n',
+                encoding="utf-8",
+            )
+            (repo / "garden.toml").write_text('[hosts.badbox]\nunknown_key = true\nport = 0\n', encoding="utf-8")
+            (repo / "profiles" / "hardware.toml").write_text(
+                '[bad_rule]\nwhen = ["unknown_pred"]\nunknown_field = 1\n',
+                encoding="utf-8",
+            )
 
             msgs = "\n".join(f"{sev}:{msg}" for sev, _, msg in mixins.lint_repo(ctx, repo, is_upstream=True))
             self.assertIn("ERROR:Portage profiles forbid '*/*' wildcards", msgs)
             self.assertIn("ERROR:Portage profile package.use forbids 'USE_EXPAND:'", msgs)
             self.assertIn("ERROR:duplicate package atom: app-misc/a", msgs)
             self.assertIn("WARN:package list is not alphabetically sorted", msgs)
+            self.assertIn("ERROR:unknown key 'open_ports'", msgs)
+            self.assertIn("ERROR:invalid ssh_port 99999", msgs)
+            self.assertIn("ERROR:invalid forward_policy 'allow'", msgs)
+            self.assertIn("ERROR:unknown key 'unknown_key'", msgs)
+            self.assertIn("ERROR:unknown hardware predicate 'unknown_pred'", msgs)
+            self.assertIn("ERROR:unknown key 'unknown_field'", msgs)
 
         real_ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
         self.assertEqual(mixins.lint_repo(real_ctx, config.REPO_ROOT, is_upstream=True), [])
+        for skill_name in ("locezos", "locezos-garden"):
+            sp = config.REPO_ROOT / "skills" / skill_name / "SKILL.md"
+            self.assertTrue(sp.is_file(), f"Missing skill {sp}")
+            txt = sp.read_text(encoding="utf-8")
+            self.assertTrue(txt.startswith("---\n"), f"Skill {skill_name} missing YAML frontmatter")
+            self.assertIn(f"name: {skill_name}\n", txt)
+            self.assertIn("description:", txt)
         tomllib.loads((config.REPO_ROOT / "hosts" / "common" / "etc" / "locezos" / "starship.toml").read_text(encoding="utf-8"))
         json.loads((config.REPO_ROOT / "hosts" / "common" / "etc" / "locezos" / "fastfetch.jsonc").read_text(encoding="utf-8"))
         ET.fromstring((config.REPO_ROOT / "profiles" / "mixins" / "desktop-plasma" / "etc" / "fonts" / "local.conf").read_text(encoding="utf-8"))

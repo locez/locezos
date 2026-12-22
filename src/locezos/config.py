@@ -53,6 +53,17 @@ ATOM_RE = re.compile(
 USE_FLAG_RE = re.compile(r"^-?[A-Za-z0-9][A-Za-z0-9_@+.-]*$")
 CFG_PROTECT_RE = re.compile(r"^\._cfg\d{4}_")
 
+
+def validate_port_spec(token: str) -> bool:
+    """Validate a single TCP/UDP port ('443') or inclusive range ('61001-61999')."""
+    if "-" in token:
+        parts = token.split("-", 1)
+        if not (parts[0].isdigit() and parts[1].isdigit()):
+            return False
+        lo, hi = int(parts[0]), int(parts[1])
+        return 1 <= lo <= hi <= 65535
+    return token.isdigit() and 1 <= int(token) <= 65535
+
 INIT_PRESETS: dict[str, tuple[str, ...]] = {
     "server": ("binpkg", "base", "tools", "hardening", "tsshd"),
     "desktop": ("binpkg", "base", "tools", "dev", "desktop-plasma", "media"),

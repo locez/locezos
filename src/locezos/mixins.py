@@ -17,6 +17,16 @@ ATOM_RE = config.ATOM_RE
 USE_EXPAND_COLON_RE = re.compile(r"(?:^|\s)[A-Z][A-Z0-9_]+:")
 MAKE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
+MIXIN_META_KEYS = frozenset({
+    "tier", "arches", "overlays", "binpkg_friendly", "services",
+    "open_tcp", "open_udp", "forward_policy", "summary",
+})
+HARDWARE_RULE_KEYS = frozenset({"when", "mixins", "packages", "package_use", "services", "note"})
+HARDWARE_SIMPLE_PREDS = frozenset({"bare_metal", "vm", "container", "has_battery", "has_bluetooth", "has_wifi", "is_efi", "preset_mode"})
+HARDWARE_PREFIX_PREDS = ("arch:", "cpu:", "gpu:", "any_gpu:", "mixin:", "ram_le:", "ram_ge:")
+HOST_NET_KEYS = frozenset({"ssh_port", "open_tcp_ports", "open_udp_ports", "forward_policy"})
+GARDEN_HOST_KEYS = frozenset({"ssh", "port", "alias", "local"})
+
 
 @dataclass(frozen=True)
 class MixinInfo:
@@ -255,6 +265,74 @@ def _lint_profile_dir(ctx: Context, root: Path, prof_dir: Path) -> list[tuple[st
     return issues
 
 
+def _valid_hw_atom(pred: str) -> bool:
+    p = pred.strip()
+    if p.startswith("not:"):
+        p = p[4:].strip()
+    if p in HARDWARE_SIMPLE_PREDS:
+        return True
+    if p.startswith(("ram_le:", "ram_ge:")):
+        try:
+            float(p.split(":", 1)[1])
+            return True
+        except ValueError:
+            return False
+    return any(p.startswith(pfx) and len(p) > len(pfx) for pfx in HARDWARE_PREFIX_PREDS)
+
+
+def _lint_host_toml(path: Path, rel: str) -> list[tuple[str, str, str]]:
+    issues: list[tuple[str, str, str]] = []
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        return [("ERROR", rel, f"invalid TOML syntax: {exc}")]
+
+    net = data.get("network")
+    if net is None:
+        return issues
+    if not isinstance(net, dict):
+        return [("ERROR", f"{rel}[network]", "'network' must be a TOML table")]
+
+    for k in sorted(set(net) - HOST_NET_KEYS):
+        issues.append(("ERROR", f"{rel}[network]", f"unknown key {k!r} (allowed: {', '.join(sorted(HOST_NET_KEYS))})"))
+    if "ssh_port" in net:
+        sp = net["ssh_port"]
+        if not isinstance(sp, int) or isinstance(sp, bool) or not (1 <= sp <= 65535):
+            issues.append(("ERROR", f"{rel}[network]", f"invalid ssh_port {sp!r} (expected integer 1-65535)"))
+    for key in ("open_tcp_ports", "open_udp_ports"):
+        if key in net:
+            val = net[key]
+            if not isinstance(val, list) or any(not config.validate_port_spec(str(p)) for p in val):
+                issues.append(("ERROR", f"{rel}[network]", f"invalid {key} {val!r} (expected list of ports/ranges)"))
+    if "forward_policy" in net and net["forward_policy"] not in ("drop", "accept"):
+        issues.append(("ERROR", f"{rel}[network]", f"invalid forward_policy {net['forward_policy']!r} (expected 'drop' or 'accept')"))
+    return issues
+
+
+def _lint_garden_toml(path: Path) -> list[tuple[str, str, str]]:
+    issues: list[tuple[str, str, str]] = []
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        return [("ERROR", "garden.toml", f"invalid TOML syntax: {exc}")]
+    hosts = data.get("hosts")
+    if hosts is None:
+        return issues
+    if not isinstance(hosts, dict):
+        return [("ERROR", "garden.toml[hosts]", "'hosts' must be a TOML table")]
+    for hname, cfg in hosts.items():
+        if not isinstance(cfg, dict):
+            issues.append(("ERROR", f"garden.toml[hosts.{hname}]", "host entry must be a TOML table"))
+            continue
+        for k in sorted(set(cfg) - GARDEN_HOST_KEYS):
+            issues.append(("ERROR", f"garden.toml[hosts.{hname}]", f"unknown key {k!r} (allowed: {', '.join(sorted(GARDEN_HOST_KEYS))})"))
+        if "port" in cfg:
+            pt = cfg["port"]
+            if not isinstance(pt, int) or isinstance(pt, bool) or not (1 <= pt <= 65535):
+                issues.append(("ERROR", f"garden.toml[hosts.{hname}]", f"invalid port {pt!r} (expected integer 1-65535)"))
+    return issues
+
+
 def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str, str, str]]:
     issues: list[tuple[str, str, str]] = []
     manifest_path = root / "profiles" / "mixins.toml"
@@ -277,12 +355,21 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
             continue
         if name not in actual_mixins:
             issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"declared mixin has no directory under profiles/mixins/{name}"))
+        for k in sorted(set(meta) - MIXIN_META_KEYS):
+            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"unknown key {k!r} (allowed: {', '.join(sorted(MIXIN_META_KEYS))})"))
         if "tier" in meta and meta["tier"] not in VALID_TIERS:
             issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid tier {meta['tier']!r} (expected one of {', '.join(VALID_TIERS)})"))
         if "arches" in meta:
             arches = meta["arches"]
             if not isinstance(arches, list) or not arches or any(a not in VALID_ARCHES for a in arches):
                 issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid arches {arches!r} (expected subset of {', '.join(VALID_ARCHES)})"))
+        for pkey in ("open_tcp", "open_udp"):
+            if pkey in meta:
+                pv = meta[pkey]
+                if not isinstance(pv, list) or any(not config.validate_port_spec(str(p)) for p in pv):
+                    issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid {pkey} {pv!r}"))
+        if "forward_policy" in meta and meta["forward_policy"] not in ("drop", "accept"):
+            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid forward_policy {meta['forward_policy']!r} (expected 'drop' or 'accept')"))
         if is_upstream and not str(meta.get("summary", "")).strip():
             issues.append(("ERROR", f"profiles/mixins.toml[{name}]", "missing non-empty 'summary'"))
 
@@ -302,8 +389,29 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
             for rname, rule in hw_data.items():
                 if not isinstance(rule, dict) or not isinstance(rule.get("when"), list):
                     issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", "hardware rule must be a table with a 'when' list"))
+                    continue
+                for k in sorted(set(rule) - HARDWARE_RULE_KEYS):
+                    issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", f"unknown key {k!r} (allowed: {', '.join(sorted(HARDWARE_RULE_KEYS))})"))
+                for clause in rule["when"]:
+                    if not isinstance(clause, str) or not clause.strip():
+                        issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", f"invalid 'when' clause {clause!r}"))
+                        continue
+                    for opt in clause.split("|"):
+                        if not _valid_hw_atom(opt):
+                            issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", f"unknown hardware predicate {opt.strip()!r}"))
         except tomllib.TOMLDecodeError as exc:
             issues.append(("ERROR", "profiles/hardware.toml", f"invalid TOML syntax: {exc}"))
+
+    garden_toml = root / "garden.toml"
+    if garden_toml.is_file():
+        issues.extend(_lint_garden_toml(garden_toml))
+
+    hosts_dir = root / "hosts"
+    if hosts_dir.is_dir():
+        for hdir in sorted(hosts_dir.iterdir()):
+            ht = hdir / "host.toml"
+            if hdir.is_dir() and hdir.name != "common" and ht.is_file():
+                issues.extend(_lint_host_toml(ht, f"hosts/{hdir.name}/host.toml"))
 
     for sub in ("mixins", "hosts"):
         base = root / "profiles" / sub

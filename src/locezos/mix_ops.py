@@ -191,13 +191,7 @@ def list_installed_units(*, user: bool = False) -> list[str]:
 
 def validate_port_spec(token: str) -> bool:
     """Validate a single port ('443') or range ('61001-61999') for nftables/host.toml."""
-    if "-" in token:
-        parts = token.split("-", 1)
-        if not (parts[0].isdigit() and parts[1].isdigit()):
-            return False
-        lo, hi = int(parts[0]), int(parts[1])
-        return 1 <= lo <= hi <= 65535
-    return token.isdigit() and 1 <= int(token) <= 65535
+    return config.validate_port_spec(token)
 
 
 def _format_toml_value(val: object) -> str:

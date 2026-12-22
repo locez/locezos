@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, config, deploy, doctor, fleet, layers, packages, portage, system
+from locezos import ai, cli, config, deploy, doctor, fleet, layers, packages, portage, system
 from locezos.context import Context
 
 from helpers import make_temp_repo
@@ -292,6 +292,35 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             doc_data = json.loads(buf3.getvalue())
             self.assertTrue(doc_data["ok"])
             self.assertEqual(doc_data["hosts"][0]["host"], "alpha")
+
+            # AI-native `context --json` and `verify --json` (pass + fail on schema error)
+            cbuf = io.StringIO()
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(cbuf),
+            ):
+                ai.cmd_context(ctx, parser.parse_args(["--host", "alpha", "context", "--json", "--no-doctor", "--no-probe"]))
+            csnap = json.loads(cbuf.getvalue())
+            self.assertEqual(csnap["host"], "alpha")
+            self.assertIn("placement_rules", csnap)
+            self.assertIn("available_mixins", csnap)
+
+            vbuf = io.StringIO()
+            with contextlib.redirect_stdout(vbuf):
+                ai.cmd_verify(ctx, parser.parse_args(["--host", "alpha", "verify", "--json"]))
+            vrep = json.loads(vbuf.getvalue())
+            self.assertTrue(vrep["ok"])
+            self.assertTrue(vrep["lint"]["ok"])
+
+            # Introduce invalid host.toml key -> verify --json must fail cleanly with exit 1
+            (garden / "hosts" / "alpha" / "host.toml").write_text("[network]\nbad_field = 1\n", encoding="utf-8")
+            vbuf2 = io.StringIO()
+            with contextlib.redirect_stdout(vbuf2), self.assertRaises(SystemExit) as cm:
+                ai.cmd_verify(ctx, parser.parse_args(["--host", "alpha", "verify", "--json"]))
+            self.assertEqual(cm.exception.code, 1)
+            vrep2 = json.loads(vbuf2.getvalue())
+            self.assertFalse(vrep2["ok"])
+            self.assertGreaterEqual(vrep2["lint"]["errors"], 1)
 
     def test_services_layer_batches_systemctl_and_weave_autounmask_hint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

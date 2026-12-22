@@ -1,10 +1,11 @@
-NAME   ?= locezos
-HOST   ?= $(shell hostname)
-BINDIR ?= /usr/local/bin
-SUDO   := $(shell [ $$(id -u) -eq 0 ] || echo sudo)
-CLI    := ./bin/locezos --host $(HOST)
+NAME      ?= locezos
+HOST      ?= $(shell hostname)
+BINDIR    ?= /usr/local/bin
+SKILLSDIR ?= $(HOME)/.gemini/config/skills
+SUDO      := $(shell [ $$(id -u) -eq 0 ] || echo sudo)
+CLI       := ./bin/locezos --host $(HOST)
 
-.PHONY: help install completions test lint mixins card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check
+.PHONY: help install install-skills completions test lint mixins card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check verify context
 
 help:
 	@$(CLI) --help
@@ -36,6 +37,18 @@ install:
 		./bin/locezos completions zsh --name "$(NAME)" | $(SUDO) tee "/usr/share/zsh/site-functions/_$(NAME)" >/dev/null; \
 	fi
 	@echo "Installed $(BINDIR)/$(NAME) -> $(CURDIR)/bin/locezos (with fish/bash/zsh completions)"
+
+install-skills:
+	@mkdir -p "$(SKILLSDIR)"
+	@ln -sfn "$(CURDIR)/skills/locezos" "$(SKILLSDIR)/locezos"
+	@ln -sfn "$(CURDIR)/skills/locezos-garden" "$(SKILLSDIR)/locezos-garden"
+	@echo "Installed AI skills -> $(SKILLSDIR)/{locezos,locezos-garden}"
+
+verify:
+	@$(CLI) verify
+
+context:
+	@$(CLI) context --json
 
 card:
 	@$(CLI) card
