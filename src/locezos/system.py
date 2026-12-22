@@ -9,6 +9,7 @@ import stat
 from string import Template
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from . import config, ui
@@ -109,6 +110,8 @@ def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
     """Return {relative_etc_path: source_path} merged across 4 layers:
 
     framework common -> active mixins (DFS order) -> garden common -> host overrides.
+    Files ending with `.tmpl` map to the target path without `.tmpl` so static host files
+    override templates cleanly.
     """
     bases: list[Path] = []
     if spec.common_dirs:
@@ -124,8 +127,87 @@ def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
             continue
         for src in sorted(base.rglob("*")):
             if src.is_file():
-                result[src.relative_to(base)] = src
+                rel = src.relative_to(base)
+                if rel.suffix == ".tmpl":
+                    rel = rel.with_suffix("")
+                result[rel] = src
     return dict(sorted(result.items()))
+
+
+def load_host_config(spec: HostSpec) -> dict:
+    """Load optional declarative `hosts/<host>/host.toml` (returns {} if absent)."""
+    cfg_path = spec.host_dir / "host.toml"
+    if not cfg_path.is_file():
+        return {}
+    return tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def build_etc_template_vars(ctx: Context, spec: HostSpec) -> dict[str, str]:
+    """Compute cross-module template variables from `host.toml` + active mixins' manifests."""
+    host_cfg = load_host_config(spec)
+    net = host_cfg.get("network", {}) if isinstance(host_cfg.get("network"), dict) else {}
+
+    ssh_port = int(net.get("ssh_port", 22))
+    tcp_ports: list[str] = [str(ssh_port)]
+    udp_ports: list[str] = []
+    fwd_policy = str(net.get("forward_policy", "drop"))
+
+    for p in net.get("open_tcp_ports", ()):
+        s = str(p)
+        if s not in tcp_ports:
+            tcp_ports.append(s)
+    for p in net.get("open_udp_ports", ()):
+        s = str(p)
+        if s not in udp_ports:
+            udp_ports.append(s)
+
+    # Merge cross-module network declarations from active mixins' mixins.toml
+    manifests: dict[str, dict] = {}
+    for root in ([ctx.framework_root, ctx.garden_root] if ctx.is_split_garden else [ctx.framework_root]):
+        mp = root / "profiles" / "mixins.toml"
+        if mp.is_file():
+            data = tomllib.loads(mp.read_text(encoding="utf-8"))
+            for k, v in data.items():
+                if isinstance(v, dict):
+                    manifests[k] = {**manifests.get(k, {}), **v}
+
+    for mdir in spec.active_mixins:
+        meta = manifests.get(mdir.name, {})
+        for p in meta.get("open_tcp", ()):
+            s = str(p)
+            if s not in tcp_ports:
+                tcp_ports.append(s)
+        for p in meta.get("open_udp", ()):
+            s = str(p)
+            if s not in udp_ports:
+                udp_ports.append(s)
+        if meta.get("forward_policy") == "accept" and "forward_policy" not in net:
+            fwd_policy = "accept"
+
+    if udp_ports:
+        udp_lines = "\n".join(f"        udp dport {p} accept" for p in udp_ports)
+        udp_block = f"\n\n        # Open inbound UDP ports (host.toml & active mixins)\n{udp_lines}"
+    else:
+        udp_block = ""
+
+    return {
+        "host": spec.host,
+        "ssh_port": str(ssh_port),
+        "sshd_port_line": f"\nPort {ssh_port}" if ssh_port != 22 else "",
+        "tcp_ports": ", ".join(tcp_ports),
+        "udp_block": udp_block,
+        "fwd_policy": fwd_policy,
+        "fwd_note": "  # allow container/bridge forwarding" if fwd_policy == "accept" else "",
+    }
+
+
+def read_etc_content(ctx: Context, spec: HostSpec, src: Path, tmpl_vars: dict[str, str] | None = None) -> bytes:
+    """Read raw file bytes, or render `.tmpl` files using cross-module host/mixin variables."""
+    if src.suffix == ".tmpl":
+        vars_map = tmpl_vars if tmpl_vars is not None else build_etc_template_vars(ctx, spec)
+        rendered = Template(src.read_text(encoding="utf-8")).substitute(vars_map)
+        return rendered.encode("utf-8")
+    return src.read_bytes()
 
 
 def collect_service_entries(spec: HostSpec, filename: str) -> list[tuple[str, bool]]:

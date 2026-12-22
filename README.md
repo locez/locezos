@@ -28,13 +28,13 @@
     </td>
     <td width="50%" valign="top">
       <strong>🪄 Modern Shell, System &amp; Wayland Defaults</strong><br/>
-      <code>fish</code> + Sakura <code>starship</code> + <code>zoxide</code> + <code>atuin</code> + <code>fzf/fd</code> + <code>eza/bat</code> + TrueColor <code>tmux</code>, compressed <code>zstd</code> ZRAM, BBR + modern <code>sysctl</code>, bounded <code>journald</code>, crisp Fontconfig &amp; Wayland desktop defaults—all non-intrusive under <code>/etc</code>.
+      <code>fish</code> + Sakura <code>starship</code> + <code>zoxide</code> + <code>atuin</code> + <code>fzf/fd</code> + <code>eza/bat</code> + TrueColor <code>tmux</code>, BBR + modern <code>sysctl</code>, bounded <code>journald</code>, crisp Fontconfig, Wayland defaults &amp; declarative <code>hardware.toml</code> auto-tuning—all non-intrusive under <code>/etc</code>.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>🛡️ Hardened Servers &amp; One-Shot Deploy</strong><br/>
-      Declarative <code>sshd</code> (pubkey-only), stateful <code>nftables</code>, and <code>fail2ban</code> out of the box. Even wipe &amp; convert a Debian/Ubuntu VPS into LocezOS over SSH in one command.
+      <strong>🛡️ Hardened Servers &amp; Cross-Module Wiring</strong><br/>
+      Declarative <code>sshd</code> (pubkey-only), stateful <code>nftables</code>, and <code>fail2ban</code> rendered dynamically from <code>host.toml</code> + active mixins (adding <code>tsshd</code> or <code>containers</code> auto-wires firewall rules). Even wipe &amp; convert a Debian/Ubuntu VPS into LocezOS over SSH in one command.
     </td>
     <td width="50%" valign="top">
       <strong>🌿 Your Name, Your Garden, Your Plugins</strong><br/>
@@ -166,6 +166,6 @@ Run `locezos mixins` anytime for a live view of upstream mixins and your persona
 
 ## ✦ Safety Guarantees
 
-- **Zero collateral overwrites**: `locezos bloom portage` ignores unmanaged tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `env/clang.conf`); `locezos bloom etc` only installs whitelisted files and never deletes unmanaged `/etc` files.
+- **Zero collateral overwrites & safe orphan pruning**: `locezos bloom portage` ignores unmanaged tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `env/clang.conf`); `locezos bloom etc` tracks managed files in `/var/lib/locezos/managed-etc.json`, pruning removed mixin files only when untouched on disk and never touching hand-edited or unmanaged `/etc` files.
 - **Anti-clobber kernel `.config`**: `locezos bloom` only seeds `/usr/src/linux/.config` when missing; it never overwrites a modified `.config` unless you explicitly run `locezos bloom kernel`.
 - **Clean `@world` hygiene**: ad-hoc `emerge` experiments stay isolated in `/var/lib/portage/world`, while `locezos gather` and `locezos prune` fold or trim them cleanly.

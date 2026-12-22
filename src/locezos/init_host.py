@@ -31,45 +31,6 @@ def render_motd(ctx: Context, host: str, arch_label: str, preset: str) -> str:
     )
 
 
-def render_nftables_conf(ssh_port: int, *, containers: bool, tsshd: bool = False) -> str:
-    fwd_policy = "accept" if containers else "drop"
-    fwd_note = "  # allow container/k0s bridge forwarding" if containers else ""
-    udp_block = (
-        "\n\n        # Weak-network UDP roaming (tsshd / trzsz-ssh)\n"
-        "        udp dport 61001-61999 accept"
-        if tsshd
-        else ""
-    )
-    return system.render_template(
-        "host/nftables.conf.tmpl",
-        ssh_port=ssh_port,
-        fwd_policy=fwd_policy,
-        fwd_note=fwd_note,
-        udp_block=udp_block,
-    )
-
-
-def write_hardening_overrides(host_dir: Path, ssh_port: int, *, containers: bool, tsshd: bool) -> None:
-    """Write ONLY host-specific overrides over profiles/mixins/hardening/etc/ defaults."""
-    etc_dir = host_dir / "etc"
-    if ssh_port != 22:
-        sshd_conf = etc_dir / "ssh" / "sshd_config.d" / "90-locezos-hardening.conf"
-        sshd_conf.parent.mkdir(parents=True, exist_ok=True)
-        sshd_conf.write_text(system.render_template("host/sshd-port.conf.tmpl", ssh_port=ssh_port), encoding="utf-8")
-
-        f2b_conf = etc_dir / "fail2ban" / "jail.d" / "10-sshd.local"
-        f2b_conf.parent.mkdir(parents=True, exist_ok=True)
-        f2b_conf.write_text(system.render_template("host/fail2ban-sshd.local.tmpl", ssh_port=ssh_port), encoding="utf-8")
-
-    if ssh_port != 22 or containers or tsshd:
-        nft_conf = etc_dir / "nftables.conf"
-        nft_conf.parent.mkdir(parents=True, exist_ok=True)
-        nft_conf.write_text(
-            render_nftables_conf(ssh_port, containers=containers, tsshd=tsshd),
-            encoding="utf-8",
-        )
-
-
 def cmd_seed(ctx: Context, args: argparse.Namespace) -> None:
     dest = Path(args.path or f"~/{ctx.prog}-blooms").expanduser().resolve()
     if dest == ctx.framework_root.resolve():
@@ -159,19 +120,16 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
 
     hw = hardware.probe_hardware(arch) if (is_native and not getattr(args, "no_probe", False)) else None
 
-    # Smart low-RAM auto-zram (only for binpkg hosts when using presets, never pulls Rust on --no-binpkg)
-    auto_notes: list[str] = []
-    if (
-        hw is not None
-        and not args.mixins
-        and use_binpkg
-        and not hw.is_container
-        and 0 < hw.ram_gib <= hardware.LOW_RAM_ZRAM_GIB
-        and "zram" in available
-        and "zram" not in selected
-    ):
-        selected.append("zram")
-        auto_notes.append(f"zram mixin auto-enabled ({hw.ram_gib:.1f} GiB RAM)")
+    # Evaluate declarative profiles/hardware.toml rules (zero hardcoded hardware if/else!)
+    hw_tuning = (
+        hardware.evaluate_hardware_rules(ctx, hw, selected_mixins=selected, preset_mode=not bool(args.mixins))
+        if hw is not None
+        else hardware.HardwareTuning((), (), (), (), ())
+    )
+    for m in hw_tuning.mixins:
+        if m in available and m not in selected:
+            selected.append(m)
+    auto_notes: list[str] = list(hw_tuning.notes)
 
     for m in selected:
         info = available[m]
@@ -232,37 +190,13 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
             md_lines.append('# VIDEO_CARDS="-* intel"  # Set your GPU drivers (amdgpu/radeonsi/nvidia/intel)')
     (prof_dir / "make.defaults").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
 
-    # Hardware-specific host packages, USE & services (keeps upstream mixins 100% lean!)
-    host_pkgs: list[str] = []
-    host_use_lines: list[str] = []
-    host_svcs: list[str] = []
-    if hw is not None and "desktop-plasma" in selected:
-        if hw.has_battery:
-            host_pkgs.append("sys-power/power-profiles-daemon")
-            host_svcs.append("power-profiles-daemon.service")
-            auto_notes.append("laptop battery -> power-profiles-daemon")
-        if hw.has_bluetooth:
-            host_use_lines.append("kde-plasma/plasma-meta bluetooth")
-            host_svcs.append("bluetooth.service")
-            auto_notes.append("Bluetooth controller -> plasma-meta bluetooth + bluetooth.service")
-        if not hw.is_vm:
-            if hw.has_wifi or any(v in hw.gpu_vendors for v in ("amd", "intel", "nvidia")):
-                host_pkgs.append("sys-kernel/linux-firmware")
-                auto_notes.append("bare-metal GPU/Wi-Fi -> sys-kernel/linux-firmware")
-            if hw.cpu_vendor == "GenuineIntel" and arch == "amd64":
-                host_pkgs.append("sys-firmware/intel-microcode")
-                auto_notes.append("Intel CPU -> sys-firmware/intel-microcode")
-            if "nvidia" in hw.gpu_vendors:
-                host_pkgs.append("x11-drivers/nvidia-drivers")
-                auto_notes.append("NVIDIA GPU -> x11-drivers/nvidia-drivers")
-
     pkg_lines = [
         f"# Host-only packages for {name} (prefix with '-' to exclude an inherited mixin package)",
-        *sorted(set(host_pkgs)),
+        *hw_tuning.packages,
     ]
     (prof_dir / "packages").write_text("\n".join(pkg_lines) + "\n", encoding="utf-8")
-    if host_use_lines:
-        use_text = f"# Hardware-detected USE flags for {name}\n" + "\n".join(sorted(set(host_use_lines))) + "\n"
+    if hw_tuning.package_use:
+        use_text = f"# Hardware-detected USE flags for {name}\n" + "\n".join(hw_tuning.package_use) + "\n"
         (prof_dir / "package.use").write_text(use_text, encoding="utf-8")
 
     desc_path = ctx.garden_root / "profiles" / "profiles.desc"
@@ -325,15 +259,21 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     (kw_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
     (use_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
 
-    # Mixin services & hardening /etc defaults are inherited live by bloom; only write host overrides here.
+    # Mixin services & hardening templates are evaluated dynamically by bloom; only write host.toml if custom SSH port.
     svc_base = system.render_template("host/services.tmpl", host=name).rstrip("\n")
-    if host_svcs:
-        svc_base += "\n" + "\n".join(sorted(set(host_svcs)))
+    if hw_tuning.services:
+        svc_base += "\n" + "\n".join(hw_tuning.services)
     (host_dir / "services").write_text(svc_base + "\n", encoding="utf-8")
-    if "hardening" in selected:
-        write_hardening_overrides(
-            host_dir, args.ssh_port, containers=("containers" in selected), tsshd=("tsshd" in selected),
+
+    host_toml = host_dir / "host.toml"
+    if args.ssh_port != 22:
+        host_toml.write_text(
+            f"# Declarative host parameters (cross-module wiring for hardening/nftables/fail2ban/sshd)\n"
+            f"[network]\nssh_port = {args.ssh_port}\n",
+            encoding="utf-8",
         )
+    elif host_toml.is_file():
+        host_toml.unlink()
 
     motd_path = host_dir / "etc" / "motd"
     motd_path.parent.mkdir(parents=True, exist_ok=True)

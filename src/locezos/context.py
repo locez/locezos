@@ -20,6 +20,7 @@ class Context:
     kernel_link: Path = config.KERNEL_LINK
     kernel_dotconfig: Path = config.KERNEL_DOTCONFIG
     proc_config_gz: Path = config.PROC_CONFIG_GZ
+    etc_manifest_path: Path = Path("/var/lib/locezos/managed-etc.json")
 
     @classmethod
     def from_cli(cls, garden_arg: str | Path | None = None) -> Context:
@@ -78,10 +79,11 @@ class HostSpec:
 
 @dataclass(frozen=True)
 class EtcChange:
-    action: str  # "NEW" | "UPDATE"
+    action: str  # "NEW" | "UPDATE" | "PRUNE" | "KEEP_MODIFIED"
     dst: Path
-    src: Path
+    src: Path | None
     mode: int
+    content: bytes | None = None
 
 
 @dataclass(frozen=True)

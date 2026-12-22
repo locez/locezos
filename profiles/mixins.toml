@@ -63,6 +63,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
+forward_policy = "accept"
 summary = "Docker, QEMU & Kubernetes CLI (kubectl, helm)"
 
 [embedded]
@@ -143,4 +144,5 @@ arches = ["amd64", "arm64"]
 overlays = ["locez"]
 binpkg_friendly = true
 services = []
+open_udp = ["61001-61999"]
 summary = "Weak-network UDP roaming SSH server (trzsz-ssh, UDP 61001-61999)"

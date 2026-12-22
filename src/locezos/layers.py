@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import filecmp
 import gzip
+import hashlib
+import json
 from pathlib import Path
 import shutil
+import tempfile
 from typing import Protocol
 
 from . import portage, system, ui
@@ -31,114 +33,194 @@ class ReloadHook:
     require_enabled_or_active_unit: str | None = None
 
 
-# ---------------------------------------------------------------------------
-# Pure inspection & planning functions (no stdout, no side effects)
-# ---------------------------------------------------------------------------
-
-def plan_etc(spec: HostSpec, etc_root: Path = Path("/etc")) -> list[EtcChange]:
-    diffs: list[EtcChange] = []
-    for rel, src in system.collect_etc_map(spec).items():
-        dst = etc_root / rel
-        want = system.desired_mode(src)
-        if not dst.is_file():
-            diffs.append(EtcChange("NEW", dst, src, want))
-        elif not filecmp.cmp(src, dst, shallow=False) or system.current_mode(dst) != want:
-            diffs.append(EtcChange("UPDATE", dst, src, want))
-    return diffs
+@dataclass(frozen=True)
+class EtcHookRule:
+    exact: tuple[Path, ...]
+    prefixes: tuple[tuple[str, ...], ...]
+    hook: ReloadHook
 
 
-def plan_etc_hooks(changed_rels: list[Path]) -> list[ReloadHook]:
-    """Derive safe, ordered post-install reload hooks from changed /etc relative paths."""
-    hooks: list[ReloadHook] = []
-    seen: set[str] = set()
-
-    def _add(hook: ReloadHook) -> None:
-        if hook.name not in seen:
-            seen.add(hook.name)
-            hooks.append(hook)
-
-    has_systemd = any(
-        len(r.parts) >= 2 and r.parts[0] == "systemd" and r.parts[1] in ("system", "system.conf.d")
-        for r in changed_rels
-    )
-    if has_systemd:
-        _add(ReloadHook(
+# Declarative /etc path -> safe post-install reload hook table (evaluated in declared order)
+ETC_HOOK_RULES: tuple[EtcHookRule, ...] = (
+    EtcHookRule(
+        exact=(),
+        prefixes=(("systemd", "system"), ("systemd", "system.conf.d")),
+        hook=ReloadHook(
             name="systemd-reload",
             label="systemctl daemon-reload",
             apply_cmd=("systemctl", "daemon-reload"),
             require_bin="systemctl",
-        ))
-
-    if any(r == Path("sysctl.conf") or (r.parts and r.parts[0] == "sysctl.d") for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(Path("sysctl.conf"),),
+        prefixes=(("sysctl.d",),),
+        hook=ReloadHook(
             name="sysctl",
             label="sysctl --system",
             apply_cmd=("sysctl", "--system"),
             require_bin="sysctl",
-        ))
-
-    if any(len(r.parts) >= 2 and r.parts[:2] == ("udev", "rules.d") for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(),
+        prefixes=(("udev", "rules.d"),),
+        hook=ReloadHook(
             name="udev",
             label="udevadm control --reload-rules",
             apply_cmd=("udevadm", "control", "--reload-rules"),
             require_bin="udevadm",
-        ))
-
-    if any(r == Path("locale.gen") for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(Path("locale.gen"),),
+        prefixes=(),
+        hook=ReloadHook(
             name="locale-gen",
             label="locale-gen",
             apply_cmd=("locale-gen",),
             require_bin="locale-gen",
-        ))
-
-    if any(r == Path("ssh/sshd_config") or (len(r.parts) >= 2 and r.parts[:2] == ("ssh", "sshd_config.d")) for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(Path("ssh/sshd_config"),),
+        prefixes=(("ssh", "sshd_config.d"),),
+        hook=ReloadHook(
             name="sshd",
             label="sshd -t && systemctl reload sshd.service",
             validate_cmd=("sshd", "-t"),
             apply_cmd=("systemctl", "reload", "sshd.service"),
             require_bin="sshd",
             require_active_unit="sshd.service",
-        ))
-
-    if any(r == Path("nftables.conf") or (r.parts and r.parts[0] == "nftables.d") for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(Path("nftables.conf"),),
+        prefixes=(("nftables.d",),),
+        hook=ReloadHook(
             name="nftables",
             label="nft -c -f /etc/nftables.conf && systemctl restart nftables-load.service",
             validate_cmd=("nft", "-c", "-f", "/etc/nftables.conf"),
             apply_cmd=("systemctl", "restart", "nftables-load.service"),
             require_bin="nft",
             require_enabled_or_active_unit="nftables-load.service",
-        ))
-
-    if any(r.parts and r.parts[0] == "fail2ban" for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(),
+        prefixes=(("fail2ban",),),
+        hook=ReloadHook(
             name="fail2ban",
             label="systemctl reload-or-restart fail2ban.service",
             apply_cmd=("systemctl", "reload-or-restart", "fail2ban.service"),
             require_bin="systemctl",
             require_active_unit="fail2ban.service",
-        ))
-
-    if any(len(r.parts) >= 2 and r.parts[:2] == ("systemd", "journald.conf.d") for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(),
+        prefixes=(("systemd", "journald.conf.d"),),
+        hook=ReloadHook(
             name="journald",
             label="systemctl reload-or-restart systemd-journald.service",
             apply_cmd=("systemctl", "reload-or-restart", "systemd-journald.service"),
             require_bin="systemctl",
             require_active_unit="systemd-journald.service",
-        ))
-
-    if any(r.parts and r.parts[0] == "fonts" for r in changed_rels):
-        _add(ReloadHook(
+        ),
+    ),
+    EtcHookRule(
+        exact=(),
+        prefixes=(("fonts",),),
+        hook=ReloadHook(
             name="fontconfig",
             label="fc-cache -f",
             apply_cmd=("fc-cache", "-f"),
             require_bin="fc-cache",
-        ))
+        ),
+    ),
+)
 
+
+# ---------------------------------------------------------------------------
+# Pure inspection & planning functions (no stdout, no side effects)
+# ---------------------------------------------------------------------------
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_etc_manifest(path: Path) -> dict[str, str]:
+    """Read {relative_etc_path: sha256} ownership manifest (empty dict if missing/unreadable)."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        files = data.get("files", {})
+        return {str(k): str(v) for k, v in files.items()} if isinstance(files, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_etc_manifest(path: Path, files: dict[str, str], *, sudo: bool = True) -> None:
+    payload = json.dumps({"files": dict(sorted(files.items()))}, indent=2) + "\n"
+    if not sudo:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+        return
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+        tf.write(payload)
+        tmp_path = Path(tf.name)
+    try:
+        system.run(["install", "-D", "-m", "644", "-o", "root", "-g", "root", str(tmp_path), str(path)], sudo=True)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def plan_etc(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc")) -> list[EtcChange]:
+    diffs: list[EtcChange] = []
+    etc_map = system.collect_etc_map(spec)
+    tmpl_vars = system.build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
+
+    for rel, src in etc_map.items():
+        dst = etc_root / rel
+        want_mode = system.desired_mode(src)
+        want_bytes = system.read_etc_content(ctx, spec, src, tmpl_vars)
+        if not dst.is_file():
+            diffs.append(EtcChange("NEW", dst, src, want_mode, want_bytes))
+        elif dst.read_bytes() != want_bytes or system.current_mode(dst) != want_mode:
+            diffs.append(EtcChange("UPDATE", dst, src, want_mode, want_bytes))
+
+    # Declarative /etc garbage collection: only prune files previously installed by LocezOS
+    # whose live content has NOT been hand-modified by the user.
+    prev_manifest = load_etc_manifest(ctx.etc_manifest_path)
+    declared_keys = {rel.as_posix() for rel in etc_map}
+    for rel_str, recorded_hash in sorted(prev_manifest.items()):
+        if rel_str in declared_keys:
+            continue
+        dst = etc_root / rel_str
+        if not dst.is_file():
+            continue
+        try:
+            live_hash = _sha256_bytes(dst.read_bytes())
+        except OSError:
+            continue
+        if live_hash == recorded_hash:
+            diffs.append(EtcChange("PRUNE", dst, None, 0))
+        else:
+            diffs.append(EtcChange("KEEP_MODIFIED", dst, None, 0))
+    return diffs
+
+
+def plan_etc_hooks(changed_rels: list[Path]) -> list[ReloadHook]:
+    """Derive safe, ordered post-install reload hooks from changed /etc relative paths."""
+    hooks: list[ReloadHook] = []
+    for rule in ETC_HOOK_RULES:
+        matched = any(
+            r in rule.exact or any(len(r.parts) >= len(pfx) and r.parts[: len(pfx)] == pfx for pfx in rule.prefixes)
+            for r in changed_rels
+        )
+        if matched:
+            hooks.append(rule.hook)
     return hooks
 
 
@@ -291,37 +373,75 @@ class PortageLayer:
         return portage.apply_portage(ctx, spec, dry_run=dry_run)
 
 
+def _snapshot_etc_hashes(ctx: Context, spec: HostSpec) -> dict[str, str]:
+    etc_map = system.collect_etc_map(spec)
+    tmpl_vars = system.build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
+    return {
+        rel.as_posix(): _sha256_bytes(system.read_etc_content(ctx, spec, src, tmpl_vars))
+        for rel, src in etc_map.items()
+    }
+
+
 class EtcLayer:
     name = "etc"
 
     def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
         ui.heading(f"/etc whitelisted configs ({'preview, ' if dry_run else ''}host={spec.host})")
-        diffs = plan_etc(spec)
+        diffs = plan_etc(ctx, spec)
         if not diffs:
+            if not dry_run and not ctx.etc_manifest_path.is_file():
+                save_etc_manifest(ctx.etc_manifest_path, _snapshot_etc_hashes(ctx, spec), sudo=True)
             ui.ok("All managed /etc files are already in bloom")
             return False
 
-        changed_rels = [ch.dst.relative_to(Path("/etc")) for ch in diffs]
+        changed_rels = [
+            ch.dst.relative_to(Path("/etc"))
+            for ch in diffs
+            if ch.action in ("NEW", "UPDATE") or (ch.action == "PRUNE" and ch.dst.name != "nftables.conf")
+        ]
         hooks = plan_etc_hooks(changed_rels)
 
         for ch in diffs:
-            rel_src = ctx.rel_display(ch.src)
-            if dry_run:
-                ui.warn(f"[{ch.action}] {ch.dst} ({ch.mode:o}) <- {rel_src}")
+            if ch.action == "PRUNE":
+                if dry_run:
+                    ui.warn(f"[PRUNE] {ch.dst} (no longer declared by active mixins/host)")
+                else:
+                    ui.info(f"Pruning orphaned {ch.dst}")
+                    system.run(["rm", "-f", str(ch.dst)], sudo=True)
+            elif ch.action == "KEEP_MODIFIED":
+                ui.warn(f"[KEEP]  {ch.dst} (removed from config, but modified on disk — remove manually if unwanted)")
             else:
-                ui.info(f"Installing {ch.dst} ({ch.mode:o})")
-                system.run(
-                    ["install", "-D", "-m", f"{ch.mode:o}", "-o", "root", "-g", "root", str(ch.src), str(ch.dst)],
-                    sudo=True,
-                )
+                assert ch.src is not None
+                rel_src = ctx.rel_display(ch.src)
+                if dry_run:
+                    ui.warn(f"[{ch.action}] {ch.dst} ({ch.mode:o}) <- {rel_src}")
+                else:
+                    ui.info(f"Installing {ch.dst} ({ch.mode:o})")
+                    if ch.src.suffix == ".tmpl" and ch.content is not None:
+                        with tempfile.NamedTemporaryFile("wb", delete=False) as tf:
+                            tf.write(ch.content)
+                            tmp_path = Path(tf.name)
+                        try:
+                            system.run(
+                                ["install", "-D", "-m", f"{ch.mode:o}", "-o", "root", "-g", "root", str(tmp_path), str(ch.dst)],
+                                sudo=True,
+                            )
+                        finally:
+                            tmp_path.unlink(missing_ok=True)
+                    else:
+                        system.run(
+                            ["install", "-D", "-m", f"{ch.mode:o}", "-o", "root", "-g", "root", str(ch.src), str(ch.dst)],
+                            sudo=True,
+                        )
 
         if dry_run:
             for hook in hooks:
                 ui.info(f"[HOOK] {hook.label}")
         else:
+            save_etc_manifest(ctx.etc_manifest_path, _snapshot_etc_hashes(ctx, spec), sudo=True)
             run_etc_hooks(hooks)
             ui.ok("Applied managed /etc files")
-        return True
+        return any(ch.action != "KEEP_MODIFIED" for ch in diffs)
 
 
 class ServicesLayer:

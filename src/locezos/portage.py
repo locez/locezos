@@ -11,7 +11,7 @@ from pathlib import Path
 from . import config, system, ui
 from .context import Context, HostSpec
 
-PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "mixins.toml", "README.md")
+PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "mixins.toml", "hardware.toml", "README.md")
 
 
 def _exclude_args(patterns: tuple[str, ...]) -> list[str]:

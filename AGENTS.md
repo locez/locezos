@@ -7,9 +7,12 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `hardware`, `layers`, `portage`, `mixins`, `mix`, `mix_ui`, `mix_tui`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
-- **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
-  - Mixins may ship `etc/` files and `services` / `user-services` alongside Portage files; `locezos bloom` merges `/etc` across `framework common -> active mixins -> garden common -> host` and excludes non-Portage files when syncing `/var/db/repos/`.
+- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `hardware`, `layers`, `portage`, `mixins`, `mix`, `draft`, `mix_ui`, `mix_tui`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
+  - **Frozen Core Engine Rule**: Keep the Python engine thin, generic, and data-driven. Add new features via data (`profiles/mixins/`, `profiles/mixins.toml`, `profiles/hardware.toml`, `etc/*.tmpl`, `hosts/<host>/host.toml`) or standalone `<garden>/plugins/<name>` scripts rather than adding domain-specific `if/else` logic to Python.
+- **`profiles/mixins/<domain>/`, `profiles/mixins.toml` & `profiles/hardware.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
+  - Mixins may ship static `etc/` files, parameterized `etc/*.tmpl` files (rendered dynamically by `locezos bloom` from `hosts/<host>/host.toml` + active mixins' `open_tcp`/`open_udp`/`forward_policy` metadata), and `services` / `user-services` alongside Portage files.
+  - `locezos bloom etc` tracks owned files in `/var/lib/locezos/managed-etc.json` and automatically prunes orphaned files when a mixin is removed (only if untouched on disk; never modifies unmanaged `/etc` files).
+  - Hardware auto-tuning during `locezos init` is driven declaratively by `profiles/hardware.toml` (extensible/overridable via `<garden>/profiles/hardware.toml`).
   - Keep `packages` alphabetically sorted, avoid global `USE` flags in core mixins (maximize `binpkg` hits), and document every `package.accept_keywords` entry with a `#` comment.
   - Every upstream mixin directory must be registered in `profiles/mixins.toml` (`tier`, `arches`, `overlays`, `binpkg_friendly`, `services`, `summary`).
 - **`profiles/hosts/<host>/` & `hosts/<host>/`** (in your garden repository, e.g. `~/locezos-blooms`, or locally in single-repo mode):

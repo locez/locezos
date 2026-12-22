@@ -311,6 +311,16 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
                 if m not in actual_mixins:
                     issues.append(("ERROR", f"INIT_PRESETS[{preset}]", f"preset references unknown mixin '{m}'"))
 
+    hw_path = root / "profiles" / "hardware.toml"
+    if hw_path.is_file():
+        try:
+            hw_data = tomllib.loads(hw_path.read_text(encoding="utf-8"))
+            for rname, rule in hw_data.items():
+                if not isinstance(rule, dict) or not isinstance(rule.get("when"), list):
+                    issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", "hardware rule must be a table with a 'when' list"))
+        except tomllib.TOMLDecodeError as exc:
+            issues.append(("ERROR", "profiles/hardware.toml", f"invalid TOML syntax: {exc}"))
+
     for sub in ("mixins", "hosts"):
         base = root / "profiles" / sub
         if not base.is_dir():

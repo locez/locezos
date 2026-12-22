@@ -1,0 +1,39 @@
+# LocezOS declarative hardware auto-tuning rules (evaluated during `locezos init`).
+# Personal gardens may add or override rules in `<garden>/profiles/hardware.toml`.
+#
+# Supported predicates in `when` (all items in list are ANDed; use `|` for OR, `not:` for negation):
+#   bare_metal | vm | container | has_battery | has_bluetooth | has_wifi | is_efi | preset_mode
+#   arch:<amd64|arm64> | cpu:<vendor> | gpu:<vendor> | any_gpu:<v1,v2,...>
+#   ram_le:<GiB> | ram_ge:<GiB> | mixin:<name>
+
+[low-ram-zram]
+when = ["ram_le:4.5", "not:container", "mixin:binpkg", "preset_mode"]
+mixins = ["zram"]
+note = "low RAM -> zram mixin"
+
+[laptop-power]
+when = ["has_battery", "mixin:desktop-plasma"]
+packages = ["sys-power/power-profiles-daemon"]
+services = ["power-profiles-daemon.service"]
+note = "laptop battery -> power-profiles-daemon"
+
+[desktop-bluetooth]
+when = ["has_bluetooth", "mixin:desktop-plasma"]
+package_use = ["kde-plasma/plasma-meta bluetooth"]
+services = ["bluetooth.service"]
+note = "Bluetooth controller -> plasma-meta bluetooth + bluetooth.service"
+
+[bare-metal-firmware]
+when = ["bare_metal", "any_gpu:amd,intel,nvidia|has_wifi", "mixin:desktop-plasma"]
+packages = ["sys-kernel/linux-firmware"]
+note = "bare-metal GPU/Wi-Fi -> sys-kernel/linux-firmware"
+
+[intel-microcode]
+when = ["bare_metal", "cpu:GenuineIntel", "arch:amd64", "mixin:desktop-plasma"]
+packages = ["sys-firmware/intel-microcode"]
+note = "Intel CPU -> sys-firmware/intel-microcode"
+
+[nvidia-desktop]
+when = ["bare_metal", "gpu:nvidia", "mixin:desktop-plasma"]
+packages = ["x11-drivers/nvidia-drivers"]
+note = "NVIDIA GPU -> x11-drivers/nvidia-drivers"

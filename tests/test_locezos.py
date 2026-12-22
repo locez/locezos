@@ -26,9 +26,22 @@ def _make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool
             "nftables-load.service\nfail2ban.service\n",
             encoding="utf-8",
         )
-        h_etc = root / "profiles" / "mixins" / "hardening" / "etc" / "ssh" / "sshd_config.d"
-        h_etc.mkdir(parents=True, exist_ok=True)
-        (h_etc / "90-locezos-hardening.conf").write_text("PasswordAuthentication no\n", encoding="utf-8")
+        h_etc = root / "profiles" / "mixins" / "hardening" / "etc"
+        (h_etc / "ssh" / "sshd_config.d").mkdir(parents=True, exist_ok=True)
+        (h_etc / "ssh" / "sshd_config.d" / "90-locezos-hardening.conf.tmpl").write_text(
+            "# Hardening$sshd_port_line\nPasswordAuthentication no\n",
+            encoding="utf-8",
+        )
+        (h_etc / "fail2ban" / "jail.d").mkdir(parents=True, exist_ok=True)
+        (h_etc / "fail2ban" / "jail.d" / "10-sshd.local.tmpl").write_text(
+            "[sshd]\nport = $ssh_port\n",
+            encoding="utf-8",
+        )
+        (h_etc / "nftables.conf.tmpl").write_text(
+            "tcp dport { $tcp_ports } accept$udp_block\n"
+            "hook forward priority filter; policy $fwd_policy;$fwd_note\n",
+            encoding="utf-8",
+        )
         (root / "profiles" / "mixins" / "desktop-plasma" / "services").write_text(
             "NetworkManager.service\nsddm.service\n",
             encoding="utf-8",
@@ -39,12 +52,16 @@ def _make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool
             '[zram]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "ZRAM"\n\n'
             '[tools]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Tools"\n\n'
             '[hardening]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["nftables-load.service", "fail2ban.service"]\nsummary = "Hardening"\n\n'
-            '[tsshd]\ntier = "extra"\narches = ["amd64", "arm64"]\noverlays = ["locez"]\nsummary = "tsshd"\n\n'
-            '[containers]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Containers"\n\n'
+            '[tsshd]\ntier = "extra"\narches = ["amd64", "arm64"]\noverlays = ["locez"]\nopen_udp = ["61001-61999"]\nsummary = "tsshd"\n\n'
+            '[containers]\ntier = "core"\narches = ["amd64", "arm64"]\nforward_policy = "accept"\nsummary = "Containers"\n\n'
             '[dev]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Dev"\n\n'
             '[desktop-plasma]\ntier = "desktop"\narches = ["amd64", "arm64"]\nservices = ["NetworkManager.service", "sddm.service"]\nsummary = "Plasma"\n\n'
             '[media]\ntier = "desktop"\narches = ["amd64", "arm64"]\nsummary = "Media"\n\n'
             '[gaming]\ntier = "extra"\narches = ["amd64"]\noverlays = ["steam-overlay", "locez"]\nsummary = "Gaming"\n',
+            encoding="utf-8",
+        )
+        (root / "profiles" / "hardware.toml").write_text(
+            (config.REPO_ROOT / "profiles" / "hardware.toml").read_text(encoding="utf-8"),
             encoding="utf-8",
         )
     else:
@@ -76,16 +93,36 @@ class TestRenderHelpers(unittest.TestCase):
         self.assertIn("Powered by LocezOS", motd)
         self.assertIn("uptime stay long", motd)
 
-    def test_render_nftables_conf(self) -> None:
-        vps_nft = init_host.render_nftables_conf(2222, containers=False)
-        self.assertIn("tcp dport { 2222 } accept", vps_nft)
-        self.assertIn("hook forward priority filter; policy drop;", vps_nft)
-        self.assertNotIn("61001-61999", vps_nft)
+    def test_cross_module_etc_templates_and_host_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_temp_repo(Path(tmp))
+            ctx = Context(repo, repo)
+            prof = repo / "profiles" / "hosts" / "edge"
+            host = repo / "hosts" / "edge"
+            prof.mkdir(parents=True)
+            host.mkdir(parents=True)
+            (prof / "parent").write_text(
+                "gentoo:default/linux/amd64/23.0/systemd\n../../mixins/hardening\n../../mixins/tsshd\n../../mixins/containers\n",
+                encoding="utf-8",
+            )
+            (host / "host.toml").write_text("[network]\nssh_port = 2222\nopen_tcp_ports = [80, 443]\n", encoding="utf-8")
 
-        srv_nft = init_host.render_nftables_conf(22, containers=True, tsshd=True)
-        self.assertIn("tcp dport { 22 } accept", srv_nft)
-        self.assertIn("udp dport 61001-61999 accept", srv_nft)
-        self.assertIn("hook forward priority filter; policy accept;", srv_nft)
+            spec = system.resolve_host(ctx, "edge")
+            etc_map = system.collect_etc_map(spec)
+            nft = system.read_etc_content(ctx, spec, etc_map[Path("nftables.conf")]).decode("utf-8")
+            self.assertIn("tcp dport { 2222, 80, 443 } accept", nft)
+            self.assertIn("udp dport 61001-61999 accept", nft)
+            self.assertIn("hook forward priority filter; policy accept;", nft)
+            sshd = system.read_etc_content(ctx, spec, etc_map[Path("ssh/sshd_config.d/90-locezos-hardening.conf")]).decode("utf-8")
+            self.assertIn("Port 2222", sshd)
+            f2b = system.read_etc_content(ctx, spec, etc_map[Path("fail2ban/jail.d/10-sshd.local")]).decode("utf-8")
+            self.assertIn("port = 2222", f2b)
+
+            # Static host file cleanly overrides mixin .tmpl
+            (host / "etc").mkdir(parents=True)
+            (host / "etc" / "nftables.conf").write_text("# custom static\n", encoding="utf-8")
+            etc_map2 = system.collect_etc_map(spec)
+            self.assertEqual(system.read_etc_content(ctx, spec, etc_map2[Path("nftables.conf")]), b"# custom static\n")
 
 
 class TestDeployAndScripts(unittest.TestCase):
@@ -174,15 +211,19 @@ class TestInitAndSeed(unittest.TestCase):
             self.assertIn("x86-64-v3", (host_dir / "binrepos.conf" / "gentoobinhost.conf").read_text())
             self.assertIn("github.com/gentoo-mirror/gentoo.git", (host_dir / "repos.conf" / "gentoo.conf").read_text())
 
-            # Custom SSH port + tsshd writes overrides, while static nftables-load drop-in stays in hardening mixin
-            self.assertIn("Port 2222", (host_dir / "etc" / "ssh" / "sshd_config.d" / "90-locezos-hardening.conf").read_text())
-            self.assertIn("port = 2222", (host_dir / "etc" / "fail2ban" / "jail.d" / "10-sshd.local").read_text())
-            self.assertIn("udp dport 61001-61999 accept", (host_dir / "etc" / "nftables.conf").read_text())
+            # Custom SSH port writes compact host.toml instead of duplicating 3 hardening files;
+            # bloom renders sshd, fail2ban & nftables dynamically from hardening/etc/*.tmpl + tsshd mixin!
+            self.assertIn("ssh_port = 2222", (host_dir / "host.toml").read_text())
+            self.assertFalse((host_dir / "etc" / "nftables.conf").exists())
             self.assertFalse((host_dir / "etc" / "systemd").exists())
             self.assertTrue((host_dir / "package.accept_keywords" / "00-overlays").is_file())
 
-            # Mixin services are inherited dynamically via resolve_host + collect_service_entries
             spec = system.resolve_host(ctx, "testvps")
+            etc_map = system.collect_etc_map(spec)
+            self.assertIn("Port 2222", system.read_etc_content(ctx, spec, etc_map[Path("ssh/sshd_config.d/90-locezos-hardening.conf")]).decode("utf-8"))
+            self.assertIn("port = 2222", system.read_etc_content(ctx, spec, etc_map[Path("fail2ban/jail.d/10-sshd.local")]).decode("utf-8"))
+            self.assertIn("udp dport 61001-61999 accept", system.read_etc_content(ctx, spec, etc_map[Path("nftables.conf")]).decode("utf-8"))
+
             svcs = dict(system.collect_service_entries(spec, "services"))
             self.assertIn("fail2ban.service", svcs)
             self.assertIn("nftables-load.service", svcs)
@@ -1010,6 +1051,47 @@ class TestDoctorFleetAndErgonomics(unittest.TestCase):
             ):
                 packages.run_weave(ctx, spec, scope="profile", dry_run=False)
             self.assertIn("sudo dispatch-conf", wbuf.getvalue())
+
+    def test_etc_ownership_manifest_prunes_orphans_and_preserves_hand_edited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = _make_temp_repo(base / "locezos")
+            etc_root = base / "etc"
+            manifest = base / "managed-etc.json"
+            etc_root.mkdir()
+            (etc_root / "fstab").write_text("# unmanaged system file\n", encoding="utf-8")
+
+            prof = repo / "profiles" / "hosts" / "box"
+            host = repo / "hosts" / "box"
+            prof.mkdir(parents=True)
+            host.mkdir(parents=True)
+            (prof / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n../../mixins/hardening\n", encoding="utf-8")
+
+            ctx = Context(repo, repo, etc_manifest_path=manifest)
+            spec = system.resolve_host(ctx, "box")
+
+            # Simulate initial bloom installing hardening /etc files and saving manifest
+            etc_map = system.collect_etc_map(spec)
+            hashes: dict[str, str] = {}
+            for rel, src in etc_map.items():
+                data = system.read_etc_content(ctx, spec, src)
+                dst = etc_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+                hashes[rel.as_posix()] = layers._sha256_bytes(data)
+            layers.save_etc_manifest(manifest, hashes, sudo=False)
+            self.assertEqual(layers.plan_etc(ctx, spec, etc_root=etc_root), [])
+
+            # Hand-edit nftables.conf, leave 10-sshd.local untouched, then remove hardening mixin!
+            (etc_root / "nftables.conf").write_text("# hand edited by admin\n", encoding="utf-8")
+            (prof / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n", encoding="utf-8")
+            spec2 = system.resolve_host(ctx, "box")
+            diffs = {ch.dst.relative_to(etc_root).as_posix(): ch.action for ch in layers.plan_etc(ctx, spec2, etc_root=etc_root)}
+
+            self.assertEqual(diffs.get("fail2ban/jail.d/10-sshd.local"), "PRUNE")
+            self.assertEqual(diffs.get("ssh/sshd_config.d/90-locezos-hardening.conf"), "PRUNE")
+            self.assertEqual(diffs.get("nftables.conf"), "KEEP_MODIFIED")
+            self.assertNotIn("fstab", diffs)
 
 
 class TestHardwareProbeAndSmartInit(unittest.TestCase):

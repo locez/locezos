@@ -29,7 +29,7 @@ def collect_card_data(ctx: Context, host: str) -> dict:
     es_rows = layers.inspect_eselect(spec)
     ks = layers.inspect_kernel(ctx, spec)
     p_drift = len(portage.plan_portage(ctx, spec))
-    e_drift = len(layers.plan_etc(spec))
+    e_drift = sum(1 for ch in layers.plan_etc(ctx, spec) if ch.action != "KEEP_MODIFIED")
     s_drift = sum(1 for r in svc_rows if not r.is_ok)
     es_drift = sum(1 for r in es_rows if not r.is_ok)
     k_seed = 1 if ks.state == "SEED" else 0
@@ -183,8 +183,22 @@ def cmd_diff(ctx: Context, args: argparse.Namespace) -> None:
                     if src.is_file():
                         ui.show_unified_diff(ctx, src, ctx.portage_dst / d / src.relative_to(src_dir))
     if args.scope in ("all", "etc"):
-        for rel, src in system.collect_etc_map(spec).items():
-            ui.show_unified_diff(ctx, src, Path("/etc") / rel)
+        etc_map = system.collect_etc_map(spec)
+        tmpl_vars = system.build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
+        for rel, src in etc_map.items():
+            dst = Path("/etc") / rel
+            if src.suffix == ".tmpl":
+                want_text = system.read_etc_content(ctx, spec, src, tmpl_vars).decode("utf-8", errors="replace")
+                live_text = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
+                if live_text != want_text:
+                    ui.print_unified_diff(
+                        live_text.splitlines(keepends=True),
+                        want_text.splitlines(keepends=True),
+                        str(dst),
+                        f"{ctx.rel_display(src)} (rendered)",
+                    )
+            else:
+                ui.show_unified_diff(ctx, src, dst)
     if args.scope in ("all", "kernel"):
         repo_cfg = layers.kernel_config_path(spec)
         ks = layers.inspect_kernel(ctx, spec)
@@ -213,8 +227,13 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
             "host": spec.host,
             "portage_changes": portage.plan_portage(ctx, spec),
             "etc_changes": [
-                {"action": ch.action, "dst": str(ch.dst), "src": ctx.rel_display(ch.src), "mode": f"{ch.mode:o}"}
-                for ch in layers.plan_etc(spec)
+                {
+                    "action": ch.action,
+                    "dst": str(ch.dst),
+                    "src": ctx.rel_display(ch.src) if ch.src else None,
+                    "mode": f"{ch.mode:o}",
+                }
+                for ch in layers.plan_etc(ctx, spec)
             ],
             "services": [asdict(r) for r in layers.inspect_services(spec)],
             "eselect": [asdict(r) for r in layers.inspect_eselect(spec)],

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
+import tomllib
 
 from . import system, ui
 from .context import Context
@@ -242,6 +243,115 @@ def probe_hardware(
         has_bluetooth=has_bluetooth,
         has_wifi=has_wifi,
         is_efi=is_efi,
+    )
+
+
+@dataclass(frozen=True)
+class HardwareTuning:
+    mixins: tuple[str, ...]
+    packages: tuple[str, ...]
+    package_use: tuple[str, ...]
+    services: tuple[str, ...]
+    notes: tuple[str, ...]
+
+
+def load_hardware_rules(ctx: Context) -> dict[str, dict]:
+    """Load upstream profiles/hardware.toml merged with optional garden override."""
+    merged: dict[str, dict] = {}
+    roots = [ctx.framework_root]
+    if ctx.is_split_garden:
+        roots.append(ctx.garden_root)
+    for root in roots:
+        path = root / "profiles" / "hardware.toml"
+        if path.is_file():
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+            for name, cfg in data.items():
+                if isinstance(cfg, dict):
+                    merged[name] = cfg
+    return merged
+
+
+def _eval_atom_pred(pred: str, hw: HardwareProfile, selected: set[str], preset_mode: bool) -> bool:
+    pred = pred.strip()
+    if pred.startswith("not:"):
+        return not _eval_atom_pred(pred[4:], hw, selected, preset_mode)
+    if pred == "bare_metal":
+        return not hw.is_vm and not hw.is_container
+    if pred == "vm":
+        return hw.is_vm
+    if pred == "container":
+        return hw.is_container
+    if pred == "has_battery":
+        return hw.has_battery
+    if pred == "has_bluetooth":
+        return hw.has_bluetooth
+    if pred == "has_wifi":
+        return hw.has_wifi
+    if pred == "is_efi":
+        return hw.is_efi
+    if pred == "preset_mode":
+        return preset_mode
+    if pred.startswith("arch:"):
+        return hw.arch == pred[5:]
+    if pred.startswith("cpu:"):
+        return hw.cpu_vendor == pred[4:]
+    if pred.startswith("gpu:"):
+        return pred[4:] in hw.gpu_vendors
+    if pred.startswith("any_gpu:"):
+        wanted = {v.strip() for v in pred[8:].split(",") if v.strip()}
+        return bool(wanted & set(hw.gpu_vendors))
+    if pred.startswith("mixin:"):
+        return pred[6:] in selected
+    if pred.startswith("ram_le:"):
+        return 0 < hw.ram_gib <= float(pred[7:])
+    if pred.startswith("ram_ge:"):
+        return hw.ram_gib >= float(pred[7:])
+    return False
+
+
+def _rule_matches(when: list[str], hw: HardwareProfile, selected: set[str], preset_mode: bool) -> bool:
+    for clause in when:
+        options = [p.strip() for p in clause.split("|") if p.strip()]
+        if not any(_eval_atom_pred(opt, hw, selected, preset_mode) for opt in options):
+            return False
+    return True
+
+
+def evaluate_hardware_rules(
+    ctx: Context,
+    hw: HardwareProfile,
+    *,
+    selected_mixins: list[str],
+    preset_mode: bool,
+) -> HardwareTuning:
+    """Evaluate declarative profiles/hardware.toml rules against probed hardware."""
+    rules = load_hardware_rules(ctx)
+    selected = set(selected_mixins)
+    add_mixins: list[str] = []
+    add_pkgs: list[str] = []
+    add_use: list[str] = []
+    add_svcs: list[str] = []
+    notes: list[str] = []
+
+    for name, rule in rules.items():
+        when = rule.get("when", [])
+        if not isinstance(when, list) or not _rule_matches(when, hw, selected, preset_mode):
+            continue
+        for m in rule.get("mixins", ()):
+            if m not in selected and m not in add_mixins:
+                add_mixins.append(m)
+                selected.add(m)
+        add_pkgs.extend(rule.get("packages", ()))
+        add_use.extend(rule.get("package_use", ()))
+        add_svcs.extend(rule.get("services", ()))
+        notes.append(str(rule.get("note", name)))
+
+    return HardwareTuning(
+        mixins=tuple(add_mixins),
+        packages=tuple(sorted(set(add_pkgs))),
+        package_use=tuple(sorted(set(add_use))),
+        services=tuple(sorted(set(add_svcs))),
+        notes=tuple(notes),
     )
 
 
