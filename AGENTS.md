@@ -7,7 +7,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `mix`, `mix_ui`, `mix_tui`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
+- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `hardware`, `layers`, `portage`, `mixins`, `mix`, `mix_ui`, `mix_tui`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
 - **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
   - Mixins may ship `etc/` files and `services` / `user-services` alongside Portage files; `locezos bloom` merges `/etc` across `framework common -> active mixins -> garden common -> host` and excludes non-Portage files when syncing `/var/db/repos/`.
   - Keep `packages` alphabetically sorted, avoid global `USE` flags in core mixins (maximize `binpkg` hits), and document every `package.accept_keywords` entry with a `#` comment.
@@ -28,7 +28,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 0. **Bootstrap a new garden / machine / VPS**:
    - New personal garden repo: `locezos seed [~/my-blooms]` (creates Portage garden repo with `masters = gentoo locezos`, custom `profiles/mixins/` dir, `repos.conf`, `Makefile`, `git init`, and binds `~/.config/locezos/garden`).
    - Custom garden mixins: place new or overriding mixins in `<garden>/profiles/mixins/<name>/` (optionally with `parent` referencing `locezos:mixins/<upstream>`); `locezos init` discovers and prioritizes them automatically.
-   - Local on Gentoo: `locezos init [host] --preset server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
+   - Local on Gentoo: `locezos init [host] --preset server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg] [--no-probe]` (auto-probes `/proc` & `/sys` for RAM-safe `MAKEOPTS`, `CPU_FLAGS_*`, GPU `VIDEO_CARDS`, low-RAM `zram`, laptop battery `power-profiles-daemon`, Bluetooth, firmware & microcode; inspect anytime with `locezos probe`).
    - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset server] [--reinstall] [--name <alias>]`.
    - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` for `binpkg`, `sshd`/`nftables`/`fail2ban` for `hardening`, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).
 1. **Compose mixins, packages, overlays, USE flags, or services**:

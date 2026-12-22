@@ -418,7 +418,7 @@ function __locezos_mix_service
     end
 end
 
-set -l commands bloom weave prune card status doctor update garden diff gather seal crossdev seed init deploy mix mixins lint completions check
+set -l commands bloom weave prune card status doctor probe update garden diff gather seal crossdev seed init deploy mix mixins lint completions check
 complete -c locezos -f
 
 # Global options
@@ -433,6 +433,7 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune -d "
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card -d "✿ Display LocezOS host card & active mixins"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status -d "✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a doctor -d "✦ Run holistic Gentoo & LocezOS health checks with fix hints"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a probe -d "✧ Inspect detected local hardware (CPU, RAM, GPU, laptop/BT/Wi-Fi)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a update -d "✦ Git-pull LocezOS & garden repos, then bloom configs"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a garden -d "✿ Parallel multi-host fleet orchestration across your garden"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff -d "Show unified diff against /etc/portage, /etc, and/or kernel .config"
@@ -474,6 +475,9 @@ complete -c locezos -n "__fish_seen_subcommand_from status" -l json -d "Output s
 complete -c locezos -n "__fish_seen_subcommand_from doctor" -l json -d "Output structured JSON health report"
 complete -c locezos -n "__fish_seen_subcommand_from doctor" -l strict -d "Exit non-zero if any check warns or fails"
 
+# probe
+complete -c locezos -n "__fish_seen_subcommand_from probe" -l json -d "Output structured JSON hardware profile"
+
 # update
 complete -c locezos -n "__fish_seen_subcommand_from update" -l no-bloom -d "Only pull git repositories without running bloom"
 complete -c locezos -n "__fish_seen_subcommand_from update" -s n -l dry-run -d "Preview available git updates and bloom changes"
@@ -511,6 +515,7 @@ complete -c locezos -n "__fish_seen_subcommand_from init" -l arch -x -a "auto am
 complete -c locezos -n "__fish_seen_subcommand_from init" -l ssh-port -x -d "SSH port for sshd/fail2ban/nftables hardening (default: 22)"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l v3 -d "Use x86-64-v3 binpkgs & CFLAGS on amd64"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l no-v3 -d "Use baseline x86-64 binpkgs & CFLAGS on amd64"
+complete -c locezos -n "__fish_seen_subcommand_from init" -l no-probe -d "Skip local hardware auto-detection (use portable generic defaults)"
 complete -c locezos -n "__fish_seen_subcommand_from init" -l force -d "Overwrite existing host files if present"
 
 # deploy

@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, completions, config, deploy, doctor, fleet, init_host, layers, mix, mix_tui, mix_ui, mixins, packages, plugins, portage, system
+from locezos import cli, completions, config, deploy, doctor, fleet, hardware, init_host, layers, mix, mix_tui, mix_ui, mixins, packages, plugins, portage, system
 from locezos.context import Context
 
 
@@ -130,7 +130,24 @@ class TestInitAndSeed(unittest.TestCase):
         parser = cli.build_parser()
         args = parser.parse_args(["init", *argv])
         buf = io.StringIO()
+        default_hw = hardware.HardwareProfile(
+            arch="amd64",
+            cpu_threads=4,
+            cpu_vendor="AuthenticAMD",
+            cpu_flags_line='CPU_FLAGS_X86="aes avx2"',
+            x86_64_v3=True,
+            ram_gib=16.0,
+            is_vm=True,
+            is_container=False,
+            gpu_vendors=(),
+            video_cards=(),
+            has_battery=False,
+            has_bluetooth=False,
+            has_wifi=False,
+            is_efi=True,
+        )
         with (
+            mock.patch.object(hardware, "probe_hardware", return_value=default_hw),
             mock.patch.object(system, "detect_cpu_flags", return_value='CPU_FLAGS_X86="aes avx2"'),
             mock.patch.object(system, "detect_x86_64_v3", return_value=True),
             mock.patch("os.cpu_count", return_value=4),
@@ -521,6 +538,7 @@ class TestKernelAndLayers(unittest.TestCase):
             (["status"], "status"),
             (["status", "--json"], "status"),
             (["doctor", "--json", "--strict"], "doctor"),
+            (["probe", "--json"], "probe"),
             (["update", "--no-bloom", "--dry-run"], "update"),
             (["garden", "status", "--hosts", "gentoo,mortis", "--json"], "garden"),
             (["garden", "update", "--dry-run"], "garden"),
@@ -529,7 +547,7 @@ class TestKernelAndLayers(unittest.TestCase):
             (["seal"], "seal"),
             (["crossdev", "--dry-run"], "crossdev"),
             (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
-            (["init", "myvps", "--preset", "server", "--no-binpkg"], "init"),
+            (["init", "myvps", "--preset", "server", "--no-binpkg", "--no-probe"], "init"),
             (["deploy", "root@example.com", "--reinstall", "--no-pull-back", "--dry-run"], "deploy"),
             (["mix"], "mix"),
             (["mix", "show"], "mix"),
@@ -992,6 +1010,121 @@ class TestDoctorFleetAndErgonomics(unittest.TestCase):
             ):
                 packages.run_weave(ctx, spec, scope="profile", dry_run=False)
             self.assertIn("sudo dispatch-conf", wbuf.getvalue())
+
+
+class TestHardwareProbeAndSmartInit(unittest.TestCase):
+    def test_probe_hardware_from_synthetic_proc_and_sys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proc = base / "proc"
+            sysfs = base / "sys"
+            proc.mkdir()
+            (proc / "cpuinfo").write_text(
+                "vendor_id\t: GenuineIntel\n"
+                "flags\t\t: mmx sse sse2 pni ssse3 sse4_1 sse4_2 aes avx avx2 fma bmi1 bmi2 f16c movbe xsave abm popcnt\n",
+                encoding="utf-8",
+            )
+            (proc / "meminfo").write_text("MemTotal:       16777216 kB\n", encoding="utf-8")
+
+            # Hybrid Intel iGPU + NVIDIA dGPU, battery, Bluetooth, Wi-Fi, EFI
+            for addr, ven in (("0000:00:02.0", "0x8086"), ("0000:01:00.0", "0x10de")):
+                d = sysfs / "bus" / "pci" / "devices" / addr
+                d.mkdir(parents=True)
+                (d / "class").write_text("0x030000\n", encoding="utf-8")
+                (d / "vendor").write_text(f"{ven}\n", encoding="utf-8")
+            (sysfs / "class" / "power_supply" / "BAT0").mkdir(parents=True)
+            (sysfs / "class" / "power_supply" / "BAT0" / "type").write_text("Battery\n", encoding="utf-8")
+            (sysfs / "class" / "bluetooth" / "hci0").mkdir(parents=True)
+            (sysfs / "class" / "net" / "wlan0" / "wireless").mkdir(parents=True)
+            (sysfs / "firmware" / "efi").mkdir(parents=True)
+
+            with mock.patch("os.cpu_count", return_value=8), mock.patch.object(hardware, "_detect_container", return_value=False):
+                hw = hardware.probe_hardware("amd64", proc_root=proc, sys_root=sysfs, use_cpuid_bin=False)
+
+            self.assertEqual(hw.cpu_vendor, "GenuineIntel")
+            self.assertTrue(hw.x86_64_v3)
+            self.assertIn("avx2", hw.cpu_flags_line or "")
+            self.assertIn("fma3", hw.cpu_flags_line or "")
+            self.assertIn("sse3", hw.cpu_flags_line or "")
+            self.assertEqual(hw.ram_gib, 16.0)
+            self.assertEqual(hw.form_factor, "laptop")
+            self.assertEqual(hw.video_cards, ("intel", "nvidia"))
+            self.assertTrue(hw.has_battery and hw.has_bluetooth and hw.has_wifi and hw.is_efi)
+
+            # ARM64 Features mapping & low-RAM job recommendation
+            arm_flags = hardware.cpu_flags_from_procinfo("arm64", "Features\t: fp asimd aes sha1 sha2 crc32\n")
+            self.assertEqual(arm_flags, 'CPU_FLAGS_ARM="aes crc32 neon sha1 sha2"')
+            self.assertEqual(hardware.recommend_portage_jobs(4, 2.0), (1, 1))
+            self.assertEqual(hardware.recommend_portage_jobs(16, 64.0), (16, 4))
+
+    def test_init_hardware_auto_tuning_laptop_low_ram_vps_and_no_probe(self) -> None:
+        parser = cli.build_parser()
+        laptop_hw = hardware.HardwareProfile(
+            arch="amd64", cpu_threads=12, cpu_vendor="GenuineIntel",
+            cpu_flags_line='CPU_FLAGS_X86="aes avx2 fma3"', x86_64_v3=True,
+            ram_gib=16.0, is_vm=False, is_container=False,
+            gpu_vendors=("intel", "nvidia"), video_cards=("intel", "nvidia"),
+            has_battery=True, has_bluetooth=True, has_wifi=True, is_efi=True,
+        )
+        vps_hw = hardware.HardwareProfile(
+            arch="amd64", cpu_threads=4, cpu_vendor="AuthenticAMD",
+            cpu_flags_line='CPU_FLAGS_X86="aes avx2"', x86_64_v3=True,
+            ram_gib=2.0, is_vm=True, is_container=False,
+            gpu_vendors=("virtio",), video_cards=("virgl",),
+            has_battery=False, has_bluetooth=False, has_wifi=False, is_efi=False,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_temp_repo(Path(tmp))
+            ctx = Context(repo, repo)
+            buf = io.StringIO()
+
+            # 1) Bare-metal laptop desktop -> GPU, BT, battery power daemon, firmware, microcode, nvidia
+            with (
+                mock.patch.object(hardware, "probe_hardware", return_value=laptop_hw),
+                mock.patch.object(system, "detect_arch", return_value=("amd64", True)),
+                contextlib.redirect_stdout(buf),
+            ):
+                init_host.cmd_init(ctx, parser.parse_args(["init", "mylaptop", "--preset", "desktop", "--arch", "amd64"]))
+
+            lp = repo / "profiles" / "hosts" / "mylaptop"
+            lh = repo / "hosts" / "mylaptop"
+            self.assertIn('VIDEO_CARDS="-* intel nvidia"', (lp / "make.defaults").read_text(encoding="utf-8"))
+            self.assertIn("sys-power/power-profiles-daemon", (lp / "packages").read_text(encoding="utf-8"))
+            self.assertIn("sys-kernel/linux-firmware", (lp / "packages").read_text(encoding="utf-8"))
+            self.assertIn("sys-firmware/intel-microcode", (lp / "packages").read_text(encoding="utf-8"))
+            self.assertIn("x11-drivers/nvidia-drivers", (lp / "packages").read_text(encoding="utf-8"))
+            self.assertIn("kde-plasma/plasma-meta bluetooth", (lp / "package.use").read_text(encoding="utf-8"))
+            self.assertIn("bluetooth.service", (lh / "services").read_text(encoding="utf-8"))
+            self.assertIn("power-profiles-daemon.service", (lh / "services").read_text(encoding="utf-8"))
+            self.assertIn('MAKEOPTS="-j8 -l8"', (lh / "make.conf").read_text(encoding="utf-8"))
+
+            # 2) Low-RAM 2 GiB VPS -> RAM-safe -j1, --jobs 1, auto-enables zram mixin, zero desktop bloat
+            with (
+                mock.patch.object(hardware, "probe_hardware", return_value=vps_hw),
+                mock.patch.object(system, "detect_arch", return_value=("amd64", True)),
+                contextlib.redirect_stdout(buf),
+            ):
+                init_host.cmd_init(ctx, parser.parse_args(["init", "tinyvps", "--preset", "server", "--arch", "amd64"]))
+
+            vp = repo / "profiles" / "hosts" / "tinyvps"
+            vh = repo / "hosts" / "tinyvps"
+            self.assertIn("../../mixins/zram", (vp / "parent").read_text(encoding="utf-8"))
+            self.assertIn('MAKEOPTS="-j1 -l1"', (vh / "make.conf").read_text(encoding="utf-8"))
+            self.assertIn("--jobs 1", (vh / "make.conf").read_text(encoding="utf-8"))
+            self.assertFalse((vp / "package.use").exists())
+
+            # 3) --no-probe produces clean portable desktop without local hardware overrides
+            with (
+                mock.patch.object(system, "detect_arch", return_value=("amd64", True)),
+                mock.patch.object(system, "detect_cpu_flags", return_value=None),
+                mock.patch.object(system, "detect_x86_64_v3", return_value=False),
+                contextlib.redirect_stdout(buf),
+            ):
+                init_host.cmd_init(ctx, parser.parse_args(["init", "generic", "--preset", "desktop", "--arch", "amd64", "--no-probe"]))
+            self.assertIn("# VIDEO_CARDS=", (repo / "profiles" / "hosts" / "generic" / "make.defaults").read_text(encoding="utf-8"))
+            self.assertNotIn("nvidia-drivers", (repo / "profiles" / "hosts" / "generic" / "packages").read_text(encoding="utf-8"))
+            self.assertEqual(mixins.lint_repo(ctx, repo, is_upstream=True), [])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import completions, config, deploy, doctor, fleet, init_host, layers, mix, mixins, packages, plugins, portage, system, ui
+from . import completions, config, deploy, doctor, fleet, hardware, init_host, layers, mix, mixins, packages, plugins, portage, system, ui
 from .context import Context
 
 
@@ -309,6 +309,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--strict", action="store_true", help="Exit non-zero if any check warns or fails")
     p_doc.set_defaults(func=doctor.cmd_doctor)
 
+    p_prb = sub.add_parser("probe", help="✧ Inspect detected local hardware (CPU, RAM, GPU, laptop/BT/Wi-Fi)")
+    p_prb.add_argument("--json", action="store_true", help="Output structured JSON hardware profile")
+    p_prb.set_defaults(func=hardware.cmd_probe)
+
     p_upd = sub.add_parser("update", help="✦ Git-pull LocezOS & garden repos, then bloom configs")
     p_upd.add_argument("--no-bloom", action="store_true", help="Only pull git repositories without running bloom")
     p_upd.add_argument("-n", "--dry-run", action="store_true", help="Preview available git updates and bloom changes")
@@ -353,6 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
     v3_grp = p_init.add_mutually_exclusive_group()
     v3_grp.add_argument("--v3", action="store_true", help="Use x86-64-v3 binpkgs & CFLAGS on amd64")
     v3_grp.add_argument("--no-v3", action="store_true", help="Use baseline x86-64 binpkgs & CFLAGS on amd64")
+    p_init.add_argument("--no-probe", action="store_true", help="Skip local hardware auto-detection (use portable generic defaults)")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing host files if present")
     p_init.set_defaults(func=init_host.cmd_init)
 

@@ -115,6 +115,7 @@ locezos mix [show|ui|search|add|rm|pick|use|service|adopt|inspect|overlay]
                                            # ✿ Compose mixins, pkgs, USE, services & overlays (-a to apply)
 locezos status [--json]                    # ✧ Inspect drift across every layer (or JSON)
 locezos doctor [--json] [--strict]         # ✦ Health check (dispatch-conf, news, preserved-rebuild, git, lint)
+locezos probe [--json]                     # ✧ Hardware probe (CPU, RAM jobs, GPU VIDEO_CARDS, laptop/BT/Wi-Fi)
 locezos update [--no-bloom] [--dry-run]    # ✦ Git-pull LocezOS & garden repos, then bloom configs
 locezos garden [status|bloom|update]       # ✿ Parallel multi-host fleet orchestration across your garden
 locezos bloom [portage|etc|services|eselect|kernel] [--dry-run]

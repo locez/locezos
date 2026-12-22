@@ -9,7 +9,7 @@ import shutil
 import socket
 from pathlib import Path
 
-from . import config, mixins as mixin_lib, system, ui
+from . import config, hardware, mixins as mixin_lib, system, ui
 from .context import Context
 
 
@@ -157,6 +157,22 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     arch, is_native = system.detect_arch(args.arch)
     arch_label = "x86_64" if arch == "amd64" else "aarch64"
 
+    hw = hardware.probe_hardware(arch) if (is_native and not getattr(args, "no_probe", False)) else None
+
+    # Smart low-RAM auto-zram (only for binpkg hosts when using presets, never pulls Rust on --no-binpkg)
+    auto_notes: list[str] = []
+    if (
+        hw is not None
+        and not args.mixins
+        and use_binpkg
+        and not hw.is_container
+        and 0 < hw.ram_gib <= hardware.LOW_RAM_ZRAM_GIB
+        and "zram" in available
+        and "zram" not in selected
+    ):
+        selected.append("zram")
+        auto_notes.append(f"zram mixin auto-enabled ({hw.ram_gib:.1f} GiB RAM)")
+
     for m in selected:
         info = available[m]
         if arch not in info.arches:
@@ -164,7 +180,8 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
 
     if args.v3 and arch != "amd64":
         ui.die("--v3 only applies to amd64 hosts")
-    use_v3 = True if args.v3 else (False if args.no_v3 else (arch == "amd64" and is_native and system.detect_x86_64_v3()))
+    native_v3 = hw.x86_64_v3 if hw is not None else (arch == "amd64" and is_native and system.detect_x86_64_v3())
+    use_v3 = True if args.v3 else (False if args.no_v3 else native_v3)
 
     binpkg_variant = "arm64" if arch == "arm64" else ("x86-64-v3" if use_v3 else "x86-64")
     base_profile = (
@@ -177,12 +194,23 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     else:
         common_flags = "-march=native -O2 -pipe" if arch == "amd64" else "-mcpu=native -O2 -pipe"
 
-    jobs = (os.cpu_count() or 2) if is_native else 2
-    emerge_jobs = max(2, min(jobs, 4))
+    if hw is not None:
+        jobs, emerge_jobs = hardware.recommend_portage_jobs(hw.cpu_threads, hw.ram_gib)
+        cpu_flags_line = hw.cpu_flags_line
+    else:
+        jobs = (os.cpu_count() or 2) if is_native else 2
+        emerge_jobs = max(2, min(jobs, 4))
+        cpu_flags_line = system.detect_cpu_flags(is_native)
+
     binhost_base, gentoo_mirrors, git_sync_uri = config.BINHOST_MIRRORS[args.binhost]
-    cpu_flags_line = system.detect_cpu_flags(is_native)
 
     ui.banner(f"✿ {ctx.brand} · Init ✦ host: {name} [{args.preset}]")
+    if hw is not None:
+        ui.heading(f"Hardware probe ({hw.form_factor} · {hw.cpu_threads}T · {hw.ram_gib:.1f} GiB RAM)")
+        if hw.video_cards:
+            ui.info(f"Detected GPU: {', '.join(hw.gpu_vendors)} -> VIDEO_CARDS=\"-* {' '.join(hw.video_cards)}\"")
+        ui.info(f"RAM-safe build budget: MAKEOPTS=\"-j{jobs} -l{jobs}\" · --jobs {emerge_jobs}")
+
     prof_dir.mkdir(parents=True, exist_ok=True)
     host_dir.mkdir(parents=True, exist_ok=True)
 
@@ -197,12 +225,45 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
         var = "CPU_FLAGS_X86" if arch == "amd64" else "CPU_FLAGS_ARM"
         md_lines.append(f"# Run 'cpuid2cpuflags' on {name} to populate {var}")
     if "desktop-plasma" in selected:
-        md_lines.append('# VIDEO_CARDS="-* intel"  # Set your GPU drivers (amdgpu/radeonsi/nvidia/intel)')
+        if hw is not None and hw.video_cards:
+            md_lines.append(f'VIDEO_CARDS="-* {" ".join(hw.video_cards)}"')
+            auto_notes.append(f'VIDEO_CARDS="-* {" ".join(hw.video_cards)}"')
+        else:
+            md_lines.append('# VIDEO_CARDS="-* intel"  # Set your GPU drivers (amdgpu/radeonsi/nvidia/intel)')
     (prof_dir / "make.defaults").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-    (prof_dir / "packages").write_text(
-        f"# Host-only packages for {name} (prefix with '-' to exclude an inherited mixin package)\n",
-        encoding="utf-8",
-    )
+
+    # Hardware-specific host packages, USE & services (keeps upstream mixins 100% lean!)
+    host_pkgs: list[str] = []
+    host_use_lines: list[str] = []
+    host_svcs: list[str] = []
+    if hw is not None and "desktop-plasma" in selected:
+        if hw.has_battery:
+            host_pkgs.append("sys-power/power-profiles-daemon")
+            host_svcs.append("power-profiles-daemon.service")
+            auto_notes.append("laptop battery -> power-profiles-daemon")
+        if hw.has_bluetooth:
+            host_use_lines.append("kde-plasma/plasma-meta bluetooth")
+            host_svcs.append("bluetooth.service")
+            auto_notes.append("Bluetooth controller -> plasma-meta bluetooth + bluetooth.service")
+        if not hw.is_vm:
+            if hw.has_wifi or any(v in hw.gpu_vendors for v in ("amd", "intel", "nvidia")):
+                host_pkgs.append("sys-kernel/linux-firmware")
+                auto_notes.append("bare-metal GPU/Wi-Fi -> sys-kernel/linux-firmware")
+            if hw.cpu_vendor == "GenuineIntel" and arch == "amd64":
+                host_pkgs.append("sys-firmware/intel-microcode")
+                auto_notes.append("Intel CPU -> sys-firmware/intel-microcode")
+            if "nvidia" in hw.gpu_vendors:
+                host_pkgs.append("x11-drivers/nvidia-drivers")
+                auto_notes.append("NVIDIA GPU -> x11-drivers/nvidia-drivers")
+
+    pkg_lines = [
+        f"# Host-only packages for {name} (prefix with '-' to exclude an inherited mixin package)",
+        *sorted(set(host_pkgs)),
+    ]
+    (prof_dir / "packages").write_text("\n".join(pkg_lines) + "\n", encoding="utf-8")
+    if host_use_lines:
+        use_text = f"# Hardware-detected USE flags for {name}\n" + "\n".join(sorted(set(host_use_lines))) + "\n"
+        (prof_dir / "package.use").write_text(use_text, encoding="utf-8")
 
     desc_path = ctx.garden_root / "profiles" / "profiles.desc"
     desc_text = desc_path.read_text(encoding="utf-8") if desc_path.is_file() else ""
@@ -265,7 +326,10 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     (use_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
 
     # Mixin services & hardening /etc defaults are inherited live by bloom; only write host overrides here.
-    (host_dir / "services").write_text(system.render_template("host/services.tmpl", host=name), encoding="utf-8")
+    svc_base = system.render_template("host/services.tmpl", host=name).rstrip("\n")
+    if host_svcs:
+        svc_base += "\n" + "\n".join(sorted(set(host_svcs)))
+    (host_dir / "services").write_text(svc_base + "\n", encoding="utf-8")
     if "hardening" in selected:
         write_hardening_overrides(
             host_dir, args.ssh_port, containers=("containers" in selected), tsshd=("tsshd" in selected),
@@ -282,6 +346,8 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
         ui.ok(f"Enabled Gentoo binpkg: {binpkg_variant} ({args.binhost})")
     if "hardening" in selected:
         ui.ok(f"Enabled hardening mixin defaults (port {args.ssh_port}; sshd + nftables + fail2ban)")
+    for note in auto_notes:
+        ui.ok(f"Auto-tuned: {note}")
     if required_overlays:
         ui.info(f"Selected mixins require overlay(s): {', '.join(required_overlays)} (ensure they are enabled in repos.conf)")
     print()
