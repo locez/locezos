@@ -10,188 +10,107 @@ import subprocess
 from . import layers, portage, system, ui
 from .context import Context
 
-
-def pending_portage_cfg_files(portage_dst) -> list[str]:
-    """Find Portage ._cfg0000_* config-protect files under /etc/portage."""
-    return [rel.as_posix() for rel in system.scan_cfg_protect(portage_dst)]
-
-
-def run_weave(
-    ctx: Context,
-    spec,
-    *,
-    scope: str = "profile",
-    sync: bool = False,
-    yes: bool = False,
-    dry_run: bool = False,
-) -> None:
-    mode = f"preview:{scope}" if dry_run else scope
-    ui.banner(f"✿ {ctx.brand} · Weave ✦ host: {spec.host} [{mode}]")
-
-    portage_changed = portage.apply_portage(ctx, spec, dry_run=dry_run)
-    if dry_run and portage_changed:
+def _portage_prep(ctx: Context, spec, *, dry_run: bool) -> None:
+    if portage.apply_portage(ctx, spec, dry_run=dry_run) and dry_run:
         ui.info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
 
+def _warn_autounmask(ctx: Context, spec) -> None:
+    if dr := portage.autounmask_drift(ctx, spec):
+        ui.warn(f"Autounmask updated: {', '.join(dr)} — run '{ctx.prog} gather portage'")
+
+def run_weave(ctx: Context, spec, *, scope: str = "profile", sync: bool = False, yes: bool = False, dry_run: bool = False) -> None:
+    ui.banner(f"✿ {ctx.brand} · Weave ✦ host: {spec.host} [{'preview:' + scope if dry_run else scope}]")
+    _portage_prep(ctx, spec, dry_run=dry_run)
     if sync:
-        sync_cmd = ["eix-sync"] if shutil.which("eix-sync") else ["emerge", "--sync"]
-        ui.heading(f"Syncing Portage repositories ({' '.join(sync_cmd)})")
-        if dry_run:
-            ui.warn(f"[SYNC] Would run 'sudo {' '.join(sync_cmd)}'")
-        else:
-            system.run(sync_cmd, sudo=True)
-
-    if scope == "profile":
-        emerge_flags = ["-pv", "--ask=n"] if dry_run else (["-v", "--ask=n"] if yes else ["-av"])
-        emerge_cmd = ["emerge", *emerge_flags, "--changed-use", "--noreplace", "@profile"]
-    else:
-        emerge_flags = ["-pvuDN", "--ask=n"] if dry_run else (["-vuDN", "--ask=n"] if yes else ["-avuDN"])
-        emerge_cmd = ["emerge", *emerge_flags, "--with-bdeps=y", "@world"]
-
-    ui.heading(" ".join(emerge_cmd))
-    cp = system.run(emerge_cmd, sudo=not dry_run, check=False)
-    if cp.returncode != 0:
+        sc = ["eix-sync"] if shutil.which("eix-sync") else ["emerge", "--sync"]
+        ui.heading(f"Syncing Portage repositories ({' '.join(sc)})")
+        ui.warn(f"[SYNC] Would run 'sudo {' '.join(sc)}'") if dry_run else system.run(sc, sudo=True)
+    fl = ["-pv", "--ask=n"] if dry_run else (["-v", "--ask=n"] if yes else ["-av"])
+    cmd = ["emerge", *fl, "--changed-use", "--noreplace", "@profile"] if scope == "profile" else ["emerge", f"{fl[0]}uDN", *fl[1:], "--with-bdeps=y", "@world"]
+    ui.heading(" ".join(cmd))
+    if (cp := system.run(cmd, sudo=not dry_run, check=False)).returncode != 0:
         if not dry_run:
-            cfg_updates = pending_portage_cfg_files(ctx.portage_dst)
-            drifted = portage.autounmask_drift(ctx, spec)
-            if cfg_updates:
-                print()
-                ui.warn(f"Portage wrote config-protect update(s): {', '.join(cfg_updates[:6])}")
+            if cfgs := [p.as_posix() for p in system.scan_cfg_protect(ctx.portage_dst)]:
+                ui.warn(f"Portage wrote config-protect update(s): {', '.join(cfgs[:6])}")
                 ui.info(f"Run 'sudo dispatch-conf', then re-run '{ctx.prog} weave' and '{ctx.prog} gather portage'")
-            elif drifted:
-                print()
-                ui.warn(f"Autounmask updated: {', '.join(drifted)}")
-                ui.info(f"Run '{ctx.prog} gather portage' to fold rules into repo, then re-run '{ctx.prog} weave'")
-        raise subprocess.CalledProcessError(cp.returncode, emerge_cmd)
-
-    if not dry_run:
-        drifted = portage.autounmask_drift(ctx, spec)
-        if drifted:
-            print()
-            ui.warn(f"Autounmask updated: {', '.join(drifted)}")
-            ui.info(f"Run '{ctx.prog} gather portage' to fold permanent rules into mixins/hosts")
-        preserved = portage.preserved_rebuild_atoms()
-        if preserved:
-            print()
-            ui.warn(f"@preserved-rebuild has {len(preserved)} package(s) needing rebuild: {', '.join(preserved[:6])}{' ...' if len(preserved) > 6 else ''}")
-            ui.info("Run 'sudo emerge -av @preserved-rebuild' to fix old shared library links")
-        print()
-        print(ui.paint("sakura", f"✦ Weaving complete! {spec.host}'s packages are woven cleanly. ✦"))
-    else:
-        print()
-        suffix = "" if scope == "profile" else " world"
-        print(ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} weave{suffix}' to weave! ✧"))
-
-
-def cmd_weave(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    run_weave(ctx, spec, scope=args.scope, sync=args.sync, yes=args.yes, dry_run=args.dry_run)
-
+            else:
+                _warn_autounmask(ctx, spec)
+        raise subprocess.CalledProcessError(cp.returncode, cmd)
+    if dry_run:
+        print("\n" + ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} weave{'' if scope == 'profile' else ' world'}' to weave! ✧"))
+        return
+    _warn_autounmask(ctx, spec)
+    if pr := portage.preserved_rebuild_atoms():
+        ui.warn(f"@preserved-rebuild ({len(pr)}): {', '.join(pr[:6])}{' ...' if len(pr) > 6 else ''} — run 'sudo emerge -av @preserved-rebuild'")
+    print("\n" + ui.paint("sakura", f"✦ Weaving complete! {spec.host}'s packages are woven cleanly. ✦"))
 
 def run_prune(ctx: Context, spec, *, dry_run: bool = False) -> None:
-    mode = "preview" if dry_run else "apply"
-    ui.banner(f"✿ {ctx.brand} · Prune ✦ host: {spec.host} [{mode}]")
-
-    portage_changed = portage.apply_portage(ctx, spec, dry_run=dry_run)
-    if dry_run and portage_changed:
-        ui.info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
-
+    ui.banner(f"✿ {ctx.brand} · Prune ✦ host: {spec.host} [{'preview' if dry_run else 'apply'}]")
+    _portage_prep(ctx, spec, dry_run=dry_run)
     ui.heading("Pruning redundant /var/lib/portage/world entries")
     prof, world, _ = portage.load_profile_and_world(ctx)
     if prof is None:
         ui.info("Skipped world overlap check (Portage API unavailable)")
     else:
-        overlap = sorted(world & prof)
-        adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
-        if overlap:
-            if dry_run:
-                ui.warn(f"[DESELECT] {len(overlap)} world entry(ies) already in @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''}")
-            else:
-                ui.info(f"Deselecting {len(overlap)} world entry(ies) already covered by @profile")
-                system.run(["emerge", "--deselect=y", *overlap], sudo=True)
-                ui.ok(f"Deselected {len(overlap)} redundant world entry(ies)")
-        else:
+        _, overlap, adhoc = portage.world_breakdown(prof, world)
+        if not overlap:
             ui.ok("No world entries overlap with @profile")
+        elif dry_run:
+            ui.warn(f"[DESELECT] {len(overlap)} world entry(ies) in @profile: {', '.join(overlap[:8])}{' ...' if len(overlap) > 8 else ''}")
+        else:
+            system.run(["emerge", "--deselect=y", *overlap], sudo=True)
+            ui.ok(f"Deselected {len(overlap)} redundant world entry(ies)")
         if adhoc:
             ui.info(f"Kept {len(adhoc)} ad-hoc sandbox package(s) in world: {', '.join(adhoc)} (tip: '{ctx.prog} mix adopt')")
+    cmd = ["emerge", *(["-p", "--ask=n"] if dry_run else ["-a"]), "--verbose=n", "--depclean"]
+    ui.heading(" ".join(cmd))
+    system.run(cmd, sudo=not dry_run)
+    print("\n" + (ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} prune' to trim! ✧") if dry_run else ui.paint("sakura", f"✦ Pruning complete! {spec.host} is neat and tidy. ✦")))
 
-    depclean_cmd = ["emerge", "-p", "--ask=n", "--verbose=n", "--depclean"] if dry_run else ["emerge", "-a", "--verbose=n", "--depclean"]
-    ui.heading(" ".join(depclean_cmd))
-    system.run(depclean_cmd, sudo=not dry_run)
-
-    print()
-    if dry_run:
-        print(ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} prune' to trim! ✧"))
-    else:
-        print(ui.paint("sakura", f"✦ Pruning complete! {spec.host} is neat and tidy. ✦"))
-
-
-def cmd_prune(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    run_prune(ctx, spec, dry_run=args.dry_run)
-
+cmd_weave = lambda ctx, args: run_weave(ctx, system.resolve_host(ctx, args.host), scope=args.scope, sync=args.sync, yes=args.yes, dry_run=args.dry_run)
+cmd_prune = lambda ctx, args: run_prune(ctx, system.resolve_host(ctx, args.host), dry_run=args.dry_run)
 
 def cmd_seal(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    archive = f"/root/{ctx.prog}-seal-{spec.host}-{ts}.tar.gz"
+    archive = f"/root/{ctx.prog}-seal-{system.resolve_host(ctx, args.host).host}-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.tar.gz"
     ui.heading(f"Sealing /etc/portage & world -> {archive}")
     system.run(["tar", "-czf", archive, "-C", "/", "etc/portage", "var/lib/portage/world"], sudo=True)
     ui.ok(f"Sealed archive saved to {archive}")
-
 
 def cmd_gather(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
     if args.running and args.scope == "portage":
         ui.die("--running only applies when gathering kernel config")
-
     if args.scope in ("all", "portage"):
         ui.heading(f"Gathering autounmask fragments -> {ctx.rel_display(spec.host_dir)}")
         for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
-            src = ctx.portage_dst / rel
-            dst = spec.host_dir / rel
-            if src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
+            if (src := ctx.portage_dst / rel).is_file():
+                (dst := spec.host_dir / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
-
-    repo_cfg = layers.kernel_config_path(spec)
-    if args.scope == "kernel" or args.running or (args.scope == "all" and repo_cfg.is_file()):
-        rel_repo = ctx.rel_display(repo_cfg)
-        ui.heading(f"Gathering kernel .config -> {rel_repo}")
-        live_text, live_src = layers.read_live_kernel_config(ctx, prefer_running=args.running)
-        if live_text is None:
-            missing = str(ctx.proc_config_gz) if args.running else f"{ctx.kernel_dotconfig} or {ctx.proc_config_gz}"
-            if args.scope == "kernel":
-                ui.die(f"cannot read live kernel config ({missing} not found)")
-            ui.info(f"Skipped kernel config ({missing} not found)")
-        elif repo_cfg.is_file() and repo_cfg.read_text(errors="replace") == live_text:
-            ui.ok(f"{rel_repo} is already up to date with {live_src}")
+    rcfg = layers.kernel_config_path(spec)
+    if args.scope == "kernel" or args.running or (args.scope == "all" and rcfg.is_file()):
+        rel, (ltxt, lsrc) = ctx.rel_display(rcfg), layers.read_live_kernel_config(ctx, prefer_running=args.running)
+        ui.heading(f"Gathering kernel .config -> {rel}")
+        if ltxt is None:
+            miss = str(ctx.proc_config_gz) if args.running else f"{ctx.kernel_dotconfig} or {ctx.proc_config_gz}"
+            ui.die(f"cannot read live kernel config ({miss} not found)") if args.scope == "kernel" else ui.info(f"Skipped kernel config ({miss} not found)")
+        elif rcfg.is_file() and rcfg.read_text(errors="replace") == ltxt:
+            ui.ok(f"{rel} is already up to date with {lsrc}")
         else:
-            repo_cfg.parent.mkdir(parents=True, exist_ok=True)
-            repo_cfg.write_text(live_text, encoding="utf-8")
-            ui.ok(f"Gathered {rel_repo} <- {live_src}")
-
+            rcfg.parent.mkdir(parents=True, exist_ok=True)
+            rcfg.write_text(ltxt, encoding="utf-8")
+            ui.ok(f"Gathered {rel} <- {lsrc}")
     if (ctx.garden_root / ".git").exists():
         system.run(["git", "-C", str(ctx.garden_root), "status", "-s"])
 
-
 def cmd_crossdev(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    entries = system.read_entries(spec.host_dir / "crossdev.targets")
-    if not entries:
-        ui.info(f"No crossdev targets declared for host={spec.host}")
+    if not (entries := system.read_entries(system.resolve_host(ctx, args.host).host_dir / "crossdev.targets")):
+        ui.info(f"No crossdev targets declared for host={args.host}")
         return
     for line in entries:
-        argv = line.split()
-        if args.dry_run:
-            ui.heading(f"crossdev {line}")
-            system.run(["crossdev", "--show-target-cfg", *argv])
-        else:
-            ui.heading(f"sudo crossdev {line}")
-            system.run(["crossdev", *argv], sudo=True)
-
+        ui.heading(f"{'' if args.dry_run else 'sudo '}crossdev {line}")
+        system.run(["crossdev", *(["--show-target-cfg"] if args.dry_run else []), *line.split()], sudo=not args.dry_run)
 
 def cmd_check(_ctx: Context, _args: argparse.Namespace) -> None:
-    ui.heading("emerge -pvuDN --with-bdeps=y @world")
-    system.run(["emerge", "-pvuDN", "--ask=n", "--with-bdeps=y", "@world"])
-    ui.heading("eix-test-obsolete")
-    system.run(["eix-test-obsolete"])
+    for cmd in (["emerge", "-pvuDN", "--ask=n", "--with-bdeps=y", "@world"], ["eix-test-obsolete"]):
+        ui.heading(" ".join(cmd))
+        system.run(cmd)

@@ -3,202 +3,102 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, make_dataclass
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 
-from . import mixins as mixin_lib, portage, system, ui
+from . import config, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 
-
-@dataclass(frozen=True)
-class DoctorCheck:
-    name: str
-    status: str  # "ok" | "warn" | "fail"
-    summary: str
-    fix: str | None = None
-
-
-def scan_etc_cfg_protect(etc_root: Path = Path("/etc"), *, limit: int = 20) -> list[str]:
-    """Safely scan /etc for pending ._cfg0000_* config-protect merges."""
-    return [f"/etc/{rel.as_posix()}" for rel in system.scan_cfg_protect(etc_root, limit=limit)]
-
+DoctorCheck = make_dataclass("DoctorCheck", [("name", str), ("status", str), ("summary", str), ("fix", str | None, None)], frozen=True)
 
 def _parse_git_porcelain_v2(output: str) -> tuple[int, int, int]:
-    """Return (dirty_count, ahead, behind) from `git status --porcelain=v2 --branch`."""
-    dirty = 0
-    ahead = 0
-    behind = 0
-    for line in output.splitlines():
-        if line.startswith("# branch.ab "):
-            parts = line.split()
-            if len(parts) >= 4:
-                ahead = abs(int(parts[2]))
-                behind = abs(int(parts[3]))
-        elif line and not line.startswith("#"):
+    dirty = ahead = behind = 0
+    for ln in output.splitlines():
+        if ln.startswith("# branch.ab ") and len(p := ln.split()) >= 4:
+            ahead, behind = abs(int(p[2])), abs(int(p[3]))
+        elif ln and not ln.startswith("#"):
             dirty += 1
     return dirty, ahead, behind
 
+def spawn_probes(ctx: Context, *, want_git: bool = True, want_failed: bool = True) -> tuple[dict[Path, subprocess.Popen], subprocess.Popen | None]:
+    gp = {r: subprocess.Popen(["git", "-C", str(r), "status", "--porcelain=v2", "--branch"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _, r, _ in ctx.repo_roots if (r / ".git").exists()} if want_git and shutil.which("git") else {}
+    fp = subprocess.Popen(["systemctl", "--failed", "--no-legend", "--plain"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) if want_failed and shutil.which("systemctl") else None
+    return gp, fp
 
-def check_git_repo(label: str, repo_dir: Path, prog: str) -> DoctorCheck:
+def drain_probes(gprocs: dict[Path, subprocess.Popen], fproc: subprocess.Popen | None) -> tuple[dict[Path, str | None], list[str] | None]:
+    gmap = {r: (out if p.returncode == 0 else None) for r, p in gprocs.items() for out, _ in [p.communicate()]}
+    failed = [l.split()[0] for l in fproc.communicate()[0].splitlines() if l.strip()] if fproc is not None else None
+    return gmap, (failed if (fproc is not None and fproc.returncode == 0) else None)
+
+def _check_git(label: str, repo_dir: Path, prog: str, raw: str | None, precomputed: bool) -> DoctorCheck:
     if not (repo_dir / ".git").exists() or not shutil.which("git"):
         return DoctorCheck(f"git:{label}", "ok", f"{label} ({repo_dir}) — not a git checkout")
-    cp = system.run(
-        ["git", "-C", str(repo_dir), "status", "--porcelain=v2", "--branch"],
-        check=False,
-        capture=True,
-    )
-    if cp.returncode != 0:
+    if (out := raw if precomputed else system.git_out(repo_dir, "status", "--porcelain=v2", "--branch")) is None:
         return DoctorCheck(f"git:{label}", "warn", f"git status failed in {repo_dir}")
-    dirty, ahead, behind = _parse_git_porcelain_v2(cp.stdout)
-    notes: list[str] = []
-    if dirty:
-        notes.append(f"{dirty} uncommitted change(s)")
-    if ahead:
-        notes.append(f"{ahead} commit(s) ahead")
-    if behind:
-        notes.append(f"{behind} commit(s) behind origin")
-    if not notes:
-        return DoctorCheck(f"git:{label}", "ok", f"{label} is clean and up to date")
-    fix = f"{prog} update" if behind and not dirty else f"git -C {repo_dir} status"
-    return DoctorCheck(f"git:{label}", "warn", f"{label}: {', '.join(notes)}", fix=fix)
+    dirty, ahead, behind = _parse_git_porcelain_v2(out)
+    notes = [s for n, s in ((dirty, f"{dirty} uncommitted change(s)"), (ahead, f"{ahead} commit(s) ahead"), (behind, f"{behind} commit(s) behind origin")) if n]
+    return DoctorCheck(f"git:{label}", "warn", f"{label}: {', '.join(notes)}", f"{prog} update" if behind and not dirty else f"git -C {repo_dir} status") if notes else DoctorCheck(f"git:{label}", "ok", f"{label} is clean and up to date")
 
+def _unread_news_count(portage_dst: Path) -> int | None:
+    if not (nd := Path("/var/lib/gentoo/news")).is_dir():
+        return None
+    rc = portage_dst / "repos.conf"
+    files = [rc] if rc.is_file() else (sorted(rc.glob("*.conf")) if rc.is_dir() else [])
+    repos = {s[1:-1].strip() for f in files for s in config.read_entries(f) if s.startswith("[") and s.endswith("]") and s[1:-1].strip() != "DEFAULT"}
+    if not repos:
+        try:
+            repos = {e.name[5:-7] for e in os.scandir(nd) if e.name.startswith("news-") and e.name.endswith(".unread")}
+        except OSError:
+            return None
+    return sum(len(p.read_text(encoding="utf-8", errors="replace").split()) for r in repos if (p := nd / f"news-{r}.unread").is_file())
 
-def run_doctor_checks(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/etc")) -> list[DoctorCheck]:
-    checks: list[DoctorCheck] = []
-
-    # 1. Pending /etc ._cfg0000_* merges
-    cfgs = scan_etc_cfg_protect(etc_root)
-    if cfgs:
-        sample = ", ".join(cfgs[:4]) + (f" (+{len(cfgs) - 4} more)" if len(cfgs) > 4 else "")
-        checks.append(DoctorCheck(
-            "config-protect", "warn",
-            f"{len(cfgs)} pending config merge(s): {sample}",
-            fix="sudo dispatch-conf",
-        ))
-    else:
-        checks.append(DoctorCheck("config-protect", "ok", "No pending ._cfg0000_* merges in /etc"))
-
-    # 2. Unread Gentoo news
+def run_doctor_checks(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/etc"), git_outputs: dict[Path, str | None] | None = None, failed_units: list[str] | None = None) -> list[DoctorCheck]:
+    gprocs, fproc = spawn_probes(ctx, want_git=git_outputs is None, want_failed=failed_units is None)
+    cfgs = [f"/etc/{r.as_posix()}" for r in system.scan_cfg_protect(etc_root, limit=20)]
+    checks = [DoctorCheck("config-protect", "warn", f"{len(cfgs)} pending config merge(s): {', '.join(cfgs[:4])}{f' (+{len(cfgs) - 4} more)' if len(cfgs) > 4 else ''}", "sudo dispatch-conf") if cfgs else DoctorCheck("config-protect", "ok", "No pending ._cfg0000_* merges in /etc")]
     if shutil.which("eselect"):
-        cp = system.run(["eselect", "news", "count", "new"], check=False, capture=True)
-        raw = cp.stdout.strip()
-        if cp.returncode == 0 and raw.isdigit() and int(raw) > 0:
-            checks.append(DoctorCheck(
-                "eselect-news", "warn",
-                f"{raw} unread Gentoo news item(s)",
-                fix="eselect news read",
-            ))
-        elif cp.returncode == 0:
-            checks.append(DoctorCheck("eselect-news", "ok", "No unread Gentoo news"))
-
-    # 3. @preserved-rebuild
-    preserved = portage.preserved_rebuild_atoms()
-    if preserved:
-        sample = ", ".join(preserved[:5]) + (" ..." if len(preserved) > 5 else "")
-        checks.append(DoctorCheck(
-            "preserved-rebuild", "warn",
-            f"{len(preserved)} package(s) need rebuild: {sample}",
-            fix="sudo emerge -av @preserved-rebuild",
-        ))
-    else:
-        checks.append(DoctorCheck("preserved-rebuild", "ok", "@preserved-rebuild is clean"))
-
-    # 4. Signed binpkg GPG trust
+        if (cnt := _unread_news_count(ctx.portage_dst)) is None:
+            cp = system.run(["eselect", "news", "count", "new"], check=False, capture=True)
+            cnt = int(cp.stdout.strip()) if cp.returncode == 0 and cp.stdout.strip().isdigit() else None
+        if cnt is not None:
+            checks.append(DoctorCheck("eselect-news", "warn", f"{cnt} unread Gentoo news item(s)", "eselect news read") if cnt > 0 else DoctorCheck("eselect-news", "ok", "No unread Gentoo news"))
+    pr = portage.preserved_rebuild_atoms()
+    checks.append(DoctorCheck("preserved-rebuild", "warn", f"{len(pr)} package(s) need rebuild: {', '.join(pr[:5])}{' ...' if len(pr) > 5 else ''}", "sudo emerge -av @preserved-rebuild") if pr else DoctorCheck("preserved-rebuild", "ok", "@preserved-rebuild is clean"))
     if (spec.host_dir / "binrepos.conf").is_dir():
-        if (ctx.portage_dst / "gnupg").is_dir():
-            checks.append(DoctorCheck("binpkg-gpg", "ok", "Signed binpkg keyring (/etc/portage/gnupg) present"))
-        else:
-            checks.append(DoctorCheck(
-                "binpkg-gpg", "fail",
-                "binrepos.conf enabled but /etc/portage/gnupg is missing",
-                fix="sudo getuto",
-            ))
-
-    # 5. Unfolded zz-autounmask drift
-    drifted = portage.autounmask_drift(ctx, spec)
-    if drifted:
-        checks.append(DoctorCheck(
-            "autounmask", "warn",
-            f"Unfolded zz-autounmask updates: {', '.join(drifted)}",
-            fix=f"{ctx.prog} gather portage",
-        ))
-    else:
-        checks.append(DoctorCheck("autounmask", "ok", "zz-autounmask fragments are in sync"))
-
-    # 6. Failed systemd units
-    if shutil.which("systemctl"):
-        cp = system.run(["systemctl", "--failed", "--no-legend", "--plain"], check=False, capture=True)
-        if cp.returncode == 0:
-            failed = [l.split()[0] for l in cp.stdout.splitlines() if l.strip()]
-            if failed:
-                checks.append(DoctorCheck(
-                    "systemd-failed", "fail",
-                    f"{len(failed)} failed unit(s): {', '.join(failed[:5])}",
-                    fix=f"systemctl status {failed[0]}",
-                ))
-            else:
-                checks.append(DoctorCheck("systemd-failed", "ok", "Zero failed systemd units"))
-
-    # 7. Profile & manifest lint
-    issues = mixin_lib.lint_repo(ctx, ctx.framework_root, is_upstream=True)
-    if ctx.is_split_garden:
-        issues.extend(mixin_lib.lint_repo(ctx, ctx.garden_root, is_upstream=False))
-    errs = sum(1 for sev, _, _ in issues if sev == "ERROR")
-    warns = sum(1 for sev, _, _ in issues if sev == "WARN")
-    if errs:
-        checks.append(DoctorCheck("profile-lint", "fail", f"{errs} lint error(s), {warns} warning(s)", fix=f"{ctx.prog} lint --strict"))
-    elif warns:
-        checks.append(DoctorCheck("profile-lint", "warn", f"{warns} lint warning(s)", fix=f"{ctx.prog} lint --strict"))
-    else:
-        checks.append(DoctorCheck("profile-lint", "ok", "Profiles & mixins.toml passed strict lint"))
-
-    # 8. Git repo hygiene
-    checks.append(check_git_repo(ctx.repo_dst.name, ctx.framework_root, ctx.prog))
-    if ctx.is_split_garden:
-        checks.append(check_git_repo(ctx.garden_repo_name, ctx.garden_root, ctx.prog))
-
-    return checks
-
+        checks.append(DoctorCheck("binpkg-gpg", "ok", "Signed binpkg keyring (/etc/portage/gnupg) present") if (ctx.portage_dst / "gnupg").is_dir() else DoctorCheck("binpkg-gpg", "fail", "binrepos.conf enabled but /etc/portage/gnupg is missing", "sudo getuto"))
+    dr = portage.autounmask_drift(ctx, spec)
+    checks.append(DoctorCheck("autounmask", "warn", f"Unfolded zz-autounmask updates: {', '.join(dr)}", f"{ctx.prog} gather portage") if dr else DoctorCheck("autounmask", "ok", "zz-autounmask fragments are in sync"))
+    gmap, failed = drain_probes(gprocs, fproc)
+    if (fu := failed_units if failed_units is not None else failed) is not None:
+        checks.append(DoctorCheck("systemd-failed", "fail", f"{len(fu)} failed unit(s): {', '.join(fu[:5])}", f"systemctl status {fu[0]}") if fu else DoctorCheck("systemd-failed", "ok", "Zero failed systemd units"))
+    issues = [i for _, root, up in ctx.repo_roots for i in mixin_lib.lint_repo(ctx, root, is_upstream=up)]
+    e, w = sum(1 for s, _, _ in issues if s == "ERROR"), sum(1 for s, _, _ in issues if s == "WARN")
+    checks.append(DoctorCheck("profile-lint", "fail", f"{e} lint error(s), {w} warning(s)", f"{ctx.prog} lint --strict") if e else (DoctorCheck("profile-lint", "warn", f"{w} lint warning(s)", f"{ctx.prog} lint --strict") if w else DoctorCheck("profile-lint", "ok", "Profiles & mixins.toml passed strict lint")))
+    gm = git_outputs if git_outputs is not None else gmap
+    return [*checks, *(_check_git(lbl, root, ctx.prog, gm.get(root), root in gm) for lbl, root, _ in ctx.repo_roots)]
 
 def cmd_doctor(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
     checks = run_doctor_checks(ctx, spec)
-
+    nf, nw = sum(1 for c in checks if c.status == "fail"), sum(1 for c in checks if c.status == "warn")
+    ok = (nf == 0 and nw == 0)
     if args.json:
-        payload = {
-            "host": spec.host,
-            "ok": all(c.status == "ok" for c in checks),
-            "checks": [asdict(c) for c in checks],
-        }
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
-        if args.strict and not payload["ok"]:
-            raise SystemExit(1)
-        return
-
-    ui.banner(f"✿ {ctx.brand} · Doctor ✦ host: {spec.host}")
-    for c in checks:
-        label = f"{c.name:<18} {c.summary}"
-        if c.status == "ok":
-            ui.ok(label)
-        elif c.status == "warn":
-            ui.warn(label)
-        else:
-            ui.fail(label)
-
-    fixes = [c for c in checks if c.fix]
-    print()
-    if not fixes:
-        print(ui.paint("mint", f"🌸 ✦ {spec.host} is sparkling healthy! Zero issues found. ✦"))
+        print(json.dumps({"host": spec.host, "ok": ok, "checks": [asdict(c) for c in checks]}, indent=2, ensure_ascii=False))
     else:
-        ui.heading("Recommended fixes")
-        for c in fixes:
-            print(f"  {ui.paint('sakura', f'{c.name:<18}')} {c.fix}")
-        n_fail = sum(1 for c in checks if c.status == "fail")
-        n_warn = sum(1 for c in checks if c.status == "warn")
+        ui.banner(f"✿ {ctx.brand} · Doctor ✦ host: {spec.host}")
+        for c in checks:
+            {"ok": ui.ok, "warn": ui.warn, "fail": ui.fail}[c.status](f"{c.name:<18} {c.summary}")
         print()
-        color = "coral" if n_fail else "gold"
-        print(ui.paint(color, f"✧ Doctor found {n_fail} error(s) and {n_warn} warning(s). ✧"))
-        if args.strict:
-            raise SystemExit(1)
+        if ok:
+            print(ui.paint("mint", f"🌸 ✦ {spec.host} is sparkling healthy! Zero issues found. ✦"))
+        else:
+            if fixes := [c for c in checks if c.fix]:
+                ui.heading("Recommended fixes")
+                print("\n".join(f"  {ui.paint('sakura', f'{c.name:<18}')} {c.fix}" for c in fixes) + "\n")
+            print(ui.paint("coral" if nf else "gold", f"✧ Doctor found {nf} error(s) and {nw} warning(s). ✧"))
+    if args.strict and not ok:
+        raise SystemExit(1)

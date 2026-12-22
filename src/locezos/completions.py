@@ -1,140 +1,325 @@
-"""Thin shell completion script generators for Fish, Zsh, and Bash backed by `locezos __complete`."""
+"""Pure-data CLI schema, ultra-fast zero-heavy-import `__complete` engine & shell script renderer."""
 
 from __future__ import annotations
 
-import argparse
+import os
 import re
+import sys
 
-from . import ui
-from .context import Context
+FILE_DIRECTIVE = "__file__"
+_PKG_DIR = os.path.dirname(os.path.realpath(__file__))
+_REPO_ROOT = os.path.dirname(os.path.dirname(_PKG_DIR))
+_CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_PVR_RE, _SUF_RE = re.compile(r"^(\d+(?:\.\d+)*)([a-z]?)(.*)"), re.compile(r"_(alpha|beta|pre|rc|p)(\d*)")
+_RANK = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "p": 1}
+_FLAG_RE, _TAG_RE = re.compile(r'<flag\s+name=["\']([^"\']+)["\'][^>]*>(.*?)</flag>', re.S), re.compile(r"<[^>]+>")
+MIX_USE_OPTS = frozenset({"--rm", "-a", "--apply", "-y", "--yes"})
 
+_o = lambda ns, h="", **kw: ((ns,) if isinstance(ns, str) else ns, {**({"help": h} if h else {}), **kw})
+_f = lambda ns, h="", **kw: _o(ns, h, action="store_true", **kw)
+_c = lambda h, handler=None, args=(), **kw: {"help": h, **({"handler": handler} if handler else {}), **({"args": list(args)} if args else {}), **kw}
 
-def _shell_ident(cmd_name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_]", "_", cmd_name)
+_DRY, _JSON, _YES = _f(("-n", "--dry-run"), "Preview changes"), _f("--json", "Output JSON"), _f(("-y", "--yes"), "Non-interactive")
+_APPLY, _STRICT, _WOV = _f(("-a", "--apply"), "Bloom & apply"), _f("--strict", "Warnings fail"), _f("--with-overlays", "Auto-declare overlays")
+_GH = _o("--hosts", "Comma-separated fleet hosts", default=None)
+_PROV = (_o("--preset", "Host preset", default="server"), _o("--mixins", "Comma-separated mixins"), _f("--no-binpkg", "Compile from source"), _o("--binhost", choices=("official", "ustc", "tuna"), default="official"), _o("--ssh-port", type="int", default=22))
 
+CLI_SCHEMA: dict = {
+    "args": [_o(("-H", "--host"), "Target host under hosts/", default=None), _o(("-G", "--garden"), "Host garden repository path")],
+    "sub_dest": "command", "sub_req": True,
+    "subs": {
+        "bloom": _c("✦ Reconcile declared layers (default: all)", "layers:cmd_bloom", [_o("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel"), default="all"), _DRY, _f("--diff", "Show inline diffs during --dry-run", default=False)]),
+        "weave": _c("✦ Sync Portage & weave packages", "packages:cmd_weave", [_o("scope", nargs="?", choices=("profile", "world"), default="profile"), _f(("-s", "--sync"), "Sync repos first"), _YES, _DRY]),
+        "prune": _c("✦ Deselect redundant world entries & depclean", "packages:cmd_prune", [_DRY]),
+        "card": _c("✿ Display host card & active mixins", "layers:cmd_card", [_JSON]),
+        "status": _c("✧ Inspect drift across every layer & @world", "layers:cmd_status", [_JSON]),
+        "doctor": _c("✦ Run Gentoo & LocezOS health checks", "doctor:cmd_doctor", [_JSON, _STRICT]),
+        "context": _c("✧ Emit host & garden context snapshot", "ai:cmd_context", [_JSON, _f("--no-doctor"), _f("--no-probe")]),
+        "verify": _c("✦ Pre-approval gate: lint + bloom dry-run + git", "ai:cmd_verify", [_f("--weave"), _f("--no-strict"), _JSON]),
+        "probe": _c("✧ Inspect local hardware", "hardware:cmd_probe", [_JSON]),
+        "update": _c("✦ Git-pull repos & bloom configs", "fleet:cmd_update", [_f("--no-bloom"), _DRY]),
+        "garden": _c("✿ Parallel fleet orchestration & garden management", "fleet:cmd_garden", [
+            _o("--hosts", default="_SUPPRESS_"), _f("--json", default="_SUPPRESS_"), _f("--strict", default="_SUPPRESS_"), _f(("-n", "--dry-run"), default="_SUPPRESS_"),
+        ], defaults={"garden_action": "status", "hosts": None, "json": False, "strict": False, "dry_run": False, "no_link": False}, sub_dest="garden_action", subs={
+            "status": _c("Parallel fleet status", args=[_GH, _JSON]), "doctor": _c("Parallel fleet health checks", args=[_GH, _JSON, _STRICT]),
+            "bloom": _c("Bloom across fleet", args=[_GH, _DRY]), "update": _c("Update & bloom across fleet", args=[_GH, _DRY]),
+            "clone": _c("Clone a shared garden repo and link it", args=[_o("url"), _o("dest", nargs="?"), _f("--no-link")]),
+            "link": _c("Bind a garden directory as default", args=[_o("path", nargs="?")]),
+        }),
+        "diff": _c("Show unified diff against live system", "layers:cmd_diff", [_o("scope", nargs="?", choices=("all", "portage", "etc", "kernel"), default="all")]),
+        "gather": _c("✦ Gather autounmask & kernel .config", "packages:cmd_gather", [_o("scope", nargs="?", choices=("all", "portage", "kernel"), default="all"), _f("--running")]),
+        "seal": _c("✦ Seal /etc/portage & world to /root/", "packages:cmd_seal"),
+        "crossdev": _c("Provision or preview crossdev toolchains", "packages:cmd_crossdev", [_DRY]),
+        "seed": _c("✦ Seed a standalone personal garden repo", "init_host:cmd_seed", [_o("path", nargs="?"), _o("--name"), _f("--no-link"), _f("--force")]),
+        "init": _c("✦ Scaffold a new host profile & config", "init_host:cmd_init", [_o(("-H", "--host"), dest="init_host"), *_PROV, _o("--from", dest="from_host", default=None), _WOV, _o("--arch", choices=("auto", "amd64", "arm64"), default="auto"), _f("--force")], mutex=[[_f("--v3"), _f("--no-v3")], [_f("--probe"), _f("--portable")]]),
+        "deploy": _c("✦ Deploy to a remote host over SSH", "deploy:cmd_deploy", [_o("target"), _o(("-H", "--host"), dest="name_host"), _o("--name", dest="alias"), *_PROV, _o("--ssh-key"), _f("--reinstall"), _o("--repo-url"), _o("--garden-url"), _f("--skip-weave"), _f("--no-pull-back"), _YES, _DRY]),
+        "mix": _c("✿ Compose mixins, packages, USE, services, network & overlays", "mix:cmd_mix", defaults={"mix_action": "show"}, sub_dest="mix_action", subs={
+            "show": _c("Show host composition"), "add": _c("Add mixin(s)/package(s)", args=[_o("targets", nargs="+"), _WOV, _APPLY, _YES]),
+            "rm": _c("Remove/exclude mixin(s)/package(s)", args=[_o("targets", nargs="+"), _APPLY]),
+            "pick": _c("Cherry-pick package(s) from a mixin", args=[_o("mixin"), _o("packages", nargs="+"), _WOV, _APPLY, _YES]),
+            "use": _c("Set/remove per-package USE flags", args=[_o("atom"), _o("flags", nargs="*"), _f("--rm"), _APPLY, _YES]),
+            "service": _c("Manage systemd service overrides", args=[_o("svc_action", choices=("enable", "disable", "rm")), _o("units", nargs="+"), _f("--user"), _APPLY]),
+            "adopt": _c("Adopt ad-hoc @world packages", args=[_o("packages", nargs="*"), _f("--all"), _APPLY]),
+            "inspect": _c("Inspect a mixin", args=[_o("mixin")]), "ui": _c("Interactive Mix Studio TUI", args=[_o("section", nargs="?"), _WOV, _APPLY, _YES]),
+            "search": _c("Fast Portage package search", args=[_o("query"), _f("--pick"), _APPLY, _YES]),
+            "overlay": _c("Manage custom overlays", sub_dest="overlay_action", sub_req=True, subs={
+                "add": _c("Declare an overlay", args=[_o("name"), _o("uri", nargs="?"), _o("--sync-type", default="git"), _f("--all-keywords"), _APPLY]),
+                "rm": _c("Remove a host overlay", args=[_o("name"), _APPLY]),
+            }),
+        }),
+        "mixins": _c("✿ List available mixins", "mixins:cmd_mixins", [_o("--arch", choices=("amd64", "arm64")), _o("--tier", choices=("core", "desktop", "extra", "garden")), _f("--pure")]),
+        "lint": _c("✦ Validate Portage profiles & manifests", "mixins:cmd_lint", [_STRICT]),
+        "completions": _c("✦ Generate Fish/Zsh/Bash completions", "completions:cmd_completions", [_o("shell", nargs="?", choices=("fish", "zsh", "bash"), default="fish"), _o("--name"), _f("--write")]),
+        "check": _c("Run emerge pretend @world & eix-test-obsolete", "packages:cmd_check"),
+    },
+}
 
-def render_fish_completions(cmd_name: str = "locezos") -> str:
-    fn = f"__{_shell_ident(cmd_name)}_complete"
-    return f"""# Auto-generated by '{cmd_name} completions fish --name {cmd_name}' — do not edit by hand!
-# Regenerate via: make completions (dynamic candidates powered by '{cmd_name} __complete')
+def _die(msg: str) -> None:
+    print(f"✖ Error: {msg}", file=sys.stderr)
+    raise SystemExit(1)
 
-complete -c {cmd_name} -e
+def _read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
 
-function {fn}
-    set -l tokens (commandline -opc)
-    set -l cur (commandline -ct)
-    set -l cmd $tokens[1]
-    set -l prev
-    if test (count $tokens) -gt 1
-        set prev $tokens[2..-1]
-    end
-    for line in (command $cmd __complete fish "$cur" -- $prev 2>/dev/null)
-        if test "$line" = __file__
-            __fish_complete_path "$cur"
-        else
-            printf '%s\\n' "$line"
-        end
-    end
-end
+def _scan(path: str, *, dirs: bool = True, exts: tuple[str, ...] | None = None, skip_dot: bool = False) -> list[str]:
+    try:
+        with os.scandir(path) as it:
+            return sorted(e.name for e in it if (not skip_dot or not e.name.startswith(".")) and (e.is_dir() if dirs else e.is_file()) and (exts is None or e.name.endswith(exts)))
+    except OSError:
+        return []
 
-complete -c {cmd_name} -f -k -a "({fn})"
-"""
+def _resolve_garden(explicit: str | None, fw: str) -> str:
+    if explicit or (explicit := os.environ.get("LOCEZOS_GARDEN", "").strip()):
+        return os.path.realpath(os.path.expanduser(explicit))
+    cur = os.path.realpath(os.getcwd())
+    while cur != os.path.dirname(cur):
+        if cur != fw and os.path.isdir(os.path.join(cur, "hosts")) and os.path.isfile(os.path.join(cur, "profiles", "repo_name")):
+            return cur
+        cur = os.path.dirname(cur)
+    for cfg in (os.path.expanduser("~/.config/locezos/garden"), "/etc/locezos/garden"):
+        if (ls := _lines(cfg)) and os.path.isdir(cand := os.path.realpath(os.path.expanduser(ls[0]))):
+            return cand
+    return fw
 
+_lines = lambda p: [s for raw in _read(p).splitlines() if (s := raw.strip()) and not s.startswith("#")]
+_grepo = lambda g: ls[0] if (ls := _lines(os.path.join(g, "profiles", "repo_name"))) else "locezos"
+_hosts = lambda g: [h for h in _scan(os.path.join(g, "hosts")) if h != "common"]
+_mixins = lambda fw, g: sorted(set(_scan(os.path.join(fw, "profiles", "mixins"))) | (set(_scan(os.path.join(g, "profiles", "mixins"))) if g != fw else set()))
+_active = lambda g, h: [ln.split("mixins/", 1)[1] for ln in _lines(os.path.join(g, "profiles", "hosts", h, "parent")) if "mixins/" in ln]
+_cdir = lambda: os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "locezos")
+_nargs = lambda n: [*n.get("args", ()), *(a for g in n.get("mutex", ()) for a in g)]
+_vopts = lambda n: {s: kw for ns, kw in _nargs(n) if ns[0].startswith("-") and kw.get("action") != "store_true" for s in ns}
 
-def render_zsh_completions(cmd_name: str = "locezos") -> str:
-    fn = f"_{_shell_ident(cmd_name)}"
-    return f"""#compdef {cmd_name}
-# Auto-generated by '{cmd_name} completions zsh --name {cmd_name}' — do not edit by hand!
-# Dynamic candidates powered by '{cmd_name} __complete'
+def _mixin_pkgs(fw: str, g: str, name: str) -> list[str]:
+    mroots = {r: os.path.realpath(os.path.join(r, "profiles", "mixins")) for r in (fw, g)}
+    start, srepo = next(((p, r) for r in ((g, fw) if g != fw else (fw,)) if os.path.isdir(p := os.path.join(mroots[r], name))), ("", ""))
+    if not start:
+        return []
+    up, gp, rev, seen = "locezos:mixins/", (f"{_grepo(g)}:mixins/" if g != fw else None), [], set()
+    def _walk(cur: str, repo: str) -> None:
+        if cur in seen:
+            return
+        seen.add(cur)
+        rev.append(cur)
+        refs = []
+        for ln in _lines(os.path.join(cur, "parent")):
+            tr, raw = (fw, os.path.join(mroots[fw], ln[len(up):])) if ln.startswith(up) else ((g, os.path.join(mroots[g], ln[len(gp):])) if (gp and ln.startswith(gp)) else ((repo, os.path.join(mroots[repo], ln[13:])) if ln.startswith("../../mixins/") else ((repo, os.path.join(cur, ln)) if (ln.startswith("../") and not ln.startswith("../../")) else ("", ""))))
+            if tr and os.path.isdir(tgt := os.path.realpath(raw)) and tgt.startswith(mroots[tr] + os.sep):
+                refs.append((tgt, tr))
+        for tgt, tr in reversed(refs):
+            _walk(tgt, tr)
+    _walk(os.path.realpath(start), srepo)
+    pkgs: list[str] = []
+    for d in reversed(rev):
+        for ln in _lines(os.path.join(d, "packages")):
+            pkgs = [p for p in pkgs if p != ln[1:]] if ln.startswith("-") else ([*pkgs, ln] if ln not in pkgs else pkgs)
+    return pkgs
 
-{fn}() {{
-    local cur="${{words[CURRENT]}}"
-    local -a prev lines items
-    if (( CURRENT > 2 )); then
-        prev=("${{words[2,CURRENT-1]}}")
-    fi
-    lines=("${{(@f)$(command "${{words[1]}}" __complete zsh "$cur" -- "${{prev[@]}}" 2>/dev/null)}}")
-    local want_files=0
-    local line val desc
-    for line in "${{lines[@]}}"; do
-        [[ -z "$line" ]] && continue
-        if [[ "$line" == "__file__" ]]; then
-            want_files=1
-            continue
-        fi
-        val="${{line%%$'\\t'*}}"
-        if [[ "$line" == *$'\\t'* ]]; then
-            desc="${{line#*$'\\t'}}"
-            items+=("${{val//:/\\\\:}}:$desc")
-        else
-            items+=("${{val//:/\\\\:}}")
-        fi
-    done
-    (( want_files )) && _files
-    (( ${{#items[@]}} )) && _describe -V '{cmd_name}' items
-}}
+def _overlays() -> list[str]:
+    xp = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "eselect-repo", "repositories.xml")
+    try:
+        st = os.stat(xp)
+        hdr, cf = f"# {st.st_mtime_ns}:{st.st_size}", os.path.join(_cdir(), "overlay-names.tsv")
+        if (cached := _read(cf)).startswith(hdr + "\n"):
+            return [ln for ln in cached.splitlines()[1:] if ln.strip()]
+        names = sorted(set(re.findall(r"<name>([^<]+)</name>", _read(xp))))
+        os.makedirs(os.path.dirname(cf), exist_ok=True)
+        with open(tmp := f"{cf}.tmp.{os.getpid()}", "w", encoding="utf-8") as fh:
+            fh.write(hdr + "\n" + "\n".join(names) + ("\n" if names else ""))
+        os.replace(tmp, cf)
+        return names
+    except OSError:
+        return []
 
-compdef {fn} {cmd_name}
-"""
+def _portage():
+    import importlib
+    return importlib.import_module(".portage", __package__)
 
+def _pkg_prefix(query: str, *, cat: str | None = None, limit: int = 80) -> list[tuple[str, str]]:
+    return _portage().pkg_index_search(query, cat=cat, prefix=True, limit=limit)
 
-def render_bash_completions(cmd_name: str = "locezos") -> str:
-    fn = f"_{_shell_ident(cmd_name)}_completions"
-    return f"""# Auto-generated by '{cmd_name} completions bash --name {cmd_name}' — do not edit by hand!
-# Dynamic candidates powered by '{cmd_name} __complete'
+def _use_flags(atom: str) -> list[tuple[str, bool, str]]:
+    if (pm := sys.modules.get("locezos.portage")) is not None:
+        return pm.query_package_use_flags(atom)
+    base, _, wr = atom.partition("::")
+    if "/" not in base or any(c in base for c in "<>=~:*"):
+        return []
+    rc, repos, sec = "/etc/portage/repos.conf", {}, None
+    for f in ([rc] if os.path.isfile(rc) else [os.path.join(rc, n) for n in _scan(rc, dirs=False, exts=(".conf",))]):
+        for s in _lines(f):
+            if s.startswith("[") and s.endswith("]"):
+                sec = s[1:-1].strip()
+            elif sec and "=" in s and not s.startswith(";") and (kv := s.split("=", 1))[0].strip() == "location" and kv[1].strip():
+                repos[sec] = kv[1].strip()
+    if not repos:
+        return _portage().query_package_use_flags(atom)
+    cat, pkg, gloc = *base.split("/", 1), repos.get("gentoo")
+    order = [(wr, repos[wr])] if wr in repos else ([("gentoo", gloc)] if gloc else []) + [(r, p) for r, p in repos.items() if r != "gentoo"]
+    arch, bv, ba, pfx, ok = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, "amd64"), None, None, f"{pkg}-", True
+    for _, rloc in order:
+        for fn in [n for n in _scan(os.path.join(rloc, cat, pkg), dirs=False, exts=(".ebuild",)) if n.startswith(pfx)]:
+            if not (txt := _read(os.path.join(rloc, "metadata", "md5-cache", cat, fn[:-7]))):
+                ok = False
+                break
+            kv = dict(ln.split("=", 1) for ln in txt.splitlines() if ln.startswith(("IUSE=", "KEYWORDS=")))
+            ver, rev = (rp[0], int(rp[1])) if ("-r" in (v := fn[len(pfx):-7]) and (rp := v.rsplit("-r", 1))[1].isdigit()) else (v, 0)
+            m = _PVR_RE.match(ver)
+            vk = (tuple(int(x) for x in m.group(1).split(".")), m.group(2), tuple((_RANK[k], int(n) if n else 0) for k, n in _SUF_RE.findall(m.group(3))), rev) if m else ((0,), "", (), rev)
+            cand = (vk, kv.get("IUSE", ""), rloc)
+            ba = cand if (ba is None or vk > ba[0]) else ba
+            bv = cand if (arch in kv.get("KEYWORDS", "").split() and (bv is None or vk > bv[0])) else bv
+        if not ok:
+            break
+    if ok and (ch := bv or ba):
+        exp = tuple(f"{n[:-5]}_" for n in _scan(os.path.join(gloc, "profiles", "desc"), dirs=False, exts=(".desc",))) if gloc else ()
+        ld = {fm.group(1).strip(): " ".join(_TAG_RE.sub("", fm.group(2)).split()) for fm in _FLAG_RE.finditer(_read(os.path.join(ch[2], base, "metadata.xml")))}
+        gd = {k.strip(): v.strip() for ln in _lines(os.path.join(gloc, "profiles", "use.desc")) if " - " in ln for k, v in [ln.split(" - ", 1)]} if gloc else {}
+        return sorted((n, t.startswith("+"), ld.get(n) or gd.get(n) or "") for n, t in {t.lstrip("+-"): t for t in ch[1].split() if t.lstrip("+-") and not (exp and t.lstrip("+-").startswith(exp))}.items())
+    return _portage().query_package_use_flags(atom)
 
-{fn}() {{
-    local cur="${{COMP_WORDS[COMP_CWORD]}}"
-    local cmd="${{COMP_WORDS[0]}}"
-    local -a prev=()
-    if (( COMP_CWORD > 1 )); then
-        prev=("${{COMP_WORDS[@]:1:COMP_CWORD-1}}")
-    fi
-    local line want_files=0 has_dir=0
-    COMPREPLY=()
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-        if [[ "$line" == "__file__" ]]; then
-            want_files=1
-            continue
-        fi
-        [[ "$line" == */ ]] && has_dir=1
-        COMPREPLY+=("$line")
-    done < <(command "$cmd" __complete bash "$cur" -- "${{prev[@]}}" 2>/dev/null)
-    if (( want_files )); then
-        while IFS= read -r line; do
-            COMPREPLY+=("$line")
-        done < <(compgen -f -- "$cur")
-    fi
-    if (( has_dir )) && type compopt >/dev/null 2>&1; then
-        compopt -o nospace 2>/dev/null
-    fi
-}}
+def _walk_state(prev: list[str]) -> tuple[dict, list[str], list[str], str | None, str | None, str | None, set[str]]:
+    node, path, pos, used, hv, gv, pend = CLI_SCHEMA, [], [], set(), None, None, None
+    for tok in prev:
+        if pend:
+            hv, gv, pend = (tok if pend in ("-H", "--host") else hv), (tok if pend in ("-G", "--garden") else gv), None
+        elif path == ["mix", "use"] and pos and tok.startswith("-") and tok not in MIX_USE_OPTS and not tok.startswith("--") and not (len(tok) >= 2 and set(tok[1:]) <= {"a", "y"}):
+            pos.append(tok)
+        elif tok.startswith("-") and tok != "-":
+            opt, eq, val = (tok[:2], "=", tok[2:]) if (not tok.startswith("--") and len(tok) > 2 and tok[:2] in ("-H", "-G")) else tok.partition("=")
+            used.add(opt)
+            hv, gv, pend = (val if eq and opt in ("-H", "--host") else hv), (val if eq and opt in ("-G", "--garden") else gv), (opt if not eq and opt in _vopts(node) else None)
+        elif (subs := node.get("subs")) and tok in subs:
+            path.append(tok)
+            node, pos = subs[tok], []
+        else:
+            pos.append(tok)
+    return node, path, pos, pend, hv, gv, used
 
-complete -F {fn} {cmd_name}
-"""
+def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str) -> list[tuple[str, str]]:
+    if opt in ("-H", "--host", "--from"):
+        return [(h, "Host") for h in _hosts(g) if h.startswith(cur)]
+    if opt in ("--hosts", "--mixins"):
+        pfx, sep, tail = cur.rpartition(",")
+        cands, desc = (_hosts(g), "Fleet host") if opt == "--hosts" else (_mixins(fw, g), "Mixin")
+        return [(f"{pfx}{sep}{c}", desc) for c in cands if c not in set(pfx.split(",")) and c.startswith(tail)]
+    if opt == "--preset":
+        out, sec = {}, None
+        for r in (fw, *([g] if g != fw else [])):
+            for s in _lines(os.path.join(r, "profiles", "presets.toml")):
+                if s.startswith("[") and s.endswith("]"):
+                    out.setdefault(sec := s[1:-1].strip(), "Preset")
+                elif sec and s.startswith("summary") and "=" in s:
+                    out[sec] = s.split("=", 1)[1].strip().strip('"')
+        return [(p, d) for p, d in sorted(out.items()) if p.startswith(cur)]
+    if opt in ("-G", "--garden", "--ssh-key"):
+        return [(FILE_DIRECTIVE, "")]
+    return [(str(c), "") for c in kw["choices"] if str(c).startswith(cur)] if (kw := _vopts(node).get(opt)) and kw.get("choices") else []
 
+def _cats_short(cur: str) -> list[tuple[str, str]]:
+    cats = {c for r in _scan("/var/db/repos") for c in _lines(os.path.join("/var/db/repos", r, "profiles", "categories"))}
+    return [(f"{c}/", "Category") for c in sorted(cats) if f"{c}/".startswith(cur)] + (_pkg_prefix(cur, limit=80) if len(cur) >= 2 else [])
 
+def _use_cands(pos: list[str], cur: str) -> list[tuple[str, str]]:
+    used_b, neg, bp = {f.lstrip("-") for f in pos[1:]}, cur.startswith("-"), cur.lstrip("-")
+    return [(f"-{fl}" if neg else fl, f"{d} ({'default:on' if on else 'default:off'})" if d else ("default:on" if on else "default:off")) for fl, on, d in _use_flags(pos[0]) if fl not in used_b and fl.startswith(bp)]
+
+def compute_completions(prev_tokens: list[str], cur: str, *, framework_root=None, garden_root=None) -> list[tuple[str, str]]:
+    fw = os.path.realpath(str(framework_root)) if framework_root is not None else _REPO_ROOT
+    node, path, pos, pend, hv, gv, used = _walk_state(prev_tokens)
+    g, host = (os.path.realpath(str(garden_root)) if garden_root is not None else _resolve_garden(gv, fw)), (hv or os.uname().nodename)
+    if pend:
+        return _opt_vals(pend, cur, node, fw, g)
+    if cur.startswith("--") and "=" in cur:
+        opt, _, val = cur.partition("=")
+        return [(f"{opt}={v}", d) if v != FILE_DIRECTIVE else (v, d) for v, d in _opt_vals(opt, val, node, fw, g)]
+    if cur.startswith("-"):
+        fl = [(o, str(kw.get("help", ""))) for ns, kw in _nargs(node) if ns[0].startswith("-") and not any(s in used for s in ns) for o in ns if o.startswith(cur)]
+        return [*_use_cands(pos, cur), *fl] if path == ["mix", "use"] and pos and not cur.startswith("--") else fl
+    if subs := node.get("subs"):
+        pdir = os.path.join(g, "plugins")
+        return [(k, v.get("help", "")) for k, v in subs.items() if k.startswith(cur)] + ([(p, "✦ Garden plugin") for p in _scan(pdir, dirs=False, skip_dot=True) if os.access(os.path.join(pdir, p), os.X_OK) and p.startswith(cur)] if not path else [])
+    if (path in (["seed"], ["garden", "link"]) and not pos) or (path == ["garden", "clone"] and len(pos) == 1):
+        return [(FILE_DIRECTIVE, "")]
+    if path and path[0] == "mix":
+        sub, skip, hp_raw = path[1], {"gentoo", "locezos", _grepo(g)}, lambda: _lines(os.path.join(g, "profiles", "hosts", host, "packages"))
+        if sub == "add":
+            if "::" in cur:
+                atom, ovp = cur.split("::", 1)
+                loc = [r for r in _scan("/var/db/repos") if r not in skip]
+                return [(f"{atom}::{r}", "Synced overlay") for r in loc if r.startswith(ovp)] + [(f"{atom}::{o}", "Gentoo overlay") for o in _overlays() if o not in loc and o.startswith(ovp)]
+            if "/" in cur:
+                cat, pkg = cur.split("/", 1)
+                return _pkg_prefix(pkg, cat=cat, limit=0) + [(f"{cat}/{p}::{r}", f"Overlay: {r}") for r in _scan("/var/db/repos") if r not in skip for p in _scan(os.path.join("/var/db/repos", r, cat)) if p.startswith(pkg)]
+            return [(m, "Mixin") for m in _mixins(fw, g) if m not in set(_active(g, host)) | set(pos) and m.startswith(cur)] + _cats_short(cur)
+        if sub == "rm":
+            act, us, rp = _active(g, host), set(pos), hp_raw()
+            hp, excl = {ln for ln in rp if not ln.startswith("-")}, {ln[1:] for ln in rp if ln.startswith("-")}
+            inh = {p: m for m in reversed(act) for p in _mixin_pkgs(fw, g, m) if p not in us | hp | excl}
+            return [(m, "Active mixin") for m in act if m not in us and m.startswith(cur)] + [(p, "Host package") for p in sorted(hp) if p not in us and p.startswith(cur)] + [(p, f"From {m} (exclude)") for p, m in sorted(inh.items()) if p.startswith(cur)]
+        if sub in ("pick", "inspect"):
+            return [(m, "Mixin") for m in _mixins(fw, g) if m.startswith(cur)] if not pos else ([(p, f"Package in {pos[0]}") for p in _mixin_pkgs(fw, g, pos[0]) if p not in set(pos[1:]) and p.startswith(cur)] if sub == "pick" else [])
+        if sub == "ui" and not pos:
+            return [(v, d) for v, d in (("find", "Search & add"), ("packages", "Host overrides"), ("use", "package.use"), ("services", "Systemd units"), ("network", "Firewall & SSH"), ("overlays", "Overlays")) if v.startswith(cur)] + [(m, "Customize mixin") for m in _mixins(fw, g) if m.startswith(cur)]
+        if sub == "use":
+            return (_pkg_prefix(*reversed(cur.split("/", 1)), limit=0) if "/" in cur else _cats_short(cur)) if not pos else _use_cands(pos, cur)
+        if sub == "service":
+            dirs = ("/usr/lib/systemd/user", "/etc/systemd/user") if "--user" in used else ("/usr/lib/systemd/system", "/etc/systemd/system")
+            return [(v, d) for v, d in (("enable", "Enable unit"), ("disable", "Disable unit"), ("rm", "Remove override")) if v.startswith(cur)] if not pos else [(u, "Systemd unit") for u in sorted({u for d in dirs for u in _scan(d, dirs=False, exts=(".service", ".socket", ".timer", ".target"))}) if u not in set(pos[1:]) and u.startswith(cur)]
+        if sub == "adopt":
+            known = {p for m in _active(g, host) for p in _mixin_pkgs(fw, g, m)} | {ln for ln in hp_raw() if not ln.startswith("-")}
+            return [(a, "Ad-hoc @world") for a in sorted(set(_lines("/var/lib/portage/world")) - known) if not a.startswith("cross-") and a not in set(pos) and a.startswith(cur)]
+        if sub == "overlay" and not pos:
+            return [(ov, "Gentoo overlay") for ov in _overlays() if ov.startswith(cur)] if path[2] == "add" else [(f[:-5], "Host overlay") for f in _scan(os.path.join(g, "hosts", host, "repos.conf"), dirs=False, exts=(".conf",)) if f[:-5] not in skip and f[:-5].startswith(cur)]
+    pargs = [kw for ns, kw in _nargs(node) if not ns[0].startswith("-")]
+    return [(str(c), "") for c in pargs[len(pos)]["choices"] if str(c).startswith(cur)] if len(pos) < len(pargs) and pargs[len(pos)].get("choices") else []
+
+def format_completions(shell: str, items: list[tuple[str, str]]) -> str:
+    ls = [v if (v == FILE_DIRECTIVE or shell == "bash" or not d) else f"{v}\t{d.replace(chr(9), ' ').replace(chr(10), ' ')}" for v, d in items]
+    return ("\n".join(ls) + "\n") if ls else ""
+def run_complete_cli(argv: list[str]) -> None:
+    if len(argv) >= 2 and (out := format_completions(argv[0], compute_completions(argv[3:] if len(argv) >= 3 and argv[2] == "--" else argv[2:], argv[1]))):
+        print(out, end="")
 def render_completions(shell: str, cmd_name: str = "locezos") -> str:
-    if shell == "fish":
-        return render_fish_completions(cmd_name)
-    if shell == "zsh":
-        return render_zsh_completions(cmd_name)
-    if shell == "bash":
-        return render_bash_completions(cmd_name)
-    ui.die(f"unsupported shell '{shell}' (expected fish, zsh, or bash)")
-    raise AssertionError
+    if shell not in ("fish", "zsh", "bash") or not cmd_name or not _CMD_NAME_RE.match(cmd_name):
+        _die(f"invalid completions target ({shell!r}, {cmd_name!r})")
+    ident = re.sub(r"[^A-Za-z0-9_]", "_", cmd_name)
+    fn = {"fish": f"__{ident}_complete", "zsh": f"_{ident}", "bash": f"_{ident}_completions"}[shell]
+    return _read(os.path.join(_PKG_DIR, "templates", "completions", f"{shell}.tmpl")).replace("__CMD__", cmd_name).replace("__FN__", fn)
 
-
-def cmd_completions(ctx: Context, args: argparse.Namespace) -> None:
-    cmd_name = args.name or ctx.prog
-    script = render_completions(args.shell, cmd_name)
-    if args.write:
-        if args.shell != "fish":
-            ui.die("--write updates hosts/common/etc/fish/completions/ (for bash/zsh, redirect stdout or run 'make install')")
-        dst = ctx.framework_root / "hosts" / "common" / "etc" / "fish" / "completions" / f"{cmd_name}.fish"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(script, encoding="utf-8")
-        ui.ok(f"Generated {ctx.rel_display(dst)}")
-    else:
+def cmd_completions(ctx, args) -> None:
+    cmd_name, script = (args.name or ctx.prog), render_completions(args.shell, args.name or ctx.prog)
+    if not args.write:
         print(script, end="")
+        return
+    if args.shell != "fish":
+        _die("--write updates hosts/common/etc/fish/completions/ (for bash/zsh, redirect stdout or run 'make install')")
+    dst_dir = (ctx.framework_root / "hosts" / "common" / "etc" / "fish" / "completions").resolve()
+    if not (dst := (dst_dir / f"{cmd_name}.fish").resolve()).is_relative_to(dst_dir):
+        _die(f"invalid command name {cmd_name!r}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(script, encoding="utf-8")
+    print(f"  ✦ ok    Generated {ctx.rel_display(dst)}")

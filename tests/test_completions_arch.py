@@ -6,6 +6,7 @@ import ast
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -13,9 +14,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, complete_engine, completions, config, mixins, portage
+from locezos import cli, completions, config, mixins, portage
 from locezos.context import Context
 
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 from helpers import make_host_ctx, make_temp_repo
 
 
@@ -58,7 +62,7 @@ class TestMultiShellCompletions(unittest.TestCase):
             (ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "guru.conf").write_text("[guru]\n", encoding="utf-8")
 
             def _vals(prev: list[str], cur: str = "") -> list[str]:
-                return [v for v, _ in complete_engine.compute_completions(prev, cur, framework_root=ctx.framework_root, garden_root=ctx.garden_root)]
+                return [v for v, _ in completions.compute_completions(prev, cur, framework_root=ctx.framework_root, garden_root=ctx.garden_root)]
 
             # Top-level subcommands + garden plugins
             top = _vals([], "")
@@ -70,10 +74,16 @@ class TestMultiShellCompletions(unittest.TestCase):
             self.assertIn("--portable", _vals(["init"], "--p"))
             self.assertIn("--probe", _vals(["init"], "--p"))
             self.assertEqual(_vals(["--host"], ""), ["mybox"])
-            self.assertEqual(_vals(["--garden"], ""), [complete_engine.FILE_DIRECTIVE])
-            self.assertEqual(_vals(["seed"], ""), [complete_engine.FILE_DIRECTIVE])
+            self.assertEqual(_vals(["--garden"], ""), [completions.FILE_DIRECTIVE])
+            self.assertEqual(_vals(["seed"], ""), [completions.FILE_DIRECTIVE])
             self.assertIn("binpkg,base", _vals(["init", "--mixins"], "binpkg,b"))
+            self.assertIn("server", _vals(["init", "--preset"], ""))
+            self.assertIn("mybox", _vals(["init", "--from"], ""))
             self.assertIn("doctor", _vals(["garden"], ""))
+            self.assertIn("clone", _vals(["garden"], ""))
+            self.assertIn("link", _vals(["garden"], ""))
+            self.assertEqual(_vals(["garden", "link"], ""), [completions.FILE_DIRECTIVE])
+            self.assertIn("--diff", _vals(["bloom"], "--d"))
             self.assertIn("zsh", _vals(["completions"], ""))
             self.assertIn("bash", _vals(["completions"], ""))
 
@@ -99,9 +109,9 @@ class TestMultiShellCompletions(unittest.TestCase):
 
             # Formatter: bash strips descriptions, fish/zsh preserve tab-separated descriptions
             sample = [("bloom", "Transform layers"), ("card", "Show card")]
-            self.assertEqual(complete_engine.format_completions("bash", sample), "bloom\ncard\n")
-            self.assertIn("bloom\tTransform layers\n", complete_engine.format_completions("fish", sample))
-            self.assertIn("card\tShow card\n", complete_engine.format_completions("zsh", sample))
+            self.assertEqual(completions.format_completions("bash", sample), "bloom\ncard\n")
+            self.assertIn("bloom\tTransform layers\n", completions.format_completions("fish", sample))
+            self.assertIn("card\tShow card\n", completions.format_completions("zsh", sample))
 
 
 class TestCliSchemaLintAndArchitecture(unittest.TestCase):
@@ -109,7 +119,7 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
         parser = cli.build_parser(prog="locezos", brand="LocezOS")
         cases = [
             (["bloom"], "bloom"),
-            (["bloom", "kernel", "--dry-run"], "bloom"),
+            (["bloom", "kernel", "--dry-run", "--diff"], "bloom"),
             (["weave", "world", "--sync", "--yes"], "weave"),
             (["prune", "--dry-run"], "prune"),
             (["card", "--json"], "card"),
@@ -122,12 +132,14 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (["garden", "status", "--hosts", "gentoo,mortis", "--json"], "garden"),
             (["garden", "doctor", "--strict", "--json"], "garden"),
             (["garden", "update", "--dry-run"], "garden"),
+            (["garden", "clone", "https://example.com/my-blooms.git", "/tmp/my-blooms", "--no-link"], "garden"),
+            (["garden", "link", "/tmp/my-blooms"], "garden"),
             (["diff", "etc"], "diff"),
             (["gather", "kernel", "--running"], "gather"),
             (["seal"], "seal"),
             (["crossdev", "--dry-run"], "crossdev"),
             (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
-            (["init", "--host", "myvps", "--portable", "--preset", "server", "--no-binpkg"], "init"),
+            (["init", "--host", "myvps", "--portable", "--preset", "custom-preset", "--from", "basebox", "--with-overlays", "--no-binpkg"], "init"),
             (["init", "--host", "livehost", "--probe", "--preset", "desktop"], "init"),
             (["deploy", "root@example.com", "--host", "edge", "--reinstall", "--no-pull-back", "--dry-run"], "deploy"),
             (["mix"], "mix"),

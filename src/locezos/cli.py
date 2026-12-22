@@ -1,286 +1,117 @@
-"""Core CLI subcommands (card, diff, status, bloom, update), lazy command dispatch, and plugin dispatch."""
+"""Zero-heavy-import CLI entrypoint, declarative parser compiler, lazy dispatch & plugin runner."""
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
 import importlib
-import json
-import socket
-import subprocess
+import os
 import sys
-from pathlib import Path
 
-from . import cli_parser, config, fleet, layers, plugins, portage, system, ui
-from .cli_parser import build_parser, parse_cli_args
-from .context import Context
+from . import completions
 
+_COMPAT = {"cmd_card": "layers", "cmd_diff": "layers", "cmd_status": "layers", "cmd_bloom": "layers", "cmd_update": "fleet"}
+_mod = lambda name: importlib.import_module(f".{name}", __package__)
 
-def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
-    data = layers.collect_card_data(ctx, args.host)
-    if getattr(args, "json", False):
-        print(json.dumps(data, indent=2, ensure_ascii=False))
-        return
+class _LazyVersionAction(argparse.Action):
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, brand="LocezOS", help=None):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+        self._brand = brand
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"✿ {self._brand} {_mod('config').locezos_version()}")
+        parser.exit()
 
-    art = [
-        "      ✧    ✿    ✧  ",
-        "    ╭───✦───✦───╮  ",
-        "    │  ✿ ✦ ✿ ✦  │  ",
-        "    ╰─────┬─────╯  ",
-        "        ✧ │ ✧      ",
-        "          │        ",
-        "          ✦        ",
-    ]
+def _populate(parser: argparse.ArgumentParser, node: dict, *, host_default: str | None = None) -> None:
+    if "handler" in node or "defaults" in node:
+        parser.set_defaults(**node.get("defaults", {}), **({"handler": node["handler"]} if "handler" in node else {}))
+    def _add(tgt, names: tuple[str, ...], raw: dict) -> None:
+        kw = {k: (int if k == "type" and v == "int" else (argparse.SUPPRESS if k == "default" and v == "_SUPPRESS_" else v)) for k, v in raw.items()}
+        if host_default is not None and names == ("-H", "--host") and kw.get("default") is None:
+            kw["default"] = host_default
+        tgt.add_argument(*names, **kw)
+    for names, kw in node.get("args", ()):
+        _add(parser, names, kw)
+    for grp_args in node.get("mutex", ()):
+        grp = parser.add_mutually_exclusive_group()
+        for names, kw in grp_args:
+            _add(grp, names, kw)
+    if subs := node.get("subs"):
+        sp = parser.add_subparsers(dest=node["sub_dest"], required=bool(node.get("sub_req")))
+        for name, child in subs.items():
+            _populate(sp.add_parser(name, help=child.get("help")), child)
 
-    if data["profile_count"] is not None:
-        m = data["missing_packages"]
-        prof_part = f"@profile {data['profile_count']}" + (f" ({ui.paint('gold', f'{m} to weave')})" if m else "")
-        pkg_val = f"{prof_part} · world {data['world_count']}"
-    else:
-        pkg_val = f"world {data['world_count']}"
-    svc_val = f"{data['services_ok']}/{data['services_total']} ready" if data["services_total"] else "none"
-    if data["services_failed"]:
-        svc_failed_label = f"{data['services_failed']} failed"
-        svc_val += f" ({ui.paint('coral', svc_failed_label)})"
-    es_val = ", ".join(f"{k}={v}" for k, v in data["eselect"].items()) if data["eselect"] else "none"
-    kernel_val = f"{data['arch']} · {data['kernel']}"
-    if data["kernel_state"] == "OK":
-        kernel_val += f" ({ui.paint('mint', 'config ✓')})"
-    elif data["kernel_state"] == "SEED":
-        kernel_val += f" ({ui.paint('gold', 'seed ready')})"
-    elif data["kernel_state"] == "DIFF":
-        kernel_val += f" ({ui.paint('gold', 'config diff')})"
+def build_parser(*, prog: str | None = None, brand: str | None = None) -> argparse.ArgumentParser:
+    rp = prog or os.path.basename(sys.argv[0]) or "locezos"
+    rb = brand or ("LocezOS" if rp == "locezos" else rp)
+    desc = "✿ LocezOS — Declarative multi-host Gentoo system manager ✦" if rp == "locezos" else f"✿ {rb} — Declarative Gentoo system manager (powered by LocezOS) ✦"
+    p = argparse.ArgumentParser(prog=rp, description=desc)
+    p.add_argument("-V", "--version", action=_LazyVersionAction, brand=rb, help="Show LocezOS version and exit")
+    _populate(p, completions.CLI_SCHEMA, host_default=os.uname().nodename)
+    return p
 
-    st = data["status"]
-    if st == "drift":
-        bloom_val = ui.paint("gold", f"✿ {data['drift_total']} change(s) pending (run '{ctx.prog} bloom')")
-    elif st == "service_failed":
-        bloom_val = ui.paint("coral", f"✖ {data['services_failed']} service(s) failed (run '{ctx.prog} status')")
-    elif st == "weave_pending":
-        bloom_val = ui.paint("gold", f"✿ {data['missing_packages']} package(s) to weave (run '{ctx.prog} weave')")
-    elif st == "kernel_diff":
-        bloom_val = ui.paint("gold", "✿ kernel .config drifted (gather kernel / bloom kernel)")
-    else:
-        bloom_val = ui.paint("mint", "✦ In full bloom")
-
-    mixin_lines: list[str] = []
-    cur_line = ""
-    for m in data["mixins"]:
-        cand = f"{cur_line} · {m}" if cur_line else m
-        if len(cand) <= 46 or not cur_line:
-            cur_line = cand
+def _scan_globals(argv: list[str]) -> tuple[int | None, str, str | None]:
+    h, g, i = os.uname().nodename, None, 0
+    while i < len(argv):
+        t = argv[i]
+        if t in ("-H", "--host", "-G", "--garden") and i + 1 < len(argv):
+            h, g, i = (argv[i + 1] if t in ("-H", "--host") else h), (argv[i + 1] if t in ("-G", "--garden") else g), i + 2
+        elif t.startswith(("--host=", "--garden=")) or (len(t) > 2 and t[:2] in ("-H", "-G")):
+            is_h, val = t.startswith(("-H", "--host=")), (t.split("=", 1)[1] if "=" in t else t[2:])
+            h, g, i = (val if is_h else h), (val if not is_h else g), i + 1
         else:
-            mixin_lines.append(cur_line)
-            cur_line = m
-    if cur_line:
-        mixin_lines.append(cur_line)
-    if not mixin_lines:
-        mixin_lines = ["(none)"]
+            return (None if t.startswith("-") else i), h, g
+    return None, h, g
 
-    powered = ui.paint("mist", " (powered by LocezOS)") if ctx.prog != "locezos" else ""
-    lines = [
-        ui.paint("sakura", f"✿ {ctx.brand}") + ui.paint("mist", " · ") + ui.paint("star", data["host"]) + powered,
-        ui.paint("petal", "─" * 48),
-        f"{ui.paint('sakura', 'Kernel  ')} {kernel_val}",
-        f"{ui.paint('sakura', 'Profile ')} {data['profile']}",
-        f"{ui.paint('sakura', 'Packages')} {pkg_val}",
-        f"{ui.paint('sakura', 'Services')} {svc_val}",
-        f"{ui.paint('sakura', 'eselect ')} {es_val}",
-        f"{ui.paint('sakura', 'Mixins  ')} {ui.paint('star', mixin_lines[0])}",
-        *[f"         {ui.paint('star', ml)}" for ml in mixin_lines[1:]],
-        f"{ui.paint('sakura', 'Status  ')} {bloom_val}",
-    ]
-
-    print()
-    height = max(len(art), len(lines))
-    for i in range(height):
-        left = ui.paint("petal", art[i]) if i < len(art) else " " * len(art[0])
-        right = lines[i] if i < len(lines) else ""
-        print(f"{left}  {right}")
-    print()
-
-
-def cmd_diff(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    if args.scope in ("all", "portage"):
-        for fn in config.PORTAGE_FILES:
-            src = spec.host_dir / fn
-            if src.is_file():
-                ui.show_unified_diff(ctx, src, ctx.portage_dst / fn)
-        for d in config.PORTAGE_DIRS:
-            src_dir = spec.host_dir / d
-            if src_dir.is_dir():
-                for src in sorted(src_dir.rglob("*")):
-                    if src.is_file():
-                        ui.show_unified_diff(ctx, src, ctx.portage_dst / d / src.relative_to(src_dir))
-    if args.scope in ("all", "etc"):
-        etc_map, tmpl_vars = system.render_etc_map(ctx, spec)
-        for rel, src in etc_map.items():
-            dst = Path("/etc") / rel
-            if src.suffix == ".tmpl":
-                want_text = system.read_etc_content(ctx, spec, src, tmpl_vars).decode("utf-8", errors="replace")
-                live_text = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
-                if live_text != want_text:
-                    ui.print_unified_diff(
-                        live_text.splitlines(keepends=True),
-                        want_text.splitlines(keepends=True),
-                        str(dst),
-                        f"{ctx.rel_display(src)} (rendered)",
-                    )
+def parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    norm, (idx, _, _) = list(argv), _scan_globals(argv)
+    if idx is not None and norm[idx : idx + 2] == ["mix", "use"] and not any(t in ("-h", "--help") for t in norm[idx + 2 :]):
+        opts, pos, sep = [], [], False
+        for tok in norm[idx + 2 :]:
+            if not sep and tok == "--":
+                sep = True
+            elif not sep and tok in completions.MIX_USE_OPTS:
+                opts.append(tok)
+            elif not sep and len(tok) > 2 and tok[0] == "-" and not tok.startswith("--") and set(tok[1:]) <= {"a", "y"}:
+                opts.extend(f"-{c}" for c in tok[1:])
             else:
-                ui.show_unified_diff(ctx, src, dst)
-        for ch in layers.plan_etc(ctx, spec):
-            if ch.action == "PRUNE":
-                ui.warn(f"[PRUNE] {ch.dst} (orphaned managed file — run '{ctx.prog} bloom etc' to remove)")
-            elif ch.action == "KEEP_MODIFIED":
-                ui.warn(f"[KEEP]  {ch.dst} (removed from config, modified on disk — kept untouched)")
-    if args.scope in ("all", "kernel"):
-        repo_cfg = layers.kernel_config_path(spec)
-        ks = layers.inspect_kernel(ctx, spec)
-        if ks.state == "NONE":
-            if args.scope == "kernel":
-                ui.info(f"No kernel config tracked for host={spec.host}")
-        elif ks.state == "SEED":
-            ui.info(f"{ctx.kernel_dotconfig} is missing; run '{ctx.prog} bloom kernel' to seed from {ctx.rel_display(repo_cfg)}")
-        elif ks.state == "NO_LIVE":
-            if args.scope == "kernel":
-                ui.info(f"Neither {ctx.kernel_dotconfig} nor {ctx.proc_config_gz} found")
-        elif ks.state == "DIFF" and ks.live_src and ks.live_text is not None and ks.repo_text is not None:
-            ui.print_unified_diff(
-                ks.live_text.splitlines(keepends=True),
-                ks.repo_text.splitlines(keepends=True),
-                ks.live_src,
-                ctx.rel_display(repo_cfg),
-            )
-
-
-def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    if getattr(args, "json", False):
-        prof, world, missing = portage.load_profile_and_world(ctx)
-        payload = {
-            "host": spec.host,
-            "portage_changes": portage.plan_portage(ctx, spec),
-            "etc_changes": [
-                {
-                    "action": ch.action,
-                    "dst": str(ch.dst),
-                    "src": ctx.rel_display(ch.src) if ch.src else None,
-                    "mode": f"{ch.mode:o}",
-                }
-                for ch in layers.plan_etc(ctx, spec)
-            ],
-            "services": [asdict(r) for r in layers.inspect_services(spec)],
-            "eselect": [asdict(r) for r in layers.inspect_eselect(spec)],
-            "kernel": {"state": layers.inspect_kernel(ctx, spec).state},
-            "packages": {
-                "profile_count": len(prof) if prof is not None else None,
-                "world_count": len(world),
-                "missing": missing,
-                "overlap": sorted(world & prof) if prof is not None else [],
-                "adhoc": sorted(p for p in (world - prof) if not p.startswith("cross-")) if prof is not None else [],
-            },
-        }
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return
-
-    ui.banner(f"✿ {ctx.brand} · Status ✦ host: {spec.host}")
-    for layer in layers.LAYERS:
-        layer.reconcile(ctx, spec, dry_run=True, explicit=False)
-    portage.check_world_drift(ctx)
-
-
-def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    mode = f"preview:{args.target}" if args.dry_run else args.target
-    ui.banner(f"✿ {ctx.brand} · Bloom ✦ host: {spec.host} [{mode}]")
-    selected = layers.LAYERS if args.target == "all" else (layers.LAYER_MAP[args.target],)
-    changed = False
-    for layer in selected:
-        changed |= layer.reconcile(ctx, spec, dry_run=args.dry_run, explicit=(args.target == layer.name))
-
-    print()
-    if args.dry_run:
-        if changed:
-            print(ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} bloom' to transform! ✧"))
-        else:
-            print(ui.paint("mint", "✧ Already in full bloom! Nothing to change. ✧"))
-    elif changed:
-        print(ui.paint("sakura", f"🌸 ✦ Transformation complete! {spec.host} has bloomed beautifully. ✦"))
-    else:
-        print(ui.paint("mint", f"✧ {spec.host} is already in full bloom! ✧"))
-
-    if args.target in ("all", "portage"):
-        _, _, missing = portage.load_profile_and_world(ctx)
-        if missing:
-            print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))
-
-
-def cmd_update(ctx: Context, args: argparse.Namespace) -> None:
-    fleet.run_update(ctx, args)
-    if not args.dry_run:
-        cmd_card(ctx, argparse.Namespace(host=args.host, json=False))
-
+                pos.append(tok)
+        norm = [*norm[: idx + 2], *opts, "--", *pos]
+    return parser.parse_args(norm)
 
 def resolve_handler(handler_spec: str):
-    """Lazily resolve 'module:function' handler so unused subsystems (curses/deploy/etc.) stay unloaded."""
-    mod_name, fn_name = handler_spec.split(":", 1)
-    if mod_name == "cli":
-        return globals()[fn_name]
-    mod = importlib.import_module(f".{mod_name}", __package__)
-    return getattr(mod, fn_name)
+    mod, fn = handler_spec.split(":", 1)
+    return globals()[fn] if mod == "cli" else getattr(_mod(mod), fn)
 
+def _load_ctx(garden: str | None):
+    ctx = _mod("context").Context.from_cli(garden)
+    if garden and not ctx.garden_root.is_dir():
+        _mod("ui").die(f"garden directory not found: {ctx.garden_root}")
+    return ctx
 
 def _try_dispatch_plugin(parser: argparse.ArgumentParser, argv: list[str]) -> int | None:
-    """If the first positional token is not a built-in command, dispatch to a matching plugin."""
-    sub_action = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
-    builtins = set(sub_action.choices.keys()) if sub_action else set()
-
-    host = socket.gethostname()
-    garden_arg: str | None = None
-    i = 0
-    while i < len(argv):
-        tok = argv[i]
-        if tok in ("-H", "--host") and i + 1 < len(argv):
-            host = argv[i + 1]
-            i += 2
-        elif tok.startswith("--host="):
-            host = tok.split("=", 1)[1]
-            i += 1
-        elif tok in ("-G", "--garden") and i + 1 < len(argv):
-            garden_arg = argv[i + 1]
-            i += 2
-        elif tok.startswith("--garden="):
-            garden_arg = tok.split("=", 1)[1]
-            i += 1
-        elif tok.startswith("-"):
-            return None
-        else:
-            if tok in builtins:
-                return None
-            ctx = Context.from_cli(garden_arg)
-            if garden_arg and not ctx.garden_root.is_dir():
-                ui.die(f"garden directory not found: {ctx.garden_root}")
-            plugin = plugins.find_plugin(ctx, tok)
-            if plugin is None:
-                return None
-            return plugins.run_plugin(ctx, host, plugin, argv[i + 1 :])
-    return None
-
+    sub = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+    idx, host, garden = _scan_globals(argv)
+    if idx is None or (sub is not None and argv[idx] in sub.choices):
+        return None
+    ctx, plugs = _load_ctx(garden), _mod("plugins")
+    return plugs.run_plugin(ctx, host, p, argv[idx + 1 :]) if (p := plugs.find_plugin(ctx, argv[idx])) is not None else None
 
 def main(argv: list[str] | None = None) -> None:
-    raw_argv = sys.argv[1:] if argv is None else argv
-    parser = cli_parser.build_parser()
-    plugin_rc = _try_dispatch_plugin(parser, raw_argv)
-    if plugin_rc is not None:
-        sys.exit(plugin_rc)
-
-    args = cli_parser.parse_cli_args(parser, raw_argv)
-    ctx = Context.from_cli(args.garden)
-    if args.garden and not ctx.garden_root.is_dir():
-        ui.die(f"garden directory not found: {ctx.garden_root}")
+    raw = sys.argv[1:] if argv is None else argv
+    if raw in (["-V"], ["--version"]):
+        cfg = _mod("config")
+        print(f"✿ {cfg.BRAND} {cfg.locezos_version()}")
+        return
+    parser = build_parser()
+    if (rc := _try_dispatch_plugin(parser, raw)) is not None:
+        sys.exit(rc)
+    args = parse_cli_args(parser, raw)
+    import subprocess
     try:
-        fn = resolve_handler(args.handler)
-        fn(ctx, args)
+        resolve_handler(args.handler)(_load_ctx(args.garden), args)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode)
+
+def __getattr__(name: str):
+    if mod := _COMPAT.get(name):
+        return getattr(_mod(mod), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

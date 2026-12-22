@@ -1,632 +1,330 @@
-"""Unified Layer protocol, pure inspect/plan helpers, batched systemd checks, and /etc reload hooks."""
+"""Declarative layers, single-pass /etc reconciliation, host inspection & card/status/diff/bloom."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-import gzip
+import argparse
+from dataclasses import asdict, dataclass, make_dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
-import platform
 import shutil
 import tempfile
-from typing import Protocol
+from typing import Callable
 
-from . import portage, system, ui
+from . import config, portage, system, ui
 from .context import Context, EselectStatus, EtcChange, HostSpec, KernelStatus, ServiceStatus
 
-
-class Layer(Protocol):
-    name: str
-
-    def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
-        ...
-
-
-@dataclass(frozen=True)
-class ReloadHook:
-    name: str
-    label: str
-    apply_cmd: tuple[str, ...]
-    validate_cmd: tuple[str, ...] | None = None
-    require_bin: str | None = None
-    require_active_unit: str | None = None
-    require_enabled_or_active_unit: str | None = None
-
-
-@dataclass(frozen=True)
-class EtcHookRule:
-    exact: tuple[Path, ...]
-    prefixes: tuple[tuple[str, ...], ...]
-    hook: ReloadHook
-
-
-# Declarative /etc path -> safe post-install reload hook table (evaluated in declared order)
+ReloadHook = make_dataclass("ReloadHook", [("name", str), ("label", str), ("apply_cmd", tuple[str, ...]), ("validate_cmd", tuple[str, ...] | None, None), ("require_bin", str | None, None), ("require_active_unit", str | None, None), ("require_enabled_or_active_unit", str | None, None)], frozen=True)
+EtcHookRule = make_dataclass("EtcHookRule", [("exact", tuple[Path, ...]), ("prefixes", tuple[tuple[str, ...], ...]), ("hook", ReloadHook)], frozen=True)
+_hr = lambda ex, pf, nm, cmd, rb, val=None, act=None, en=None: EtcHookRule(tuple(Path(p) for p in ex), pf, ReloadHook(nm, f"{' '.join(val)} && {' '.join(cmd)}" if val else " ".join(cmd), cmd, val, rb, act, en))
 ETC_HOOK_RULES: tuple[EtcHookRule, ...] = (
-    EtcHookRule(
-        exact=(),
-        prefixes=(("systemd", "system"), ("systemd", "system.conf.d")),
-        hook=ReloadHook(
-            name="systemd-reload",
-            label="systemctl daemon-reload",
-            apply_cmd=("systemctl", "daemon-reload"),
-            require_bin="systemctl",
-        ),
-    ),
-    EtcHookRule(
-        exact=(Path("sysctl.conf"),),
-        prefixes=(("sysctl.d",),),
-        hook=ReloadHook(
-            name="sysctl",
-            label="sysctl --system",
-            apply_cmd=("sysctl", "--system"),
-            require_bin="sysctl",
-        ),
-    ),
-    EtcHookRule(
-        exact=(),
-        prefixes=(("udev", "rules.d"),),
-        hook=ReloadHook(
-            name="udev",
-            label="udevadm control --reload-rules",
-            apply_cmd=("udevadm", "control", "--reload-rules"),
-            require_bin="udevadm",
-        ),
-    ),
-    EtcHookRule(
-        exact=(Path("locale.gen"),),
-        prefixes=(),
-        hook=ReloadHook(
-            name="locale-gen",
-            label="locale-gen",
-            apply_cmd=("locale-gen",),
-            require_bin="locale-gen",
-        ),
-    ),
-    EtcHookRule(
-        exact=(Path("ssh/sshd_config"),),
-        prefixes=(("ssh", "sshd_config.d"),),
-        hook=ReloadHook(
-            name="sshd",
-            label="sshd -t && systemctl reload sshd.service",
-            validate_cmd=("sshd", "-t"),
-            apply_cmd=("systemctl", "reload", "sshd.service"),
-            require_bin="sshd",
-            require_active_unit="sshd.service",
-        ),
-    ),
-    EtcHookRule(
-        exact=(Path("nftables.conf"),),
-        prefixes=(("nftables.d",),),
-        hook=ReloadHook(
-            name="nftables",
-            label="nft -c -f /etc/nftables.conf && systemctl restart nftables-load.service",
-            validate_cmd=("nft", "-c", "-f", "/etc/nftables.conf"),
-            apply_cmd=("systemctl", "restart", "nftables-load.service"),
-            require_bin="nft",
-            require_enabled_or_active_unit="nftables-load.service",
-        ),
-    ),
-    EtcHookRule(
-        exact=(),
-        prefixes=(("fail2ban",),),
-        hook=ReloadHook(
-            name="fail2ban",
-            label="systemctl reload-or-restart fail2ban.service",
-            apply_cmd=("systemctl", "reload-or-restart", "fail2ban.service"),
-            require_bin="systemctl",
-            require_active_unit="fail2ban.service",
-        ),
-    ),
-    EtcHookRule(
-        exact=(),
-        prefixes=(("systemd", "journald.conf.d"),),
-        hook=ReloadHook(
-            name="journald",
-            label="systemctl reload-or-restart systemd-journald.service",
-            apply_cmd=("systemctl", "reload-or-restart", "systemd-journald.service"),
-            require_bin="systemctl",
-            require_active_unit="systemd-journald.service",
-        ),
-    ),
-    EtcHookRule(
-        exact=(),
-        prefixes=(("fonts",),),
-        hook=ReloadHook(
-            name="fontconfig",
-            label="fc-cache -f",
-            apply_cmd=("fc-cache", "-f"),
-            require_bin="fc-cache",
-        ),
-    ),
+    _hr((), (("systemd", "system"), ("systemd", "system.conf.d")), "systemd-reload", ("systemctl", "daemon-reload"), "systemctl"),
+    _hr(("sysctl.conf",), (("sysctl.d",),), "sysctl", ("sysctl", "--system"), "sysctl"),
+    _hr((), (("udev", "rules.d"),), "udev", ("udevadm", "control", "--reload-rules"), "udevadm"),
+    _hr(("locale.gen",), (), "locale-gen", ("locale-gen",), "locale-gen"),
+    _hr(("ssh/sshd_config",), (("ssh", "sshd_config.d"),), "sshd", ("systemctl", "reload", "sshd.service"), "sshd", ("sshd", "-t"), act="sshd.service"),
+    _hr(("nftables.conf",), (("nftables.d",),), "nftables", ("systemctl", "restart", "nftables-load.service"), "nft", ("nft", "-c", "-f", "/etc/nftables.conf"), en="nftables-load.service"),
+    _hr((), (("fail2ban",),), "fail2ban", ("systemctl", "reload-or-restart", "fail2ban.service"), "systemctl", act="fail2ban.service"),
+    _hr((), (("systemd", "journald.conf.d"),), "journald", ("systemctl", "reload-or-restart", "systemd-journald.service"), "systemctl", act="systemd-journald.service"),
+    _hr((), (("fonts",),), "fontconfig", ("fc-cache", "-f"), "fc-cache"),
 )
 
+_sha256_bytes = lambda data: hashlib.sha256(data).hexdigest()
+kernel_config_path = lambda spec: spec.host_dir / "kernel" / "config"
+etc_change_dicts = lambda ctx, changes, *, include_mode=False: [{"action": c.action, "dst": str(c.dst), "src": ctx.rel_display(c.src) if c.src else None, **({"mode": f"{c.mode:o}"} if include_mode else {})} for c in changes]
+plan_etc = lambda ctx, spec, etc_root=Path("/etc"): _plan_etc_full(ctx, spec, etc_root)[0]
+etc_changed_rels = lambda diffs, etc_root=Path("/etc"): [c.dst.relative_to(etc_root) if c.dst.is_relative_to(etc_root) else Path(c.dst.name) for c in diffs if c.action in ("NEW", "UPDATE") or (c.action == "PRUNE" and c.dst.name != "nftables.conf")]
+plan_etc_hooks = lambda changed_rels: [r.hook for r in ETC_HOOK_RULES if any(p in r.exact or any(len(p.parts) >= len(x) and p.parts[: len(x)] == x for x in r.prefixes) for p in changed_rels)]
+save_etc_manifest = lambda path, files, *, sudo=True: _install_bytes(path, (json.dumps({"files": dict(sorted(files.items()))}, indent=2) + "\n").encode("utf-8"), 0o644, sudo=sudo)
 
-# ---------------------------------------------------------------------------
-# Pure inspection & planning functions (no stdout, no side effects)
-# ---------------------------------------------------------------------------
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
+def _install_bytes(dst: Path, data: bytes, mode: int, *, sudo: bool = True) -> None:
+    if not sudo:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=None if sudo else str(dst.parent), prefix=f".{dst.name}.tmp.")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if sudo:
+            system.run(["install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp, str(dst)], sudo=True)
+        else:
+            os.chmod(tmp, mode)
+            os.replace(tmp, dst)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 def load_etc_manifest(path: Path) -> dict[str, str]:
-    """Read {relative_etc_path: sha256} ownership manifest (empty dict if missing/unreadable)."""
-    if not path.is_file():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        files = data.get("files", {})
-        return {str(k): str(v) for k, v in files.items()} if isinstance(files, dict) else {}
+        f = json.loads(path.read_text(encoding="utf-8")).get("files", {}) if path.is_file() else {}
+        return {str(k): str(v) for k, v in f.items()} if isinstance(f, dict) else {}
     except Exception:
         return {}
 
-
-def save_etc_manifest(path: Path, files: dict[str, str], *, sudo: bool = True) -> None:
-    payload = json.dumps({"files": dict(sorted(files.items()))}, indent=2) + "\n"
-    if not sudo:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(payload, encoding="utf-8")
-        return
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
-        tf.write(payload)
-        tmp_path = Path(tf.name)
-    try:
-        system.run(["install", "-D", "-m", "644", "-o", "root", "-g", "root", str(tmp_path), str(path)], sudo=True)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
-def plan_etc(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc")) -> list[EtcChange]:
-    diffs: list[EtcChange] = []
-    etc_map, tmpl_vars = system.render_etc_map(ctx, spec)
-
+def _plan_etc_full(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc")) -> tuple[list[EtcChange], dict[str, str]]:
+    er, (etc_map, tvars), diffs, wanted = etc_root.resolve(), system.render_etc_map(ctx, spec), [], {}
     for rel, src in etc_map.items():
-        dst = etc_root / rel
-        want_mode = system.desired_mode(src)
-        want_bytes = system.read_etc_content(ctx, spec, src, tmpl_vars)
-        if not dst.is_file():
-            diffs.append(EtcChange("NEW", dst, src, want_mode, want_bytes))
-        elif dst.read_bytes() != want_bytes or system.current_mode(dst) != want_mode:
-            diffs.append(EtcChange("UPDATE", dst, src, want_mode, want_bytes))
-
-    # Declarative /etc garbage collection: only prune files previously installed by LocezOS
-    # whose live content has NOT been hand-modified by the user.
-    prev_manifest = load_etc_manifest(ctx.etc_manifest_path)
-    declared_keys = {rel.as_posix() for rel in etc_map}
-    for rel_str, recorded_hash in sorted(prev_manifest.items()):
-        if rel_str in declared_keys:
+        if rel.is_absolute() or ".." in rel.parts or not (etc_root / rel.parent).resolve().is_relative_to(er):
             continue
-        dst = etc_root / rel_str
-        if not dst.is_file():
+        dst, mode, data = etc_root / rel, system.desired_mode(src), system.read_etc_content(ctx, spec, src, tvars)
+        wanted[rel.as_posix()] = _sha256_bytes(data)
+        if dst.is_dir() and not dst.is_symlink():
+            diffs.append(EtcChange("CONFLICT_DIR", dst, src, mode, data))
+        elif not dst.is_file() or dst.read_bytes() != data or system.current_mode(dst) != mode:
+            diffs.append(EtcChange("NEW" if not dst.is_file() else "UPDATE", dst, src, mode, data))
+    for rstr, rhash in sorted(load_etc_manifest(ctx.etc_manifest_path).items()):
+        rp = Path(rstr)
+        if rstr in wanted or rp.is_absolute() or ".." in rp.parts or not (dst := etc_root / rp).is_file() or dst.is_symlink() or not dst.resolve().is_relative_to(er):
             continue
         try:
-            live_hash = _sha256_bytes(dst.read_bytes())
+            diffs.append(EtcChange("PRUNE" if _sha256_bytes(dst.read_bytes()) == rhash else "KEEP_MODIFIED", dst, None, 0))
         except OSError:
             continue
-        if live_hash == recorded_hash:
-            diffs.append(EtcChange("PRUNE", dst, None, 0))
-        else:
-            diffs.append(EtcChange("KEEP_MODIFIED", dst, None, 0))
-    return diffs
-
-
-def plan_etc_hooks(changed_rels: list[Path]) -> list[ReloadHook]:
-    """Derive safe, ordered post-install reload hooks from changed /etc relative paths."""
-    hooks: list[ReloadHook] = []
-    for rule in ETC_HOOK_RULES:
-        matched = any(
-            r in rule.exact or any(len(r.parts) >= len(pfx) and r.parts[: len(pfx)] == pfx for pfx in rule.prefixes)
-            for r in changed_rels
-        )
-        if matched:
-            hooks.append(rule.hook)
-    return hooks
-
+    return diffs, wanted
 
 def _parse_systemctl_show(output: str, units: list[str]) -> dict[str, tuple[str, bool, bool]]:
-    """Parse `systemctl show --property=LoadState,UnitFileState,ActiveState` output.
-
-    Returns {unit: (unit_file_state_or_not_found, is_active, is_failed)}.
-    """
-    blocks = [b for b in output.strip().split("\n\n") if b.strip()]
-    result: dict[str, tuple[str, bool, bool]] = {}
-    for unit, block in zip(units, blocks):
-        props: dict[str, str] = {}
-        for line in block.splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                props[k.strip()] = v.strip()
-        load_state = props.get("LoadState", "not-found")
-        ufs = props.get("UnitFileState", "")
-        active_state = props.get("ActiveState", "")
-        state = "not-found" if (load_state == "not-found" or not ufs) else ufs
-        result[unit] = (state, active_state == "active", active_state == "failed")
-    for unit in units:
-        result.setdefault(unit, ("not-found", False, False))
-    return result
-
+    res = {}
+    for u, blk in zip(units, [b for b in output.strip().split("\n\n") if b.strip()]):
+        p = dict(ln.split("=", 1) for ln in blk.splitlines() if "=" in ln)
+        ls, ufs, act = p.get("LoadState", "not-found").strip(), p.get("UnitFileState", "").strip(), p.get("ActiveState", "").strip()
+        res[u] = ("not-found" if (ls == "not-found" or not ufs) else ufs, act == "active", act == "failed")
+    return {u: res.get(u, ("not-found", False, False)) for u in units}
 
 def batch_systemd_query(units: list[str], *, user: bool) -> dict[str, tuple[str, bool, bool]]:
-    """Query unit file state and runtime status for all units in a single systemctl invocation."""
     if not units:
         return {}
-    cmd = [
-        "systemctl",
-        *(["--user"] if user else []),
-        "show",
-        "--no-pager",
-        "--property=LoadState,UnitFileState,ActiveState",
-        *units,
-    ]
-    cp = system.run(cmd, check=False, capture=True)
-    if cp.returncode != 0 or not cp.stdout.strip():
-        return {u: ("not-found", False, False) for u in units}
-    return _parse_systemctl_show(cp.stdout, units)
-
+    if any(not u or u.startswith("-") for u in units):
+        ui.die(f"invalid systemd unit in query: {units!r}")
+    cp = system.run(["systemctl", *(["--user"] if user else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState", "--", *units], check=False, capture=True)
+    return _parse_systemctl_show(cp.stdout, units) if cp.returncode == 0 and cp.stdout.strip() else {u: ("not-found", False, False) for u in units}
 
 def inspect_services(spec: HostSpec) -> list[ServiceStatus]:
     rows: list[ServiceStatus] = []
-    for filename, is_user in (("services", False), ("user-services", True)):
-        entries = system.collect_service_entries(spec, filename)
-        if not entries:
-            continue
-        queried = batch_systemd_query([unit for unit, _ in entries], user=is_user)
-        for unit, want_disable in entries:
-            state, _, runtime_failed = queried[unit]
-            if want_disable:
-                is_ok = state not in ("enabled", "enabled-runtime")
-                is_failed = False
-            else:
-                is_ok = state in ("enabled", "enabled-runtime", "static")
-                is_failed = runtime_failed if is_ok else False
-            rows.append(ServiceStatus(unit, is_user, want_disable, state, is_ok, is_failed))
+    for fname, is_user in (("services", False), ("user-services", True)):
+        if entries := system.collect_service_entries(spec, fname):
+            q = batch_systemd_query([u for u, _ in entries], user=is_user)
+            for u, dis in entries:
+                st, _, rf = q[u]
+                ok = (st not in ("enabled", "enabled-runtime")) if dis else (st in ("enabled", "enabled-runtime", "static"))
+                rows.append(ServiceStatus(u, is_user, dis, st, ok, (rf if ok else False) if not dis else False))
     return rows
-
 
 def inspect_eselect(spec: HostSpec) -> list[EselectStatus]:
     rows: list[EselectStatus] = []
     for entry in system.read_entries(spec.host_dir / "eselect"):
-        parts = entry.split(None, 1)
-        if len(parts) != 2:
+        if len(p := entry.split(None, 1)) != 2:
             ui.die(f"invalid eselect entry in {spec.host_dir / 'eselect'}: {entry!r}")
-        mod, target = parts
-        cp = system.run(["eselect", "--brief", mod, "show"], check=False, capture=True)
-        cur = "".join(cp.stdout.split()) or "unset"
-        rows.append(EselectStatus(mod, cur, target, cur == target))
+        cur = "".join(system.run(["eselect", "--brief", p[0], "show"], check=False, capture=True).stdout.split()) or "unset"
+        rows.append(EselectStatus(p[0], cur, p[1], cur == p[1]))
     return rows
-
-
-def kernel_config_path(spec: HostSpec) -> Path:
-    return spec.host_dir / "kernel" / "config"
-
 
 def read_live_kernel_config(ctx: Context, *, prefer_running: bool = False) -> tuple[str | None, str | None]:
     if not prefer_running and ctx.kernel_dotconfig.is_file():
         return ctx.kernel_dotconfig.read_text(errors="replace"), str(ctx.kernel_dotconfig)
     if ctx.proc_config_gz.is_file():
-        with gzip.open(ctx.proc_config_gz, "rt", encoding="utf-8", errors="replace") as fh:
-            return fh.read(), str(ctx.proc_config_gz)
+        import gzip
+        return gzip.decompress(ctx.proc_config_gz.read_bytes()).decode("utf-8", "replace"), str(ctx.proc_config_gz)
     return None, None
 
-
 def inspect_kernel(ctx: Context, spec: HostSpec) -> KernelStatus:
-    repo_cfg = kernel_config_path(spec)
-    if not repo_cfg.is_file():
+    if not (rcfg := kernel_config_path(spec)).is_file():
         return KernelStatus("NONE", None, None, None)
-    repo_text = repo_cfg.read_text(errors="replace")
+    rtxt = rcfg.read_text(errors="replace")
     if ctx.kernel_link.is_dir() and not ctx.kernel_dotconfig.is_file():
-        return KernelStatus("SEED", None, None, repo_text)
-    live_text, live_src = read_live_kernel_config(ctx)
-    if live_text is None:
-        return KernelStatus("NO_LIVE", None, None, repo_text)
-    state = "OK" if live_text == repo_text else "DIFF"
-    return KernelStatus(state, live_src, live_text, repo_text)
-
+        return KernelStatus("SEED", None, None, rtxt)
+    ltxt, lsrc = read_live_kernel_config(ctx)
+    return KernelStatus("NO_LIVE", None, None, rtxt) if ltxt is None else KernelStatus("OK" if ltxt == rtxt else "DIFF", lsrc, ltxt, rtxt)
 
 def run_etc_hooks(hooks: list[ReloadHook]) -> None:
     if not hooks:
         return
-    need_units = sorted({
-        u
-        for h in hooks
-        for u in (h.require_active_unit, h.require_enabled_or_active_unit)
-        if u
-    })
-    unit_info = batch_systemd_query(need_units, user=False) if need_units else {}
+    need = sorted({u for h in hooks for u in (h.require_active_unit, h.require_enabled_or_active_unit) if u})
+    uinfo = batch_systemd_query(need, user=False) if need else {}
+    def _u(name: str) -> tuple[str, bool, bool]:
+        return uinfo.get(name, ("not-found", False, False))
+    for h in hooks:
+        au, eu = h.require_active_unit, h.require_enabled_or_active_unit
+        if h.require_bin and not shutil.which(h.require_bin):
+            ui.info(f"Skipped hook '{h.name}' ({h.require_bin} not installed)")
+        elif (au and not _u(au)[1]) or (eu and not (_u(eu)[1] or _u(eu)[0] in ("enabled", "enabled-runtime"))):
+            ui.info(f"Skipped hook '{h.name}' ({au or eu} inactive)")
+        elif h.validate_cmd and (vcp := system.run(list(h.validate_cmd), sudo=True, check=False, capture=True)).returncode != 0:
+            ui.fail(f"Validation failed for '{h.name}' — skipped reload: {' | '.join((vcp.stderr or vcp.stdout).strip().splitlines()[:2])}")
+        else:
+            ui.info(f"Running hook: {h.label}")
+            system.run(list(h.apply_cmd), sudo=True)
+            ui.ok(f"Applied hook '{h.name}'")
 
-    for hook in hooks:
-        if hook.require_bin and not shutil.which(hook.require_bin):
-            ui.info(f"Skipped hook '{hook.name}' ({hook.require_bin} not installed yet)")
-            continue
-        if hook.require_active_unit:
-            _, is_active, _ = unit_info.get(hook.require_active_unit, ("not-found", False, False))
-            if not is_active:
-                ui.info(f"Skipped hook '{hook.name}' ({hook.require_active_unit} not active)")
-                continue
-        if hook.require_enabled_or_active_unit:
-            ufs, is_active, _ = unit_info.get(hook.require_enabled_or_active_unit, ("not-found", False, False))
-            if not is_active and ufs not in ("enabled", "enabled-runtime"):
-                ui.info(f"Skipped hook '{hook.name}' ({hook.require_enabled_or_active_unit} not enabled)")
-                continue
-
-        if hook.validate_cmd:
-            vcp = system.run(list(hook.validate_cmd), sudo=True, check=False, capture=True)
-            if vcp.returncode != 0:
-                detail = (vcp.stderr or vcp.stdout).strip().splitlines()[:2]
-                ui.fail(f"Validation failed for '{hook.name}' — skipped reload: {' | '.join(detail)}")
-                continue
-
-        ui.info(f"Running hook: {hook.label}")
-        system.run(list(hook.apply_cmd), sudo=True)
-        ui.ok(f"Applied hook '{hook.name}'")
-
-
-# ---------------------------------------------------------------------------
-# Pluggable Layer implementations
-# ---------------------------------------------------------------------------
-
-class PortageLayer:
-    name = "portage"
-
-    def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
-        return portage.apply_portage(ctx, spec, dry_run=dry_run)
-
+def inspect_host_state(ctx: Context, spec: HostSpec) -> dict[str, object]:
+    ec = plan_etc(ctx, spec)
+    return {"portage": portage.plan_portage(ctx, spec), "etc": ec, "etc_hooks": plan_etc_hooks(etc_changed_rels(ec)), "services": inspect_services(spec), "eselect": inspect_eselect(spec), "kernel": inspect_kernel(ctx, spec)}
 
 def collect_card_data(ctx: Context, host: str) -> dict:
-    """Gather structured host health & profile metrics for `card`, `--json`, and `garden status`."""
-    spec = system.resolve_host(ctx, host)
-    mixin_names = system.active_mixin_names(spec)
-    prof, world, missing = portage.load_profile_and_world(ctx)
-    svc_rows = inspect_services(spec)
-    es_rows = inspect_eselect(spec)
-    ks = inspect_kernel(ctx, spec)
-    p_drift = len(portage.plan_portage(ctx, spec))
-    e_drift = sum(1 for ch in plan_etc(ctx, spec) if ch.action != "KEEP_MODIFIED")
-    s_drift = sum(1 for r in svc_rows if not r.is_ok)
-    es_drift = sum(1 for r in es_rows if not r.is_ok)
-    k_seed = 1 if ks.state == "SEED" else 0
-    total_drift = p_drift + e_drift + s_drift + es_drift + k_seed
+    spec, (prof, world, missing) = system.resolve_host(ctx, host), portage.load_profile_and_world(ctx)
+    st = inspect_host_state(ctx, spec)
+    svcs, es, ks = st["services"], st["eselect"], st["kernel"]  # type: ignore[assignment]
+    pd, ed, sd, esd, kseed = len(st["portage"]), sum(1 for c in st["etc"] if c.action in ("NEW", "UPDATE", "PRUNE")), sum(1 for r in svcs if not r.is_ok), sum(1 for r in es if not r.is_ok), int(ks.state == "SEED")  # type: ignore[arg-type]
+    tot, cur_p = (pd + ed + sd + esd + kseed), (os.readlink(pl) if (pl := ctx.portage_dst / "make.profile").is_symlink() else "unset")
+    plbl, prepo = (cur_p.split("profiles/", 1)[-1] if "profiles/" in cur_p else cur_p), (cur_p.split("/repos/", 1)[1].split("/profiles/", 1)[0] if "/repos/" in cur_p and "/profiles/" in cur_p else ctx.garden_repo_dst.name)
+    sok, sfail, u = sum(1 for r in svcs if r.is_ok and not r.is_failed), sum(1 for r in svcs if r.is_failed), os.uname()
+    code = "drift" if tot else ("service_failed" if sfail else ("weave_pending" if missing else ("kernel_diff" if ks.state == "DIFF" else "in_full_bloom")))
+    return {"host": spec.host, "brand": ctx.brand, "arch": u.machine, "kernel": u.release, "kernel_state": ks.state, "profile": f"{prepo}:{plbl}", "profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing_packages": len(missing), "services_ok": sok, "services_total": len(svcs), "services_failed": sfail, "eselect": {r.module: r.current for r in es}, "mixins": system.active_mixin_names(spec), "drift": {"portage": pd, "etc": ed, "services": sd, "eselect": esd, "kernel_seed": kseed}, "drift_total": tot, "status": code}
 
-    profile_link = ctx.portage_dst / "make.profile"
-    cur_prof = os.readlink(profile_link) if profile_link.is_symlink() else "unset"
-    prof_label = cur_prof.split("profiles/", 1)[-1] if "profiles/" in cur_prof else cur_prof
-    prof_repo = (
-        cur_prof.split("/repos/", 1)[1].split("/profiles/", 1)[0]
-        if "/repos/" in cur_prof and "/profiles/" in cur_prof
-        else ctx.garden_repo_dst.name
-    )
-
-    svc_ok = sum(1 for r in svc_rows if r.is_ok and not r.is_failed)
-    svc_failed = sum(1 for r in svc_rows if r.is_failed)
-
-    if total_drift > 0:
-        status_code = "drift"
-    elif svc_failed:
-        status_code = "service_failed"
-    elif missing:
-        status_code = "weave_pending"
-    elif ks.state == "DIFF":
-        status_code = "kernel_diff"
-    else:
-        status_code = "in_full_bloom"
-
-    return {
-        "host": spec.host,
-        "brand": ctx.brand,
-        "arch": platform.machine(),
-        "kernel": platform.release(),
-        "kernel_state": ks.state,
-        "profile": f"{prof_repo}:{prof_label}",
-        "profile_count": len(prof) if prof is not None else None,
-        "world_count": len(world),
-        "missing_packages": len(missing),
-        "services_ok": svc_ok,
-        "services_total": len(svc_rows),
-        "services_failed": svc_failed,
-        "eselect": {r.module: r.current for r in es_rows},
-        "mixins": mixin_names,
-        "drift": {
-            "portage": p_drift,
-            "etc": e_drift,
-            "services": s_drift,
-            "eselect": es_drift,
-            "kernel_seed": k_seed,
-        },
-        "drift_total": total_drift,
-        "status": status_code,
-    }
-
-
-def _snapshot_etc_hashes(ctx: Context, spec: HostSpec) -> dict[str, str]:
-    etc_map, tmpl_vars = system.render_etc_map(ctx, spec)
-    return {
-        rel.as_posix(): _sha256_bytes(system.read_etc_content(ctx, spec, src, tmpl_vars))
-        for rel, src in etc_map.items()
-    }
-
-
-class EtcLayer:
-    name = "etc"
-
-    def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
-        ui.heading(f"/etc whitelisted configs ({'preview, ' if dry_run else ''}host={spec.host})")
-        diffs = plan_etc(ctx, spec)
-        if not diffs:
-            if not dry_run and not ctx.etc_manifest_path.is_file():
-                save_etc_manifest(ctx.etc_manifest_path, _snapshot_etc_hashes(ctx, spec), sudo=True)
-            ui.ok("All managed /etc files are already in bloom")
-            return False
-
-        changed_rels = [
-            ch.dst.relative_to(Path("/etc"))
-            for ch in diffs
-            if ch.action in ("NEW", "UPDATE") or (ch.action == "PRUNE" and ch.dst.name != "nftables.conf")
-        ]
-        hooks = plan_etc_hooks(changed_rels)
-
-        for ch in diffs:
-            if ch.action == "PRUNE":
-                if dry_run:
-                    ui.warn(f"[PRUNE] {ch.dst} (no longer declared by active mixins/host)")
-                else:
-                    ui.info(f"Pruning orphaned {ch.dst}")
-                    system.run(["rm", "-f", str(ch.dst)], sudo=True)
-            elif ch.action == "KEEP_MODIFIED":
-                ui.warn(f"[KEEP]  {ch.dst} (removed from config, but modified on disk — remove manually if unwanted)")
-            else:
-                assert ch.src is not None
-                rel_src = ctx.rel_display(ch.src)
-                if dry_run:
-                    ui.warn(f"[{ch.action}] {ch.dst} ({ch.mode:o}) <- {rel_src}")
-                else:
-                    ui.info(f"Installing {ch.dst} ({ch.mode:o})")
-                    if ch.src.suffix == ".tmpl" and ch.content is not None:
-                        with tempfile.NamedTemporaryFile("wb", delete=False) as tf:
-                            tf.write(ch.content)
-                            tmp_path = Path(tf.name)
-                        try:
-                            system.run(
-                                ["install", "-D", "-m", f"{ch.mode:o}", "-o", "root", "-g", "root", str(tmp_path), str(ch.dst)],
-                                sudo=True,
-                            )
-                        finally:
-                            tmp_path.unlink(missing_ok=True)
-                    else:
-                        system.run(
-                            ["install", "-D", "-m", f"{ch.mode:o}", "-o", "root", "-g", "root", str(ch.src), str(ch.dst)],
-                            sudo=True,
-                        )
-
-        if dry_run:
-            for hook in hooks:
-                ui.info(f"[HOOK] {hook.label}")
+def _reconcile_etc(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
+    ui.heading(f"/etc whitelisted configs ({'preview, ' if dry_run else ''}host={spec.host})")
+    if not (diffs := plan_etc(ctx, spec)):
+        if not dry_run and not ctx.etc_manifest_path.is_file() and (wh := _plan_etc_full(ctx, spec)[1]):
+            save_etc_manifest(ctx.etc_manifest_path, wh, sudo=True)
+        ui.ok("All managed /etc files are already in bloom")
+        return False
+    hooks, manifest, mutated = plan_etc_hooks(etc_changed_rels(diffs)), ({} if dry_run else load_etc_manifest(ctx.etc_manifest_path)), False
+    for ch in diffs:
+        rstr = ch.dst.relative_to(Path("/etc")).as_posix() if ch.dst.is_relative_to(Path("/etc")) else ch.dst.name
+        if ch.action in ("KEEP_MODIFIED", "CONFLICT_DIR"):
+            (ui.warn if ch.action == "KEEP_MODIFIED" else ui.fail)(f"[{'KEEP] ' if ch.action == 'KEEP_MODIFIED' else 'CONFLICT]'} {ch.dst}")
+        elif dry_run:
+            ui.warn(f"[PRUNE] {ch.dst}" if ch.action == "PRUNE" else f"[{ch.action}] {ch.dst} ({ch.mode:o}) <- {ctx.rel_display(ch.src)}")  # type: ignore[arg-type]
+        elif ch.action == "PRUNE":
+            system.run(["rm", "-f", str(ch.dst)], sudo=True)
+            manifest.pop(rstr, None)
+            mutated = True
         else:
-            save_etc_manifest(ctx.etc_manifest_path, _snapshot_etc_hashes(ctx, spec), sudo=True)
-            run_etc_hooks(hooks)
-            ui.ok("Applied managed /etc files")
-        return any(ch.action != "KEEP_MODIFIED" for ch in diffs)
+            assert ch.src is not None
+            _install_bytes(ch.dst, ch.content, ch.mode, sudo=True) if (ch.src.suffix == ".tmpl" and ch.content is not None) else system.run(["install", "-D", "-m", f"{ch.mode:o}", "-o", "root", "-g", "root", str(ch.src), str(ch.dst)], sudo=True)
+            manifest[rstr] = _sha256_bytes(ch.content if ch.content is not None else ch.src.read_bytes())
+            mutated = True
+    if dry_run:
+        for h in hooks:
+            ui.info(f"[HOOK] {h.label}")
+        return any(c.action in ("NEW", "UPDATE", "PRUNE") for c in diffs)
+    if mutated:
+        save_etc_manifest(ctx.etc_manifest_path, manifest, sudo=True)
+        run_etc_hooks(hooks)
+        ui.ok("Applied managed /etc files")
+    return mutated
 
-
-class ServicesLayer:
-    name = "services"
-
-    def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
-        ui.heading(f"Systemd services ({'check' if dry_run else 'bloom'}, host={spec.host})")
-        rows = inspect_services(spec)
-        if not rows:
-            ui.info(f"No services declared for host={spec.host}")
-            return False
-
-        changed = False
-        to_enable: dict[bool, list[str]] = {False: [], True: []}
-        to_disable: dict[bool, list[str]] = {False: [], True: []}
-        for row in rows:
-            scope = "user" if row.is_user else "system"
-            if row.is_failed:
-                ui.fail(f"({scope}) {row.unit:<38} ({row.state}, FAILED!)")
-                continue
-            if row.is_ok:
-                ui.ok(f"({scope}) {row.unit:<38} ({row.state})")
-                continue
-            if not row.want_disable and row.state == "not-found":
-                ui.warn(f"[PENDING] ({scope}) {row.unit:<36} (not installed yet — run '{ctx.prog} weave' first)")
-                continue
+def _reconcile_services(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
+    ui.heading(f"Systemd services ({'check' if dry_run else 'bloom'}, host={spec.host})")
+    if not (rows := inspect_services(spec)):
+        ui.info(f"No services declared for host={spec.host}")
+        return False
+    changed, en, dis = False, {False: [], True: []}, {False: [], True: []}
+    for r in rows:
+        sc = "user" if r.is_user else "system"
+        if r.is_failed or r.is_ok:
+            (ui.fail if r.is_failed else ui.ok)(f"({sc}) {r.unit:<38} ({r.state}{', FAILED!' if r.is_failed else ''})")
+        elif not r.want_disable and r.state == "not-found":
+            ui.warn(f"[PENDING] ({sc}) {r.unit:<36} (run '{ctx.prog} weave' first)")
+        else:
             changed = True
-            if row.want_disable:
-                if dry_run:
-                    ui.warn(f"[DISABLE] ({scope}) {row.unit:<36} ({row.state})")
-                else:
-                    to_disable[row.is_user].append(row.unit)
-            else:
-                if dry_run:
-                    ui.warn(f"[ENABLE]  ({scope}) {row.unit:<36} ({row.state})")
-                else:
-                    to_enable[row.is_user].append(row.unit)
+            ui.warn(f"[{'DISABLE' if r.want_disable else 'ENABLE':<7}] ({sc}) {r.unit:<36} ({r.state})") if dry_run else (dis if r.want_disable else en)[r.is_user].append(r.unit)
+    for u in (False, True):
+        base = ["systemctl", "--user"] if u else ["systemctl"]
+        if dis[u]:
+            system.run([*base, "disable", "--now", "--", *dis[u]], sudo=not u)
+        if en[u]:
+            system.run([*base, "enable", *(["--now"] if u else []), "--", *en[u]], sudo=not u)
+    return changed
 
-        for is_user in (False, True):
-            scope = "user" if is_user else "system"
-            base_cmd = ["systemctl", "--user"] if is_user else ["systemctl"]
-            if to_disable[is_user]:
-                ui.info(f"Disabling ({scope}): {', '.join(to_disable[is_user])}")
-                system.run([*base_cmd, "disable", "--now", *to_disable[is_user]], sudo=not is_user)
-            if to_enable[is_user]:
-                if is_user:
-                    ui.info(f"Enabling (user): {', '.join(to_enable[is_user])}")
-                    system.run([*base_cmd, "enable", "--now", *to_enable[is_user]], sudo=False)
-                else:
-                    ui.info(f"Enabling (system): {', '.join(to_enable[is_user])}")
-                    system.run([*base_cmd, "enable", *to_enable[is_user]], sudo=True)
-        return changed
+def _reconcile_eselect(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
+    ui.heading(f"eselect defaults ({'check' if dry_run else 'bloom'}, host={spec.host})")
+    if not (rows := inspect_eselect(spec)):
+        ui.info(f"No eselect defaults declared for host={spec.host}")
+        return False
+    for r in rows:
+        ui.ok(f"{r.module:<14} {r.current}") if r.is_ok else (ui.warn(f"[SET] {r.module:<10} {r.current} -> {r.target}") if dry_run else system.run(["eselect", r.module, "set", r.target], sudo=True))
+    return any(not r.is_ok for r in rows)
 
-
-class EselectLayer:
-    name = "eselect"
-
-    def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
-        ui.heading(f"eselect defaults ({'check' if dry_run else 'bloom'}, host={spec.host})")
-        rows = inspect_eselect(spec)
-        if not rows:
-            ui.info(f"No eselect defaults declared for host={spec.host}")
-            return False
-
-        changed = False
-        for row in rows:
-            if row.is_ok:
-                ui.ok(f"{row.module:<14} {row.current}")
-                continue
-            changed = True
-            if not dry_run:
-                ui.info(f"Setting eselect {row.module} -> {row.target}")
-                system.run(["eselect", row.module, "set", row.target], sudo=True)
-            else:
-                ui.warn(f"[SET] {row.module:<10} {row.current} -> {row.target}")
-        return changed
-
-
-class KernelLayer:
-    name = "kernel"
-
-    def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
-        ui.heading(f"Kernel .config ({'preview, ' if dry_run else ''}host={spec.host})")
-        repo_cfg = kernel_config_path(spec)
-        ks = inspect_kernel(ctx, spec)
-        if ks.state == "NONE":
-            ui.info(f"No kernel config tracked for host={spec.host}")
-            return False
-
-        rel_repo = ctx.rel_display(repo_cfg)
-        if explicit and not ctx.kernel_link.is_dir():
-            ui.warn(f"{ctx.kernel_link} not found; cannot deploy {rel_repo}")
-            return False
-        if ks.state == "OK":
-            ui.ok(f"{ks.live_src} matches {rel_repo}")
-            return False
-        if ks.state == "NO_LIVE":
-            ui.info(f"Neither {ctx.kernel_dotconfig} nor {ctx.proc_config_gz} found; skipping")
-            return False
-        if ks.state == "DIFF" and not explicit:
-            ui.warn(f"{ks.live_src} differs from {rel_repo} (not overwritten)")
-            ui.info(f"Run '{ctx.prog} gather kernel' to save live config, or '{ctx.prog} bloom kernel' to overwrite")
-            return False
-
-        tag = "SEED" if ks.state == "SEED" else "UPDATE"
-        if dry_run:
-            ui.warn(f"[{tag}] {ctx.kernel_dotconfig} (644) <- {rel_repo}")
-            return True
-        ui.info(f"Installing {ctx.kernel_dotconfig} (644)")
-        system.run(["install", "-m", "644", "-o", "root", "-g", "root", str(repo_cfg), str(ctx.kernel_dotconfig)], sudo=True)
-        ui.ok(f"{'Seeded' if ks.state == 'SEED' else 'Deployed'} {ctx.kernel_dotconfig} <- {rel_repo}")
-        ui.info(f"Next: cd {ctx.kernel_link} && sudo make olddefconfig")
+def _reconcile_kernel(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
+    ui.heading(f"Kernel .config ({'preview, ' if dry_run else ''}host={spec.host})")
+    rcfg, ks = kernel_config_path(spec), inspect_kernel(ctx, spec)
+    if ks.state == "NONE":
+        ui.info(f"No kernel config tracked for host={spec.host}")
+        return False
+    rel = ctx.rel_display(rcfg)
+    if (explicit and not ctx.kernel_link.is_dir()) or ks.state in ("OK", "NO_LIVE") or (ks.state == "DIFF" and not explicit):
+        (ui.ok if ks.state == "OK" else (ui.warn if ks.state == "DIFF" else ui.info))(f"{ks.live_src} {'matches' if ks.state == 'OK' else 'differs from'} {rel}" if ks.state in ("OK", "DIFF") else f"Skipped kernel ({rel})")
+        return False
+    if dry_run:
+        ui.warn(f"[{'SEED' if ks.state == 'SEED' else 'UPDATE'}] {ctx.kernel_dotconfig} (644) <- {rel}")
         return True
+    system.run(["install", "-m", "644", "-o", "root", "-g", "root", str(rcfg), str(ctx.kernel_dotconfig)], sudo=True)
+    ui.ok(f"{'Seeded' if ks.state == 'SEED' else 'Deployed'} {ctx.kernel_dotconfig} <- {rel}")
+    return True
 
+@dataclass(frozen=True)
+class Layer:
+    name: str
+    fn: Callable[..., bool]
+    def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
+        return self.fn(ctx, spec, dry_run=dry_run, explicit=explicit)
 
-LAYERS: tuple[Layer, ...] = (
-    PortageLayer(),
-    EtcLayer(),
-    ServicesLayer(),
-    EselectLayer(),
-    KernelLayer(),
-)
-LAYER_MAP: dict[str, Layer] = {layer.name: layer for layer in LAYERS}
+LAYERS: tuple[Layer, ...] = (Layer("portage", lambda ctx, spec, *, dry_run, explicit=False: portage.apply_portage(ctx, spec, dry_run=dry_run)), Layer("etc", _reconcile_etc), Layer("services", _reconcile_services), Layer("eselect", _reconcile_eselect), Layer("kernel", _reconcile_kernel))
+LAYER_MAP: dict[str, Layer] = {l.name: l for l in LAYERS}
+EtcLayer, ServicesLayer = (lambda: LAYER_MAP["etc"]), (lambda: LAYER_MAP["services"])
+
+def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
+    d = collect_card_data(ctx, args.host)
+    if getattr(args, "json", False):
+        print(json.dumps(d, indent=2, ensure_ascii=False))
+        return
+    art = ("      ✧    ✿    ✧  ", "    ╭───✦───✦───╮  ", "    │  ✿ ✦ ✿ ✦  │  ", "    ╰─────┬─────╯  ", "        ✧ │ ✧      ", "          │        ", "          ✦        ")
+    miss = f" ({ui.paint('gold', f'{d['missing_packages']} to weave')})" if d["missing_packages"] else ""
+    pkg_v = f"@profile {d['profile_count']}{miss} · world {d['world_count']}" if d["profile_count"] is not None else f"world {d['world_count']}"
+    svc_v = (f"{d['services_ok']}/{d['services_total']} ready" if d["services_total"] else "none") + (f" ({ui.paint('coral', f'{d['services_failed']} failed')})" if d["services_failed"] else "")
+    kt = {"OK": ui.paint("mint", "config ✓"), "SEED": ui.paint("gold", "seed ready"), "DIFF": ui.paint("gold", "config diff")}
+    kv = f"{d['arch']} · {d['kernel']}" + (f" ({kt[d['kernel_state']]})" if d["kernel_state"] in kt else "")
+    sm = {"drift": ui.paint("gold", f"✿ {d['drift_total']} change(s) pending (run '{ctx.prog} bloom')"), "service_failed": ui.paint("coral", f"✖ {d['services_failed']} service(s) failed"), "weave_pending": ui.paint("gold", f"✿ {d['missing_packages']} package(s) to weave"), "kernel_diff": ui.paint("gold", "✿ kernel .config drifted"), "in_full_bloom": ui.paint("mint", "✦ In full bloom")}
+    ml: list[str] = []
+    for m in d["mixins"]:
+        ml.append(m) if (not ml or len(ml[-1]) + 3 + len(m) > 46) else ml.__setitem__(-1, f"{ml[-1]} · {m}")
+    ml = ml or ["(none)"]
+    lines = [ui.paint("sakura", f"✿ {ctx.brand}") + ui.paint("mist", " · ") + ui.paint("star", d["host"]) + (ui.paint("mist", " (powered by LocezOS)") if ctx.prog != "locezos" else ""), ui.paint("petal", "─" * 48), f"{ui.paint('sakura', 'Kernel  ')} {kv}", f"{ui.paint('sakura', 'Profile ')} {d['profile']}", f"{ui.paint('sakura', 'Packages')} {pkg_v}", f"{ui.paint('sakura', 'Services')} {svc_v}", f"{ui.paint('sakura', 'eselect ')} {', '.join(f'{k}={v}' for k, v in d['eselect'].items()) or 'none'}", f"{ui.paint('sakura', 'Mixins  ')} {ui.paint('star', ml[0])}", *(f"         {ui.paint('star', x)}" for x in ml[1:]), f"{ui.paint('sakura', 'Status  ')} {sm[d['status']]}"]
+    print("\n" + "\n".join(f"{ui.paint('petal', art[i]) if i < len(art) else ' ' * len(art[0])}  {lines[i] if i < len(lines) else ''}" for i in range(max(len(art), len(lines)))) + "\n")
+
+def _show_diff_scope(ctx: Context, spec: HostSpec, scope: str) -> None:
+    if scope in ("all", "portage"):
+        for src, dst in [(spec.host_dir / fn, ctx.portage_dst / fn) for fn in config.PORTAGE_FILES if (spec.host_dir / fn).is_file()] + [(s, ctx.portage_dst / d / s.relative_to(spec.host_dir / d)) for d in config.PORTAGE_DIRS if (spec.host_dir / d).is_dir() for s in sorted((spec.host_dir / d).rglob("*")) if s.is_file()]:
+            ui.show_unified_diff(ctx, src, dst)
+    if scope in ("all", "etc"):
+        for ch in plan_etc(ctx, spec):
+            if ch.action in ("NEW", "UPDATE") and ch.src is not None:
+                if ch.src.suffix == ".tmpl" and ch.content is not None:
+                    live, want = (ch.dst.read_text(encoding="utf-8", errors="replace") if ch.dst.is_file() else ""), ch.content.decode("utf-8", errors="replace")
+                    if live != want:
+                        ui.print_unified_diff(live.splitlines(keepends=True), want.splitlines(keepends=True), str(ch.dst), f"{ctx.rel_display(ch.src)} (rendered)")
+                else:
+                    ui.show_unified_diff(ctx, ch.src, ch.dst)
+            elif ch.action in ("PRUNE", "KEEP_MODIFIED", "CONFLICT_DIR"):
+                (ui.fail if ch.action == "CONFLICT_DIR" else ui.warn)(f"[{'PRUNE' if ch.action == 'PRUNE' else ('KEEP' if ch.action == 'KEEP_MODIFIED' else 'CONFLICT')}] {ch.dst}")
+    if scope in ("all", "kernel"):
+        rcfg, ks = kernel_config_path(spec), inspect_kernel(ctx, spec)
+        if ks.state == "DIFF" and ks.live_src and ks.live_text is not None and ks.repo_text is not None:
+            ui.print_unified_diff(ks.live_text.splitlines(keepends=True), ks.repo_text.splitlines(keepends=True), ks.live_src, ctx.rel_display(rcfg))
+        elif ks.state == "SEED" or (scope == "kernel" and ks.state in ("NONE", "NO_LIVE")):
+            ui.info(f"{ctx.kernel_dotconfig} missing; run '{ctx.prog} bloom kernel'" if ks.state == "SEED" else f"No live/tracked kernel config for {spec.host}")
+
+cmd_diff = lambda ctx, args: _show_diff_scope(ctx, system.resolve_host(ctx, args.host), args.scope)
+
+def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
+    if getattr(args, "json", False):
+        prof, world, missing = portage.load_profile_and_world(ctx)
+        _, overlap, adhoc = portage.world_breakdown(prof, world)
+        st = inspect_host_state(ctx, spec)
+        print(json.dumps({"host": spec.host, "portage_changes": st["portage"], "etc_changes": etc_change_dicts(ctx, st["etc"], include_mode=True), "services": [asdict(r) for r in st["services"]], "eselect": [asdict(r) for r in st["eselect"]], "kernel": {"state": st["kernel"].state}, "packages": {"profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing": missing, "overlap": overlap, "adhoc": adhoc}}, indent=2, ensure_ascii=False))  # type: ignore[arg-type,union-attr]
+        return
+    ui.banner(f"✿ {ctx.brand} · Status ✦ host: {spec.host}")
+    for layer in LAYERS:
+        layer.reconcile(ctx, spec, dry_run=True, explicit=False)
+    portage.check_world_drift(ctx)
+
+def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
+    ui.banner(f"✿ {ctx.brand} · Bloom ✦ host: {spec.host} [{'preview:' + args.target if args.dry_run else args.target}]")
+    changed = any([l.reconcile(ctx, spec, dry_run=args.dry_run, explicit=(args.target == l.name)) for l in (LAYERS if args.target == "all" else (LAYER_MAP[args.target],))])
+    if args.dry_run and getattr(args, "diff", False) and changed and args.target in ("all", "portage", "etc", "kernel"):
+        ui.heading("Inline unified diff")
+        _show_diff_scope(ctx, spec, args.target)
+    print("\n" + ((ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} bloom' to transform! ✧") if changed else ui.paint("mint", "✧ Already in full bloom! Nothing to change. ✧")) if args.dry_run else (ui.paint("sakura", f"🌸 ✦ Transformation complete! {spec.host} has bloomed beautifully. ✦") if changed else ui.paint("mint", f"✧ {spec.host} is already in full bloom! ✧"))))
+    if args.target in ("all", "portage") and (missing := portage.load_profile_and_world(ctx)[2]):
+        print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))

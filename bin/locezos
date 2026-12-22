@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """locezos - Declarative multi-host Gentoo system manager with sakura magic."""
 
-from pathlib import Path
+import os
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "src"))
 
 if len(sys.argv) >= 2 and sys.argv[1] == "__complete":
-    from locezos.complete_engine import run_complete_cli
+    from locezos.completions import run_complete_cli
 
     run_complete_cli(sys.argv[2:])
     raise SystemExit(0)

@@ -1,311 +1,173 @@
-"""Self-update (`locezos update`) and parallel multi-host fleet orchestration (`locezos garden`)."""
+"""Self-update (`locezos update`), garden clone/link & parallel multi-host fleet orchestration."""
 
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, make_dataclass
 import json
 import os
+from pathlib import Path
 import shlex
 import shutil
-import socket
 import sys
-from pathlib import Path
 
-from . import deploy, doctor, layers, system, ui
+from . import config, deploy, doctor, layers, system, ui
 from .context import Context
 
-
-@dataclass(frozen=True)
-class FleetHost:
-    name: str
-    ssh: str | None = None
-    port: int = 22
-    alias: str = "locezos"
-    local: bool = False
-
+FleetHost = make_dataclass("FleetHost", [("name", str), ("ssh", str | None, None), ("port", int, 22), ("alias", str, "locezos"), ("local", bool, False)], frozen=True)
+_err_row = lambda fh, msg, loc=False: {"host": fh.name, "reachable": False, "local": loc, "error": msg}
 
 def load_fleet_hosts(ctx: Context, filter_names: list[str] | None = None) -> list[FleetHost]:
-    """Load fleet hosts from optional `<garden>/garden.toml`, falling back to `<garden>/hosts/*`."""
-    local_hn = socket.gethostname()
-    toml_path = ctx.garden_root / "garden.toml"
-    configured: dict[str, FleetHost] = {}
-
-    if toml_path.is_file():
-        data = system.load_toml(toml_path)
-        hosts_tbl = data.get("hosts", {})
-        if isinstance(hosts_tbl, dict):
-            for name, cfg in hosts_tbl.items():
-                if not isinstance(cfg, dict):
-                    continue
-                is_local = bool(cfg.get("local", name == local_hn))
-                configured[name] = FleetHost(
-                    name=name,
-                    ssh=str(cfg["ssh"]) if "ssh" in cfg else (None if is_local else name),
-                    port=int(cfg.get("port", 22)),
-                    alias=str(cfg.get("alias", ctx.prog)),
-                    local=is_local,
-                )
-
-    hosts_dir = ctx.garden_root / "hosts"
-    discovered = (
-        sorted(p.name for p in hosts_dir.iterdir() if p.is_dir() and p.name != "common")
-        if hosts_dir.is_dir()
-        else []
-    )
-    for name in discovered:
-        if name not in configured:
-            is_local = name == local_hn
-            configured[name] = FleetHost(
-                name=name,
-                ssh=None if is_local else name,
-                port=22,
-                alias=ctx.prog,
-                local=is_local,
-            )
-
-    hosts = [configured[k] for k in sorted(configured)]
-    if filter_names:
-        wanted = set(filter_names)
-        missing = sorted(wanted - set(configured))
-        if missing:
-            ui.die(f"unknown fleet host(s): {', '.join(missing)} (available: {', '.join(sorted(configured))})")
-        hosts = [h for h in hosts if h.name in wanted]
-    return hosts
-
+    hn, cfg = os.uname().nodename, {}
+    if isinstance((tbl := system.load_toml(ctx.garden_root / "garden.toml").get("hosts")), dict):
+        for n, c in tbl.items():
+            if isinstance(c, dict):
+                loc = bool(c.get("local", n == hn))
+                cfg[n] = FleetHost(n, str(c["ssh"]) if "ssh" in c else (None if loc else n), int(c.get("port", 22)), str(c.get("alias", ctx.prog)), loc)
+    for n in config.list_hosts(ctx.garden_root):
+        cfg.setdefault(n, FleetHost(n, None if n == hn else n, 22, ctx.prog, n == hn))
+    if filter_names and (miss := sorted(set(filter_names) - set(cfg))):
+        ui.die(f"unknown fleet host(s): {', '.join(miss)} (available: {', '.join(sorted(cfg))})")
+    return [cfg[k] for k in sorted(cfg) if not filter_names or k in set(filter_names)]
 
 def _pull_git_repo(label: str, repo_dir: Path, *, dry_run: bool) -> bool:
     if not (repo_dir / ".git").exists() or not shutil.which("git"):
         ui.info(f"Skipped {label} ({repo_dir} is not a git repo)")
         return False
-
-    st = system.run(["git", "-C", str(repo_dir), "status", "--porcelain"], check=False, capture=True)
-    if st.stdout.strip():
+    if (st := system.git_out(repo_dir, "status", "--porcelain")) is None or st.strip():
         ui.warn(f"Skipped pulling {label} ({repo_dir} has uncommitted local changes)")
         return False
-
-    before = system.run(["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"], check=False, capture=True).stdout.strip()
+    before = (system.git_out(repo_dir, "rev-parse", "--short", "HEAD") or "").strip()
     if dry_run:
         system.run(["git", "-C", str(repo_dir), "fetch", "--quiet"], check=False, capture=True)
-        cnt = system.run(["git", "-C", str(repo_dir), "rev-list", "--count", "HEAD..@{u}"], check=False, capture=True)
-        behind = int(cnt.stdout.strip()) if cnt.returncode == 0 and cnt.stdout.strip().isdigit() else 0
-        if behind:
-            ui.warn(f"[PULL] {label}: {behind} new commit(s) available (HEAD={before})")
-            return True
-        ui.ok(f"{label}: already up to date ({before})")
+        cnt = (system.git_out(repo_dir, "rev-list", "--count", "HEAD..@{u}") or "").strip()
+        has_new = cnt.isdigit() and int(cnt) > 0
+        ui.warn(f"[PULL] {label}: {cnt} new commit(s) (HEAD={before})") if has_new else ui.ok(f"{label}: already up to date ({before})")
+        return has_new
+    if (cp := system.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False, capture=True)).returncode != 0:
+        ui.warn(f"git pull failed for {label}: {' | '.join((cp.stderr or cp.stdout).strip().splitlines()[:2])}")
         return False
+    after = (system.git_out(repo_dir, "rev-parse", "--short", "HEAD") or "").strip()
+    ui.ok(f"Updated {label}: {before} -> {after}" if before != after else f"{label}: already up to date ({after})")
+    return before != after
 
-    cp = system.run(["git", "-C", str(repo_dir), "pull", "--ff-only"], check=False, capture=True)
-    if cp.returncode != 0:
-        detail = (cp.stderr or cp.stdout).strip().splitlines()[:2]
-        ui.warn(f"git pull failed for {label}: {' | '.join(detail)}")
-        return False
-    after = system.run(["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"], check=False, capture=True).stdout.strip()
-    if before != after:
-        ui.ok(f"Updated {label}: {before} -> {after}")
-        return True
-    ui.ok(f"{label}: already up to date ({after})")
-    return False
-
-
-def run_update(ctx: Context, args: argparse.Namespace) -> None:
+def cmd_update(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
     ui.banner(f"✿ {ctx.brand} · Update ✦ host: {spec.host}{' [preview]' if args.dry_run else ''}")
-
     ui.heading("Syncing LocezOS & garden git repositories")
-    _pull_git_repo(ctx.repo_dst.name, ctx.framework_root, dry_run=args.dry_run)
-    if ctx.is_split_garden:
-        _pull_git_repo(ctx.garden_repo_name, ctx.garden_root, dry_run=args.dry_run)
-
+    for label, root, _ in ctx.repo_roots:
+        _pull_git_repo(label, root, dry_run=args.dry_run)
     if not args.no_bloom:
         spec = system.resolve_host(ctx, args.host)
         for layer in layers.LAYERS:
             layer.reconcile(ctx, spec, dry_run=args.dry_run, explicit=False)
+    if not args.dry_run:
+        layers.cmd_card(ctx, argparse.Namespace(host=args.host, json=False))
 
+def _ssh_cmd(fh: FleetHost, argv: list[str]) -> list[str]:
+    if not config.CMD_NAME_RE.match(fh.alias) or not config.HOST_NAME_RE.match(fh.name):
+        raise ValueError(f"invalid fleet alias/host ({fh.alias!r}, {fh.name!r})")
+    if not (target := fh.ssh or fh.name) or target.startswith("-"):
+        raise ValueError(f"invalid SSH target {target!r}")
+    return ["ssh", *deploy.ssh_opts(fh.port), "--", target, " ".join(shlex.quote(a) for a in (fh.alias, "--host", fh.name, *argv))]
 
 def _ssh_json_probe(fh: FleetHost, subcmd_args: str) -> dict:
-    remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} {subcmd_args}')}"
+    cmd = _ssh_cmd(fh, subcmd_args.split())
     try:
-        cp = system.run(
-            ["ssh", *deploy.ssh_opts(fh.port), fh.ssh or fh.name, remote_cmd],
-            check=False,
-            capture=True,
-        )
-    except Exception as exc:
-        return {"host": fh.name, "reachable": False, "local": False, "error": str(exc)}
-    if cp.returncode != 0:
-        err = (cp.stderr or cp.stdout).strip().splitlines()[:1]
-        return {"host": fh.name, "reachable": False, "local": False, "error": err[0] if err else f"ssh exit {cp.returncode}"}
-    try:
-        data = json.loads(cp.stdout)
-        return {"reachable": True, "local": False, **data}
+        cp = system.run(cmd, check=False, capture=True)
+        if cp.returncode != 0:
+            err = (cp.stderr or cp.stdout).strip().splitlines()[:1]
+            return _err_row(fh, err[0] if err else f"ssh exit {cp.returncode}")
+        return {"reachable": True, "local": False, **json.loads(cp.stdout)}
     except json.JSONDecodeError:
-        return {"host": fh.name, "reachable": False, "local": False, "error": "invalid JSON (upgrade remote locezos)"}
+        return _err_row(fh, "invalid JSON (upgrade remote locezos)")
+    except Exception as exc:
+        return _err_row(fh, str(exc))
 
-
-def _probe_fleet_host(ctx: Context, fh: FleetHost) -> dict:
-    if fh.local:
-        try:
-            return {"reachable": True, "local": True, **layers.collect_card_data(ctx, fh.name)}
-        except (SystemExit, Exception) as exc:
-            return {"host": fh.name, "reachable": False, "local": True, "error": str(exc) or "host config not found"}
-    return _ssh_json_probe(fh, "card --json")
-
-
-def _probe_fleet_doctor(ctx: Context, fh: FleetHost) -> dict:
-    if fh.local:
-        try:
-            spec = system.resolve_host(ctx, fh.name)
-            checks = doctor.run_doctor_checks(ctx, spec)
-            return {
-                "host": fh.name,
-                "reachable": True,
-                "local": True,
-                "ok": all(c.status == "ok" for c in checks),
-                "checks": [asdict(c) for c in checks],
-            }
-        except (SystemExit, Exception) as exc:
-            return {"host": fh.name, "reachable": False, "local": True, "error": str(exc) or "host config not found"}
-    return _ssh_json_probe(fh, "doctor --json")
-
+def _probe_fleet_host(ctx: Context, fh: FleetHost, *, kind: str = "card") -> dict:
+    if not fh.local:
+        return _ssh_json_probe(fh, f"{kind} --json")
+    try:
+        if kind == "doctor":
+            chks = doctor.run_doctor_checks(ctx, system.resolve_host(ctx, fh.name))
+            return {"host": fh.name, "reachable": True, "local": True, "ok": all(c.status == "ok" for c in chks), "checks": [asdict(c) for c in chks]}
+        return {"reachable": True, "local": True, **layers.collect_card_data(ctx, fh.name)}
+    except (SystemExit, Exception) as exc:
+        return _err_row(fh, str(exc) or "host config not found", True)
 
 def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool, interactive: bool = False) -> tuple[str, int, str]:
-    extra = " --dry-run" if dry_run else ""
+    extra = ["--dry-run"] if dry_run else []
     try:
-        if fh.local:
-            argv = [
-                sys.executable, "-m", "locezos",
-                "--garden", str(ctx.garden_root),
-                "--host", fh.name,
-                subcmd,
-                *(["--dry-run"] if dry_run else []),
-            ]
-            cp = system.run(argv, check=False, capture=not interactive)
-            out = "" if interactive else (cp.stdout + cp.stderr).strip()
-            return fh.name, cp.returncode, out
-
-        remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} {subcmd}{extra}')}"
-        cp = system.run(
-            ["ssh", *deploy.ssh_opts(fh.port), fh.ssh or fh.name, remote_cmd],
-            check=False,
-            capture=True,
-        )
-        return fh.name, cp.returncode, (cp.stdout + cp.stderr).strip()
+        cmd = [sys.executable, "-m", "locezos", "--garden", str(ctx.garden_root), "--host", fh.name, subcmd, *extra] if fh.local else _ssh_cmd(fh, [subcmd, *extra])
+        cp = system.run(cmd, check=False, capture=not (fh.local and interactive))
+        return fh.name, cp.returncode, "" if (fh.local and interactive) else (cp.stdout + cp.stderr).strip()
     except Exception as exc:
         return fh.name, 1, str(exc)
 
+def _pmap(fn, items: list, max_w: int) -> list:
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(max_w, max(1, len(items)))) as pool:
+        return list(pool.map(fn, items))
 
-def _cmd_garden_doctor(ctx: Context, fleet: list[FleetHost], args: argparse.Namespace) -> None:
-    with ThreadPoolExecutor(max_workers=min(8, len(fleet))) as pool:
-        rows = list(pool.map(lambda fh: _probe_fleet_doctor(ctx, fh), fleet))
+def _link_garden(dest: Path) -> None:
+    if not config.is_garden_dir(dest):
+        ui.die(f"{dest} is not a LocezOS garden directory (missing hosts/ or profiles/repo_name)")
+    (cfg := config.GARDEN_CONFIG_PATHS[0]).parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(f"{dest}\n", encoding="utf-8")
+    ui.ok(f"Linked default garden ({cfg}) -> {dest}")
 
-    all_ok = all(r.get("reachable") and r.get("ok") for r in rows)
-    if args.json:
-        print(json.dumps({"garden": ctx.garden_repo_name, "ok": all_ok, "hosts": rows}, indent=2, ensure_ascii=False))
-        if getattr(args, "strict", False) and not all_ok:
-            raise SystemExit(1)
-        return
-
-    ui.banner(f"✿ {ctx.brand} · Garden Doctor ✦ {ctx.garden_repo_name} ({len(rows)} host(s))")
-    print(ui.paint("mist", f"  {'HOST':<14} {'HEALTH':<20} {'ISSUES':<18} TOP FIX"))
-    for row in rows:
-        hname = row.get("host", "?")
-        loc_tag = "*" if row.get("local") else " "
-        if not row.get("reachable"):
-            err = row.get("error", "unreachable")
-            print(f"  {ui.paint('sakura', f'{hname + loc_tag:<14}')} {ui.paint('coral', f'✖ offline ({err})')}")
-            continue
-        checks = row.get("checks", [])
-        n_fail = sum(1 for c in checks if c.get("status") == "fail")
-        n_warn = sum(1 for c in checks if c.get("status") == "warn")
-        if n_fail:
-            health = ui.paint("coral", f"{'✖ ' + str(n_fail) + ' fail':<20}")
-        elif n_warn:
-            health = ui.paint("gold", f"{'✿ ' + str(n_warn) + ' warn':<20}")
+def _print_fleet_table(ctx: Context, rows: list[dict], *, is_doc: bool) -> None:
+    ui.banner(f"✿ {ctx.brand} · Garden {'Doctor' if is_doc else 'Fleet'} ✦ {ctx.garden_repo_name} ({len(rows)} host(s))")
+    print(ui.paint("mist", f"  {'HOST':<14} {'HEALTH':<20} {'ISSUES':<18} TOP FIX" if is_doc else f"  {'HOST':<14} {'ARCH / KERNEL':<28} {'PACKAGES':<22} {'SERVICES':<14} STATUS"))
+    for r in rows:
+        hcol = ui.paint("sakura", f"{r.get('host', '?') + ('*' if r.get('local') else ' '):<14}")
+        if not r.get("reachable"):
+            print(f"  {hcol} {ui.paint('coral', f'✖ offline ({r.get('error', 'unreachable')})')}")
+        elif is_doc:
+            chks = r.get("checks", [])
+            nf, nw = sum(1 for c in chks if c.get("status") == "fail"), sum(1 for c in chks if c.get("status") == "warn")
+            hlth = ui.paint("coral", f"{'✖ ' + str(nf) + ' fail':<20}") if nf else (ui.paint("gold", f"{'✿ ' + str(nw) + ' warn':<20}") if nw else ui.paint("mint", f"{'✦ healthy':<20}"))
+            print(f"  {hcol} {hlth} {f'{nf} err · {nw} warn' if (nf or nw) else '0 issues':<18} {next((c.get('fix') for c in chks if c.get('fix')), '—')}")
         else:
-            health = ui.paint("mint", f"{'✦ healthy':<20}")
-        issues_lbl = f"{n_fail} err · {n_warn} warn" if (n_fail or n_warn) else "0 issues"
-        top_fix = next((c.get("fix") for c in checks if c.get("fix")), "—")
-        print(f"  {ui.paint('sakura', f'{hname + loc_tag:<14}')} {health} {issues_lbl:<18} {top_fix}")
-
-    if getattr(args, "strict", False) and not all_ok:
-        raise SystemExit(1)
-
+            k = (kv := f"{r['arch']} · {r['kernel']}")[:26] + "…" if len(kv) > 27 else kv
+            st_s = {"in_full_bloom": ui.paint("mint", "✦ In full bloom"), "service_failed": ui.paint("coral", f"✖ {r['services_failed']} failed svc"), "drift": ui.paint("gold", f"✿ {r['drift_total']} drift"), "weave_pending": ui.paint("gold", f"✿ {r['missing_packages']} to weave")}.get(r["status"], ui.paint("gold", f"✿ {r['status']}"))
+            print(f"  {hcol} {ui.paint('mist', f'{k:<28}')} {f'@prof {r['profile_count']} · w {r['world_count']}':<22} {f'{r['services_ok']}/{r['services_total']} ready':<14} {st_s}")
+    if not is_doc and not (ctx.garden_root / "garden.toml").is_file():
+        ui.info(f"Tip: add optional {ctx.rel_display(ctx.garden_root / 'garden.toml')} to map SSH targets & ports")
 
 def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:
-    filter_hosts = [h.strip() for h in args.hosts.split(",") if h.strip()] if args.hosts else None
-    fleet = load_fleet_hosts(ctx, filter_hosts)
-    if not fleet:
-        ui.die(f"no hosts found in {ctx.garden_root} (run '{ctx.prog} init' first)")
-
     action = args.garden_action or "status"
-
-    if action == "doctor":
-        _cmd_garden_doctor(ctx, fleet, args)
+    if action in ("link", "clone"):
+        dest = Path(d).expanduser().resolve() if (d := getattr(args, "path" if action == "link" else "dest", None)) else (Path(".").resolve() if action == "link" else (Path.home() / Path(args.url.rstrip("/")).stem).resolve())
+        if action == "clone":
+            if dest.exists():
+                ui.die(f"destination already exists: {dest}")
+            system.run(["git", "clone", "--", args.url, str(dest)])
+            ui.ok(f"Cloned garden -> {dest}")
+        if action == "link" or not getattr(args, "no_link", False):
+            _link_garden(dest)
         return
-
-    if action == "status":
-        with ThreadPoolExecutor(max_workers=min(8, len(fleet))) as pool:
-            rows = list(pool.map(lambda fh: _probe_fleet_host(ctx, fh), fleet))
-
-        if args.json:
-            print(json.dumps({"garden": ctx.garden_repo_name, "hosts": rows}, indent=2, ensure_ascii=False))
-            return
-
-        ui.banner(f"✿ {ctx.brand} · Garden Fleet ✦ {ctx.garden_repo_name} ({len(rows)} host(s))")
-        print(ui.paint("mist", f"  {'HOST':<14} {'ARCH / KERNEL':<28} {'PACKAGES':<22} {'SERVICES':<14} STATUS"))
-        for row in rows:
-            hname = row.get("host", "?")
-            loc_tag = "*" if row.get("local") else " "
-            if not row.get("reachable"):
-                err = row.get("error", "unreachable")
-                print(f"  {ui.paint('sakura', f'{hname + loc_tag:<14}')} {ui.paint('coral', f'✖ offline ({err})')}")
-                continue
-            kern = f"{row['arch']} · {row['kernel']}"
-            if len(kern) > 27:
-                kern = kern[:26] + "…"
-            pkgs = f"@prof {row['profile_count']} · w {row['world_count']}"
-            svcs = f"{row['services_ok']}/{row['services_total']} ready"
-            st = row["status"]
-            if st == "in_full_bloom":
-                st_str = ui.paint("mint", "✦ In full bloom")
-            elif st == "service_failed":
-                st_str = ui.paint("coral", f"✖ {row['services_failed']} failed svc")
-            elif st == "drift":
-                st_str = ui.paint("gold", f"✿ {row['drift_total']} drift")
-            elif st == "weave_pending":
-                st_str = ui.paint("gold", f"✿ {row['missing_packages']} to weave")
-            else:
-                st_str = ui.paint("gold", f"✿ {st}")
-            print(f"  {ui.paint('sakura', f'{hname + loc_tag:<14}')} {ui.paint('mist', f'{kern:<28}')} {pkgs:<22} {svcs:<14} {st_str}")
-        print()
-        if not (ctx.garden_root / "garden.toml").is_file():
-            ui.info(f"Tip: add optional {ctx.rel_display(ctx.garden_root / 'garden.toml')} to map SSH targets & ports cleanly")
+    fnames = [h.strip() for h in args.hosts.split(",") if h.strip()] if getattr(args, "hosts", None) else None
+    if not (fleet := load_fleet_hosts(ctx, fnames)):
+        ui.die(f"no hosts found in {ctx.garden_root} (run '{ctx.prog} init' first)")
+    if action in ("status", "doctor"):
+        is_doc = action == "doctor"
+        rows = _pmap(lambda fh: _probe_fleet_host(ctx, fh, kind="doctor" if is_doc else "card"), fleet, 8)
+        all_ok = all(r.get("reachable") and r.get("ok") for r in rows) if is_doc else True
+        print(json.dumps({"garden": ctx.garden_repo_name, **({"ok": all_ok} if is_doc else {}), "hosts": rows}, indent=2, ensure_ascii=False)) if getattr(args, "json", False) else _print_fleet_table(ctx, rows, is_doc=is_doc)
+        if is_doc and getattr(args, "strict", False) and not all_ok:
+            raise SystemExit(1)
         return
-
-    ui.banner(f"✿ {ctx.brand} · Garden {action.title()} ✦ {len(fleet)} host(s){' [preview]' if args.dry_run else ''}")
-    # Run local non-root mutating action on foreground TTY so sudo password prompts never hang in a pipe
-    local_interactive = [fh for fh in fleet if fh.local and not args.dry_run and os.geteuid() != 0 and sys.stdin.isatty()]
-    pooled = [fh for fh in fleet if fh not in local_interactive]
-
-    failures = 0
-    for fh in local_interactive:
+    dry, failures = bool(getattr(args, "dry_run", False)), 0
+    ui.banner(f"✿ {ctx.brand} · Garden {action.title()} ✦ {len(fleet)} host(s){' [preview]' if dry else ''}")
+    fg = [fh for fh in fleet if fh.local and not dry and os.geteuid() != 0 and sys.stdin.isatty()]
+    for fh in fg:
         ui.heading(f"{fh.name} (local interactive)")
-        _, rc, _ = _run_fleet_action(ctx, fh, action, dry_run=args.dry_run, interactive=True)
-        if rc != 0:
-            failures += 1
-
-    if pooled:
-        with ThreadPoolExecutor(max_workers=min(4, len(pooled))) as pool:
-            results = list(pool.map(lambda fh: _run_fleet_action(ctx, fh, action, dry_run=args.dry_run), pooled))
-        for name, rc, output in results:
-            ui.heading(f"{name} ({'ok' if rc == 0 else f'exit {rc}'})")
-            if rc != 0:
-                failures += 1
-            if output:
-                for line in output.splitlines():
-                    print(f"  {line}")
-
+        failures += int(_run_fleet_action(ctx, fh, action, dry_run=dry, interactive=True)[1] != 0)
+    for name, rc, out in _pmap(lambda fh: _run_fleet_action(ctx, fh, action, dry_run=dry), [fh for fh in fleet if fh not in fg], 4):
+        ui.heading(f"{name} ({'ok' if rc == 0 else f'exit {rc}'})")
+        failures += int(rc != 0)
+        if out:
+            print("\n".join(f"  {l}" for l in out.splitlines()))
     if failures:
         ui.die(f"garden {action} failed on {failures}/{len(fleet)} host(s)")

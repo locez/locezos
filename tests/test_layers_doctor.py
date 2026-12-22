@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,9 @@ from unittest import mock
 from locezos import ai, cli, config, deploy, doctor, fleet, layers, packages, portage, system
 from locezos.context import Context
 
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 from helpers import make_temp_repo
 
 
@@ -198,6 +202,7 @@ class TestKernelAndLayers(unittest.TestCase):
                 dst = etc_root / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(data)
+                dst.chmod(system.desired_mode(src))
                 hashes[rel.as_posix()] = layers._sha256_bytes(data)
             layers.save_etc_manifest(manifest, hashes, sudo=False)
             self.assertEqual(layers.plan_etc(ctx, spec, etc_root=etc_root), [])
@@ -355,9 +360,9 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 mock.patch.object(system, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
                 contextlib.redirect_stdout(buf),
             ):
-                layers.ServicesLayer().reconcile(ctx, spec, dry_run=False)
-            self.assertIn(["systemctl", "disable", "--now", "c.service"], calls)
-            self.assertIn(["systemctl", "enable", "a.service", "b.service"], calls)
+                layers.LAYER_MAP["services"].reconcile(ctx, spec, dry_run=False)
+            self.assertIn(["systemctl", "disable", "--now", "--", "c.service"], calls)
+            self.assertIn(["systemctl", "enable", "--", "a.service", "b.service"], calls)
 
             wbuf = io.StringIO()
             with (
@@ -368,6 +373,53 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             ):
                 packages.run_weave(ctx, spec, scope="profile", dry_run=False)
             self.assertIn("sudo dispatch-conf", wbuf.getvalue())
+
+    def test_bloom_dry_run_diff_garden_clone_link_and_doctor_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False)
+            (garden / "hosts" / "box" / "etc").mkdir(parents=True)
+            (garden / "profiles" / "hosts" / "box").mkdir(parents=True)
+            (garden / "profiles" / "hosts" / "box" / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\nlocezos:mixins/base\n", encoding="utf-8")
+            src = garden / "hosts" / "box" / "etc" / "demo.conf"
+            src.write_text("key=new\n", encoding="utf-8")
+            live = base / "etc" / "demo.conf"
+            live.parent.mkdir(parents=True)
+            live.write_text("key=old\n", encoding="utf-8")
+
+            ctx = Context(fw, garden, etc_manifest_path=base / "managed-etc.json", portage_dst=base / "etc_portage")
+            parser = cli.build_parser()
+            ch = layers.EtcChange("UPDATE", live, src, 0o644, b"key=new\n")
+            buf = io.StringIO()
+            with mock.patch.object(layers, "plan_etc", return_value=[ch]), contextlib.redirect_stdout(buf):
+                layers.cmd_bloom(ctx, parser.parse_args(["--host", "box", "bloom", "etc", "--dry-run", "--diff"]))
+            out = buf.getvalue()
+            self.assertIn("Inline unified diff", out)
+            self.assertIn("-key=old", out)
+            self.assertIn("+key=new", out)
+
+            # garden link & clone bind GARDEN_CONFIG_PATHS[0]
+            link_cfg = base / "cfg" / "garden"
+            cloned = base / "cloned-blooms"
+            with mock.patch.object(config, "GARDEN_CONFIG_PATHS", (link_cfg,)), contextlib.redirect_stdout(io.StringIO()):
+                fleet.cmd_garden(ctx, parser.parse_args(["garden", "link", str(garden)]))
+                self.assertEqual(link_cfg.read_text(encoding="utf-8").strip(), str(garden.resolve()))
+
+                def _fake_clone(cmd, **_kw):
+                    make_temp_repo(Path(cmd[-1]), repo_name="cloned-blooms", with_mixins=False)
+                    return mock.Mock(returncode=0)
+
+                with mock.patch.object(system, "run", side_effect=_fake_clone):
+                    fleet.cmd_garden(ctx, parser.parse_args(["garden", "clone", "https://example.com/cloned.git", str(cloned)]))
+                self.assertEqual(link_cfg.read_text(encoding="utf-8").strip(), str(cloned.resolve()))
+
+            # doctor --strict exits 1 on warn even when fix=None (text & json)
+            warn_only = [doctor.DoctorCheck("git:garden", "warn", "status failed", None)]
+            for extra in ([], ["--json"]):
+                with mock.patch.object(doctor, "run_doctor_checks", return_value=warn_only), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    doctor.cmd_doctor(ctx, parser.parse_args(["--host", "box", "doctor", "--strict", *extra]))
+                self.assertEqual(cm.exception.code, 1)
 
 
 if __name__ == "__main__":
