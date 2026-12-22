@@ -20,7 +20,7 @@ from . import config, hardware, init_host, mixins as mixin_lib, system, ui
 from .context import Context
 
 STEPS = ("Host & Hardware", "Garden & Preset", "System & Identity", "Preview & Cast")
-STEP_MOTIFS = ("共鸣 · Resonance", "花语配方 · Petals", "铭文 · Identity", "星象预览 · Starlight")
+STEP_MOTIFS = ("Resonance", "Petals", "Identity", "Starlight")
 MIRRORS, SHELLS, SUDO_MODES = tuple(config.BINHOST_MIRRORS), ("/usr/bin/fish", "/bin/bash", "/bin/zsh"), ("wheel", "nopasswd", "none")
 USER_NAME_RE, TIMEZONE_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z"), re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\Z")
 LOCALE_RE, KEYMAP_RE, SHELL_RE = re.compile(r"^[A-Za-z0-9_.@-]+\Z"), re.compile(r"^[A-Za-z0-9_.-]+\Z"), re.compile(r"^/[A-Za-z0-9_./+-]+\Z")

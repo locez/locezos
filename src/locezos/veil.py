@@ -1,4 +1,4 @@
-"""Public-repo friendly age-encrypted secrets ("Veil / 面纱") for LocezOS."""
+"""Public-repo friendly age-encrypted secrets ("Veil") for LocezOS."""
 
 from __future__ import annotations
 

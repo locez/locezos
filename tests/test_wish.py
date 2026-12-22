@@ -393,7 +393,7 @@ class TestWishWizardTuiHeadless(unittest.TestCase):
             app = wish.WishWizardApp(win, ctx, d)
             app.draw()
             screen0 = win.text()
-            self.assertIn("LocezOS Wish · Step 1/4", screen0)
+            self.assertIn("LocezOS Wish · Step 1/4 · Resonance", screen0)
             self.assertIn("AuthenticAMD 4T", screen0)
             self.assertFalse(win.lines[win.rows - 1][0][1].endswith("…"))
 
@@ -413,7 +413,7 @@ class TestWishWizardTuiHeadless(unittest.TestCase):
             # Step 1: advance via Tab, select 'workstation' preset, toggle 'zram' petal
             _feed(app, ["\t"])
             self.assertEqual(app.step, 1)
-            self.assertIn("Step 2/4", win.text())
+            self.assertIn("Step 2/4 · Petals", win.text())
             rows1 = app._step_rows()
             ws_idx = next(i for i, r in enumerate(rows1) if r[0] == "preset:workstation")
             zram_idx = next(i for i, r in enumerate(rows1) if r[0] == "mixin:zram")
@@ -445,7 +445,7 @@ class TestWishWizardTuiHeadless(unittest.TestCase):
             _feed(app, ["\t"])
             self.assertEqual(app.step, 3)
             prev_top = win.text()
-            self.assertIn("Step 4/4", prev_top)
+            self.assertIn("Step 4/4 · Starlight", prev_top)
             self.assertIn("[system]", prev_top)
             self.assertIn('kernel = "uki"', prev_top)
             self.assertIn("[users.alice]", prev_top)

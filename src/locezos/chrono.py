@@ -362,7 +362,7 @@ def cmd_rings(ctx: Context, args: argparse.Namespace) -> None:
         rings, cur_id = list_rings(rings_dir), current_ring_id(rings_dir)
         if as_json:
             return _json_print({"current": cur_id, "rings": rings})
-        ui.banner(f"✿ {ctx.brand} · Rings (年轮) ✦ {len(rings)} generation(s)")
+        ui.banner(f"✿ {ctx.brand} · Rings ✦ {len(rings)} generation(s)")
         if not rings:
             return ui.info(f"No rings recorded yet — run '{ctx.prog} awaken' to create Ring #1.")
         for r in rings:
