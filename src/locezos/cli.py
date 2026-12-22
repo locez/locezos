@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
-import os
-import platform
 import socket
 import subprocess
 import sys
@@ -16,77 +14,8 @@ from . import completions, config, deploy, doctor, fleet, hardware, init_host, l
 from .context import Context
 
 
-def collect_card_data(ctx: Context, host: str) -> dict:
-    """Gather structured host health & profile metrics for `card`, `--json`, and `garden status`."""
-    spec = system.resolve_host(ctx, host)
-    mixin_names = [
-        line.split("mixins/", 1)[1]
-        for line in system.read_entries(spec.prof_dir / "parent")
-        if "mixins/" in line
-    ]
-    prof, world, missing = portage.load_profile_and_world(ctx)
-    svc_rows = layers.inspect_services(spec)
-    es_rows = layers.inspect_eselect(spec)
-    ks = layers.inspect_kernel(ctx, spec)
-    p_drift = len(portage.plan_portage(ctx, spec))
-    e_drift = sum(1 for ch in layers.plan_etc(ctx, spec) if ch.action != "KEEP_MODIFIED")
-    s_drift = sum(1 for r in svc_rows if not r.is_ok)
-    es_drift = sum(1 for r in es_rows if not r.is_ok)
-    k_seed = 1 if ks.state == "SEED" else 0
-    total_drift = p_drift + e_drift + s_drift + es_drift + k_seed
-
-    profile_link = ctx.portage_dst / "make.profile"
-    cur_prof = os.readlink(profile_link) if profile_link.is_symlink() else "unset"
-    prof_label = cur_prof.split("profiles/", 1)[-1] if "profiles/" in cur_prof else cur_prof
-    prof_repo = (
-        cur_prof.split("/repos/", 1)[1].split("/profiles/", 1)[0]
-        if "/repos/" in cur_prof and "/profiles/" in cur_prof
-        else ctx.garden_repo_dst.name
-    )
-
-    svc_ok = sum(1 for r in svc_rows if r.is_ok and not r.is_failed)
-    svc_failed = sum(1 for r in svc_rows if r.is_failed)
-
-    if total_drift > 0:
-        status_code = "drift"
-    elif svc_failed:
-        status_code = "service_failed"
-    elif missing:
-        status_code = "weave_pending"
-    elif ks.state == "DIFF":
-        status_code = "kernel_diff"
-    else:
-        status_code = "in_full_bloom"
-
-    return {
-        "host": spec.host,
-        "brand": ctx.brand,
-        "arch": platform.machine(),
-        "kernel": platform.release(),
-        "kernel_state": ks.state,
-        "profile": f"{prof_repo}:{prof_label}",
-        "profile_count": len(prof) if prof is not None else None,
-        "world_count": len(world),
-        "missing_packages": len(missing),
-        "services_ok": svc_ok,
-        "services_total": len(svc_rows),
-        "services_failed": svc_failed,
-        "eselect": {r.module: r.current for r in es_rows},
-        "mixins": mixin_names,
-        "drift": {
-            "portage": p_drift,
-            "etc": e_drift,
-            "services": s_drift,
-            "eselect": es_drift,
-            "kernel_seed": k_seed,
-        },
-        "drift_total": total_drift,
-        "status": status_code,
-    }
-
-
 def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
-    data = collect_card_data(ctx, args.host)
+    data = layers.collect_card_data(ctx, args.host)
     if getattr(args, "json", False):
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return
@@ -183,8 +112,7 @@ def cmd_diff(ctx: Context, args: argparse.Namespace) -> None:
                     if src.is_file():
                         ui.show_unified_diff(ctx, src, ctx.portage_dst / d / src.relative_to(src_dir))
     if args.scope in ("all", "etc"):
-        etc_map = system.collect_etc_map(spec)
-        tmpl_vars = system.build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
+        etc_map, tmpl_vars = system.render_etc_map(ctx, spec)
         for rel, src in etc_map.items():
             dst = Path("/etc") / rel
             if src.suffix == ".tmpl":
@@ -199,6 +127,11 @@ def cmd_diff(ctx: Context, args: argparse.Namespace) -> None:
                     )
             else:
                 ui.show_unified_diff(ctx, src, dst)
+        for ch in layers.plan_etc(ctx, spec):
+            if ch.action == "PRUNE":
+                ui.warn(f"[PRUNE] {ch.dst} (orphaned managed file — run '{ctx.prog} bloom etc' to remove)")
+            elif ch.action == "KEEP_MODIFIED":
+                ui.warn(f"[KEEP]  {ch.dst} (removed from config, modified on disk — kept untouched)")
     if args.scope in ("all", "kernel"):
         repo_cfg = layers.kernel_config_path(spec)
         ks = layers.inspect_kernel(ctx, spec)
@@ -281,13 +214,21 @@ def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
             print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))
 
 
-def build_parser() -> argparse.ArgumentParser:
+def cmd_update(ctx: Context, args: argparse.Namespace) -> None:
+    fleet.run_update(ctx, args)
+    if not args.dry_run:
+        cmd_card(ctx, argparse.Namespace(host=args.host, json=False))
+
+
+def build_parser(*, prog: str | None = None, brand: str | None = None) -> argparse.ArgumentParser:
+    resolved_prog = prog or config.PROG
+    resolved_brand = brand or (config.BRAND if prog is None else ("LocezOS" if resolved_prog == "locezos" else resolved_prog))
     desc = (
         "✿ LocezOS — Declarative multi-host Gentoo system manager ✦"
-        if config.PROG == "locezos"
-        else f"✿ {config.BRAND} — Declarative Gentoo system manager (powered by LocezOS) ✦"
+        if resolved_prog == "locezos"
+        else f"✿ {resolved_brand} — Declarative Gentoo system manager (powered by LocezOS) ✦"
     )
-    p = argparse.ArgumentParser(prog=config.PROG, description=desc)
+    p = argparse.ArgumentParser(prog=resolved_prog, description=desc)
     p.add_argument(
         "-H", "--host",
         default=socket.gethostname(),
@@ -335,7 +276,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd = sub.add_parser("update", help="✦ Git-pull LocezOS & garden repos, then bloom configs")
     p_upd.add_argument("--no-bloom", action="store_true", help="Only pull git repositories without running bloom")
     p_upd.add_argument("-n", "--dry-run", action="store_true", help="Preview available git updates and bloom changes")
-    p_upd.set_defaults(func=fleet.cmd_update)
+    p_upd.set_defaults(func=cmd_update)
 
     p_gar = sub.add_parser("garden", help="✿ Parallel multi-host fleet orchestration across your garden")
     p_gar.add_argument("garden_action", nargs="?", choices=("status", "bloom", "update"), default="status")
@@ -359,7 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.set_defaults(func=packages.cmd_crossdev)
 
     p_seed = sub.add_parser("seed", help="✦ Seed a standalone personal garden repository (with custom mixins support)")
-    p_seed.add_argument("path", nargs="?", help=f"Directory for the new garden repo (default: ~/{config.PROG}-blooms)")
+    p_seed.add_argument("path", nargs="?", help=f"Directory for the new garden repo (default: ~/{resolved_prog}-blooms)")
     p_seed.add_argument("--name", help="Portage repo name for this garden (default: directory name)")
     p_seed.add_argument("--no-link", action="store_true", help="Do not bind as the default garden in ~/.config/locezos/garden")
     p_seed.add_argument("--force", action="store_true", help="Overwrite scaffold files if a garden already exists at path")
@@ -480,7 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("shell", nargs="?", choices=("fish",), default="fish", help="Target shell (default: fish)")
     p_comp.add_argument("--name", help="Command name to bind completions to (default: current command name)")
     p_comp.add_argument("--write", action="store_true", help="Write generated file into hosts/common/etc/fish/completions/")
-    p_comp.set_defaults(func=completions.cmd_completions)
+    p_comp.set_defaults(func=lambda ctx, args: completions.cmd_completions(ctx, args, p))
 
     sub.add_parser("check", help="Run emerge pretend @world and eix-test-obsolete").set_defaults(func=packages.cmd_check)
     return p

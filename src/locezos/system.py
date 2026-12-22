@@ -39,6 +39,42 @@ def load_script(name: str) -> str:
     return (config.SCRIPTS_DIR / name).read_text(encoding="utf-8")
 
 
+def load_toml(path: Path) -> dict:
+    """Load a UTF-8 TOML file if it exists, otherwise return an empty dict."""
+    if not path.is_file():
+        return {}
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def scan_cfg_protect(root: Path, *, limit: int | None = None) -> list[Path]:
+    """Safely scan a directory tree for Portage `._cfg0000_*` files (returns sorted relative Paths)."""
+    found: list[Path] = []
+    if not root.is_dir():
+        return found
+    for dirpath, _dirnames, filenames in os.walk(root, onerror=lambda _err: None):
+        for fn in filenames:
+            if config.CFG_PROTECT_RE.match(fn):
+                found.append(Path(dirpath, fn).relative_to(root))
+                if limit is not None and len(found) >= limit:
+                    return sorted(found)
+    return sorted(found)
+
+
+def active_mixin_names(spec: HostSpec) -> list[str]:
+    """Return ordered active mixin names declared directly in a host's `parent` file."""
+    return [
+        line.split("mixins/", 1)[1]
+        for line in read_entries(spec.prof_dir / "parent")
+        if "mixins/" in line
+    ]
+
+
+def etc_rel_path(base: Path, src: Path) -> Path:
+    """Return target relative /etc path for `src` under `base`, stripping any `.tmpl` suffix."""
+    rel = src.relative_to(base)
+    return rel.with_suffix("") if rel.suffix == ".tmpl" else rel
+
+
 def read_entries(path: Path) -> list[str]:
     if not path.is_file():
         return []
@@ -127,19 +163,13 @@ def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
             continue
         for src in sorted(base.rglob("*")):
             if src.is_file():
-                rel = src.relative_to(base)
-                if rel.suffix == ".tmpl":
-                    rel = rel.with_suffix("")
-                result[rel] = src
+                result[etc_rel_path(base, src)] = src
     return dict(sorted(result.items()))
 
 
 def load_host_config(spec: HostSpec) -> dict:
     """Load optional declarative `hosts/<host>/host.toml` (returns {} if absent)."""
-    cfg_path = spec.host_dir / "host.toml"
-    if not cfg_path.is_file():
-        return {}
-    return tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    return load_toml(spec.host_dir / "host.toml")
 
 
 def build_etc_template_vars(ctx: Context, spec: HostSpec) -> dict[str, str]:
@@ -164,12 +194,9 @@ def build_etc_template_vars(ctx: Context, spec: HostSpec) -> dict[str, str]:
     # Merge cross-module network declarations from active mixins' mixins.toml
     manifests: dict[str, dict] = {}
     for root in ([ctx.framework_root, ctx.garden_root] if ctx.is_split_garden else [ctx.framework_root]):
-        mp = root / "profiles" / "mixins.toml"
-        if mp.is_file():
-            data = tomllib.loads(mp.read_text(encoding="utf-8"))
-            for k, v in data.items():
-                if isinstance(v, dict):
-                    manifests[k] = {**manifests.get(k, {}), **v}
+        for k, v in load_toml(root / "profiles" / "mixins.toml").items():
+            if isinstance(v, dict):
+                manifests[k] = {**manifests.get(k, {}), **v}
 
     for mdir in spec.active_mixins:
         meta = manifests.get(mdir.name, {})
@@ -199,6 +226,13 @@ def build_etc_template_vars(ctx: Context, spec: HostSpec) -> dict[str, str]:
         "fwd_policy": fwd_policy,
         "fwd_note": "  # allow container/bridge forwarding" if fwd_policy == "accept" else "",
     }
+
+
+def render_etc_map(ctx: Context, spec: HostSpec) -> tuple[dict[Path, Path], dict[str, str] | None]:
+    """Return (etc_map, template_vars_or_None) so callers compute template variables at most once."""
+    etc_map = collect_etc_map(spec)
+    tmpl_vars = build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
+    return etc_map, tmpl_vars
 
 
 def read_etc_content(ctx: Context, spec: HostSpec, src: Path, tmpl_vars: dict[str, str] | None = None) -> bytes:

@@ -3,14 +3,31 @@
 from __future__ import annotations
 
 import argparse
+import configparser
 import os
-import re
 import shutil
 import socket
 from pathlib import Path
 
 from . import config, hardware, mixins as mixin_lib, system, ui
 from .context import Context
+
+
+def _common_gentoo_sync_uri(ctx: Context) -> str | None:
+    """Read default gentoo sync-uri declared in common repos.conf (highest priority wins)."""
+    for common in reversed(ctx.common_dirs):
+        conf = common / "repos.conf" / "gentoo.conf"
+        if not conf.is_file():
+            continue
+        cp = configparser.ConfigParser(interpolation=None)
+        try:
+            cp.read(conf, encoding="utf-8")
+            uri = cp.get("gentoo", "sync-uri", fallback="").strip()
+            if uri:
+                return uri
+        except configparser.Error:
+            continue
+    return None
 
 
 def render_motd(ctx: Context, host: str, arch_label: str, preset: str) -> str:
@@ -37,7 +54,7 @@ def cmd_seed(ctx: Context, args: argparse.Namespace) -> None:
         ui.die("cannot seed a garden repository inside the upstream LocezOS repository itself")
 
     repo_name = args.name or dest.name
-    if repo_name in ("gentoo", ctx.repo_dst.name) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", repo_name):
+    if repo_name in ("gentoo", ctx.repo_dst.name) or not config.REPO_NAME_RE.match(repo_name):
         ui.die(f"invalid garden repo name '{repo_name}' (must be alphanumeric/dash/underscore and not 'gentoo' or '{ctx.repo_dst.name}')")
 
     if (dest / "profiles" / "repo_name").exists() and not args.force:
@@ -90,7 +107,7 @@ def cmd_seed(ctx: Context, args: argparse.Namespace) -> None:
 
 def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     name = args.name or args.host
-    if name == "common" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+    if name == "common" or not config.HOST_NAME_RE.match(name):
         ui.die(f"invalid host name '{name}'")
 
     host_dir = ctx.garden_root / "hosts" / name
@@ -236,7 +253,7 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
 
     repos_dir = host_dir / "repos.conf"
     gentoo_repo_conf = repos_dir / "gentoo.conf"
-    if args.binhost != "ustc":
+    if git_sync_uri != _common_gentoo_sync_uri(ctx):
         repos_dir.mkdir(parents=True, exist_ok=True)
         gentoo_repo_conf.write_text(
             system.render_template("host/gentoo.conf.tmpl", git_sync_uri=git_sync_uri),
@@ -252,8 +269,13 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     kw_dir.mkdir(parents=True, exist_ok=True)
     use_dir.mkdir(parents=True, exist_ok=True)
     ov_kw = kw_dir / "00-overlays"
-    if "locez" in required_overlays:
-        ov_kw.write_text(system.render_template("host/overlays.keywords.tmpl", arch=arch), encoding="utf-8")
+    distro_ovs = [ov for ov in required_overlays if ov in config.DISTRO_OVERLAYS]
+    if distro_ovs:
+        blocks = [
+            system.render_template("host/overlays.keywords.tmpl", overlay=ov, arch=arch).rstrip("\n")
+            for ov in distro_ovs
+        ]
+        ov_kw.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
     elif ov_kw.is_file():
         ov_kw.unlink()
     (kw_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")

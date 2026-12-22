@@ -9,7 +9,7 @@ import json
 import shlex
 import shutil
 import socket
-import tomllib
+import sys
 from pathlib import Path
 
 from . import deploy, layers, system, ui
@@ -32,7 +32,7 @@ def load_fleet_hosts(ctx: Context, filter_names: list[str] | None = None) -> lis
     configured: dict[str, FleetHost] = {}
 
     if toml_path.is_file():
-        data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        data = system.load_toml(toml_path)
         hosts_tbl = data.get("hosts", {})
         if isinstance(hosts_tbl, dict):
             for name, cfg in hosts_tbl.items():
@@ -108,9 +108,7 @@ def _pull_git_repo(label: str, repo_dir: Path, *, dry_run: bool) -> bool:
     return False
 
 
-def cmd_update(ctx: Context, args: argparse.Namespace) -> None:
-    from . import cli
-
+def run_update(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
     ui.banner(f"✿ {ctx.brand} · Update ✦ host: {spec.host}{' [preview]' if args.dry_run else ''}")
 
@@ -124,25 +122,23 @@ def cmd_update(ctx: Context, args: argparse.Namespace) -> None:
         for layer in layers.LAYERS:
             layer.reconcile(ctx, spec, dry_run=args.dry_run, explicit=False)
 
-    if not args.dry_run:
-        cli.cmd_card(ctx, argparse.Namespace(host=args.host, json=False))
-
 
 def _probe_fleet_host(ctx: Context, fh: FleetHost) -> dict:
-    from . import cli
-
     if fh.local:
         try:
-            return {"reachable": True, "local": True, **cli.collect_card_data(ctx, fh.name)}
-        except SystemExit:
-            return {"host": fh.name, "reachable": False, "local": True, "error": "host config not found"}
+            return {"reachable": True, "local": True, **layers.collect_card_data(ctx, fh.name)}
+        except (SystemExit, Exception) as exc:
+            return {"host": fh.name, "reachable": False, "local": True, "error": str(exc) or "host config not found"}
 
     remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} card --json')}"
-    cp = system.run(
-        ["ssh", *deploy.ssh_opts(fh.port), fh.ssh or fh.name, remote_cmd],
-        check=False,
-        capture=True,
-    )
+    try:
+        cp = system.run(
+            ["ssh", *deploy.ssh_opts(fh.port), fh.ssh or fh.name, remote_cmd],
+            check=False,
+            capture=True,
+        )
+    except Exception as exc:
+        return {"host": fh.name, "reachable": False, "local": False, "error": str(exc)}
     if cp.returncode != 0:
         err = (cp.stderr or cp.stdout).strip().splitlines()[:1]
         return {"host": fh.name, "reachable": False, "local": False, "error": err[0] if err else f"ssh exit {cp.returncode}"}
@@ -155,19 +151,27 @@ def _probe_fleet_host(ctx: Context, fh: FleetHost) -> dict:
 
 def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool) -> tuple[str, int, str]:
     extra = " --dry-run" if dry_run else ""
-    if fh.local:
-        cli_bin = str(ctx.framework_root / "bin" / "locezos")
-        argv = [cli_bin, "--garden", str(ctx.garden_root), "--host", fh.name, subcmd, *(["--dry-run"] if dry_run else [])]
-        cp = system.run(argv, check=False, capture=True)
-        return fh.name, cp.returncode, (cp.stdout + cp.stderr).strip()
+    try:
+        if fh.local:
+            argv = [
+                sys.executable, "-m", "locezos",
+                "--garden", str(ctx.garden_root),
+                "--host", fh.name,
+                subcmd,
+                *(["--dry-run"] if dry_run else []),
+            ]
+            cp = system.run(argv, check=False, capture=True)
+            return fh.name, cp.returncode, (cp.stdout + cp.stderr).strip()
 
-    remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} {subcmd}{extra}')}"
-    cp = system.run(
-        ["ssh", *deploy.ssh_opts(fh.port), fh.ssh or fh.name, remote_cmd],
-        check=False,
-        capture=True,
-    )
-    return fh.name, cp.returncode, (cp.stdout + cp.stderr).strip()
+        remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} {subcmd}{extra}')}"
+        cp = system.run(
+            ["ssh", *deploy.ssh_opts(fh.port), fh.ssh or fh.name, remote_cmd],
+            check=False,
+            capture=True,
+        )
+        return fh.name, cp.returncode, (cp.stdout + cp.stderr).strip()
+    except Exception as exc:
+        return fh.name, 1, str(exc)
 
 
 def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:

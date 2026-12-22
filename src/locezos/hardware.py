@@ -7,7 +7,6 @@ from dataclasses import asdict, dataclass
 import json
 import os
 from pathlib import Path
-import tomllib
 
 from . import system, ui
 from .context import Context
@@ -258,16 +257,11 @@ class HardwareTuning:
 def load_hardware_rules(ctx: Context) -> dict[str, dict]:
     """Load upstream profiles/hardware.toml merged with optional garden override."""
     merged: dict[str, dict] = {}
-    roots = [ctx.framework_root]
-    if ctx.is_split_garden:
-        roots.append(ctx.garden_root)
+    roots = [ctx.framework_root, ctx.garden_root] if ctx.is_split_garden else [ctx.framework_root]
     for root in roots:
-        path = root / "profiles" / "hardware.toml"
-        if path.is_file():
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-            for name, cfg in data.items():
-                if isinstance(cfg, dict):
-                    merged[name] = cfg
+        for name, cfg in system.load_toml(root / "profiles" / "hardware.toml").items():
+            if isinstance(cfg, dict):
+                merged[name] = cfg
     return merged
 
 

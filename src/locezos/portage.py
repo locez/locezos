@@ -234,21 +234,35 @@ def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool) -> bool:
     return True
 
 
-def load_profile_and_world(ctx: Context) -> tuple[set[str] | None, set[str], list[str]]:
-    world = set(system.read_entries(ctx.world_file)) if ctx.world_file.is_file() else set()
+def _portage_set_query(set_name: str):
+    """Load Portage Python API once and return (set_atoms, vardb) or None if unavailable."""
     try:
-        import portage
+        import portage as portage_api
         from portage._sets import load_default_config
 
-        settings = portage.config()
-        trees = portage.create_trees()
-        atoms = load_default_config(settings, trees["/"]).getSetAtoms("profile")
-        vardb = trees["/"]["vartree"].dbapi
-        prof = {str(a) for a in atoms}
-        missing = sorted(str(a) for a in atoms if not vardb.match(a))
-        return prof, world, missing
+        settings = portage_api.config()
+        trees = portage_api.create_trees()
+        atoms = load_default_config(settings, trees["/"]).getSetAtoms(set_name)
+        return atoms, trees["/"]["vartree"].dbapi
     except Exception:
+        return None
+
+
+def preserved_rebuild_atoms() -> list[str]:
+    """Return @preserved-rebuild package atoms via Portage API (fast, no emerge fork)."""
+    res = _portage_set_query("preserved-rebuild")
+    return sorted(str(a) for a in res[0]) if res is not None else []
+
+
+def load_profile_and_world(ctx: Context) -> tuple[set[str] | None, set[str], list[str]]:
+    world = set(system.read_entries(ctx.world_file)) if ctx.world_file.is_file() else set()
+    res = _portage_set_query("profile")
+    if res is None:
         return None, world, []
+    atoms, vardb = res
+    prof = {str(a) for a in atoms}
+    missing = sorted(str(a) for a in atoms if not vardb.match(a))
+    return prof, world, missing
 
 
 def autounmask_drift(ctx: Context, spec: HostSpec) -> list[str]:

@@ -193,6 +193,38 @@ function __locezos_garden_repo_name
     end
 end
 
+function __locezos_complete_eix_cat_pkg
+    set -l cat $argv[1]
+    set -l pkg $argv[2]
+    if type -q eix; and test -r /var/cache/eix/portage.eix
+        if test -n "$pkg"
+            set -l re (string escape --style=regex -- "$pkg")
+            EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" -- "^$re" 2>/dev/null
+        else
+            EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" 2>/dev/null
+        end
+    else
+        set -l matches /var/db/repos/*/"$cat"/"$pkg"*/
+        if set -q matches[1]
+            for p in (path basename $matches | sort -u)
+                printf '%s/%s\tPackage\n' "$cat" "$p"
+            end
+        end
+    end
+end
+
+function __locezos_complete_categories_and_short_pkgs
+    set -l tok $argv[1]
+    set -l cat_files /var/db/repos/*/profiles/categories
+    if set -q cat_files[1]
+        cat $cat_files 2>/dev/null | string match -v -r '^\s*(#|$)' | sort -u | string replace -r '$' "/\tCategory"
+    end
+    if test (string length -- "$tok") -ge 2; and type -q eix; and test -r /var/cache/eix/portage.eix
+        set -l re (string escape --style=regex -- "$tok")
+        EIX_LIMIT=80 eix --pure-packages --format '<category>/<name>\t<description>\n' -- "^$re" 2>/dev/null
+    end
+end
+
 function __locezos_mix_add
     set -l tok (commandline -ct)
     set -l used (__locezos_mix_subargs add)
@@ -224,21 +256,7 @@ function __locezos_mix_add
         set -l parts (string split -m 1 '/' -- "$tok")
         set -l cat $parts[1]
         set -l pkg $parts[2]
-        if type -q eix; and test -r /var/cache/eix/portage.eix
-            if test -n "$pkg"
-                set -l re (string escape --style=regex -- "$pkg")
-                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" -- "^$re" 2>/dev/null
-            else
-                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" 2>/dev/null
-            end
-        else
-            set -l matches /var/db/repos/*/"$cat"/"$pkg"*/
-            if set -q matches[1]
-                for p in (path basename $matches | sort -u)
-                    printf '%s/%s\tPackage\n' "$cat" "$p"
-                end
-            end
-        end
+        __locezos_complete_eix_cat_pkg "$cat" "$pkg"
         # Also suggest ::overlay atoms for non-gentoo synced repos (instant <2ms)
         set -l repo_dirs /var/db/repos/*/
         if set -q repo_dirs[1]
@@ -258,23 +276,14 @@ function __locezos_mix_add
         return
     end
 
-    # 3) No '/' yet: show unadded mixins first (-k keeps priority), then categories, then fast eix short-name lookup
+    # 3) No '/' yet: show unadded mixins first (-k keeps priority), then categories & fast eix short-name lookup
     set -l active (__locezos_host_active_mixins)
     for m in (__locezos_mixins)
         if not contains -- "$m" $active; and not contains -- "$m" $used
             printf '%s\tMixin\n' "$m"
         end
     end
-
-    set -l cat_files /var/db/repos/*/profiles/categories
-    if set -q cat_files[1]
-        cat $cat_files 2>/dev/null | string match -v -r '^\s*(#|$)' | sort -u | string replace -r '$' "/\tCategory"
-    end
-
-    if test (string length -- "$tok") -ge 2; and type -q eix; and test -r /var/cache/eix/portage.eix
-        set -l re (string escape --style=regex -- "$tok")
-        EIX_LIMIT=80 eix --pure-packages --format '<category>/<name>\t<description>\n' -- "^$re" 2>/dev/null
-    end
+    __locezos_complete_categories_and_short_pkgs "$tok"
 end
 
 function __locezos_mix_rm
@@ -369,26 +378,10 @@ function __locezos_mix_use
     set -l tok (commandline -ct)
     if string match -q -- '*/*' "$tok"
         set -l parts (string split -m 1 '/' -- "$tok")
-        set -l cat $parts[1]
-        set -l pkg $parts[2]
-        if type -q eix; and test -r /var/cache/eix/portage.eix
-            if test -n "$pkg"
-                set -l re (string escape --style=regex -- "$pkg")
-                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" -- "^$re" 2>/dev/null
-            else
-                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" 2>/dev/null
-            end
-        end
+        __locezos_complete_eix_cat_pkg "$parts[1]" "$parts[2]"
         return
     end
-    set -l cat_files /var/db/repos/*/profiles/categories
-    if set -q cat_files[1]
-        cat $cat_files 2>/dev/null | string match -v -r '^\s*(#|$)' | sort -u | string replace -r '$' "/\tCategory"
-    end
-    if test (string length -- "$tok") -ge 2; and type -q eix; and test -r /var/cache/eix/portage.eix
-        set -l re (string escape --style=regex -- "$tok")
-        EIX_LIMIT=80 eix --pure-packages --format '<category>/<name>\t<description>\n' -- "^$re" 2>/dev/null
-    end
+    __locezos_complete_categories_and_short_pkgs "$tok"
 end
 
 function __locezos_mix_service

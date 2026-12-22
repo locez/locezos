@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -36,6 +37,15 @@ PORTAGE_DIRS = (
     "env",
 )
 PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
+DISTRO_OVERLAYS = ("locez",)
+
+HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+ATOM_RE = re.compile(
+    r"^-?(?:[<>=~]+)?[A-Za-z0-9_+-]+/[A-Za-z0-9_+.-]+(?::[A-Za-z0-9_.+-]+)?(?:::[A-Za-z0-9_-]+)?$"
+)
+USE_FLAG_RE = re.compile(r"^-?[A-Za-z0-9][A-Za-z0-9_@+.-]*$")
+CFG_PROTECT_RE = re.compile(r"^\._cfg\d{4}_")
 
 INIT_PRESETS: dict[str, tuple[str, ...]] = {
     "server": ("binpkg", "base", "tools", "hardening", "tsshd"),

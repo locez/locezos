@@ -6,7 +6,9 @@ from dataclasses import dataclass
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
+import platform
 import shutil
 import tempfile
 from typing import Protocol
@@ -178,8 +180,7 @@ def save_etc_manifest(path: Path, files: dict[str, str], *, sudo: bool = True) -
 
 def plan_etc(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc")) -> list[EtcChange]:
     diffs: list[EtcChange] = []
-    etc_map = system.collect_etc_map(spec)
-    tmpl_vars = system.build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
+    etc_map, tmpl_vars = system.render_etc_map(ctx, spec)
 
     for rel, src in etc_map.items():
         dst = etc_root / rel
@@ -373,9 +374,73 @@ class PortageLayer:
         return portage.apply_portage(ctx, spec, dry_run=dry_run)
 
 
+def collect_card_data(ctx: Context, host: str) -> dict:
+    """Gather structured host health & profile metrics for `card`, `--json`, and `garden status`."""
+    spec = system.resolve_host(ctx, host)
+    mixin_names = system.active_mixin_names(spec)
+    prof, world, missing = portage.load_profile_and_world(ctx)
+    svc_rows = inspect_services(spec)
+    es_rows = inspect_eselect(spec)
+    ks = inspect_kernel(ctx, spec)
+    p_drift = len(portage.plan_portage(ctx, spec))
+    e_drift = sum(1 for ch in plan_etc(ctx, spec) if ch.action != "KEEP_MODIFIED")
+    s_drift = sum(1 for r in svc_rows if not r.is_ok)
+    es_drift = sum(1 for r in es_rows if not r.is_ok)
+    k_seed = 1 if ks.state == "SEED" else 0
+    total_drift = p_drift + e_drift + s_drift + es_drift + k_seed
+
+    profile_link = ctx.portage_dst / "make.profile"
+    cur_prof = os.readlink(profile_link) if profile_link.is_symlink() else "unset"
+    prof_label = cur_prof.split("profiles/", 1)[-1] if "profiles/" in cur_prof else cur_prof
+    prof_repo = (
+        cur_prof.split("/repos/", 1)[1].split("/profiles/", 1)[0]
+        if "/repos/" in cur_prof and "/profiles/" in cur_prof
+        else ctx.garden_repo_dst.name
+    )
+
+    svc_ok = sum(1 for r in svc_rows if r.is_ok and not r.is_failed)
+    svc_failed = sum(1 for r in svc_rows if r.is_failed)
+
+    if total_drift > 0:
+        status_code = "drift"
+    elif svc_failed:
+        status_code = "service_failed"
+    elif missing:
+        status_code = "weave_pending"
+    elif ks.state == "DIFF":
+        status_code = "kernel_diff"
+    else:
+        status_code = "in_full_bloom"
+
+    return {
+        "host": spec.host,
+        "brand": ctx.brand,
+        "arch": platform.machine(),
+        "kernel": platform.release(),
+        "kernel_state": ks.state,
+        "profile": f"{prof_repo}:{prof_label}",
+        "profile_count": len(prof) if prof is not None else None,
+        "world_count": len(world),
+        "missing_packages": len(missing),
+        "services_ok": svc_ok,
+        "services_total": len(svc_rows),
+        "services_failed": svc_failed,
+        "eselect": {r.module: r.current for r in es_rows},
+        "mixins": mixin_names,
+        "drift": {
+            "portage": p_drift,
+            "etc": e_drift,
+            "services": s_drift,
+            "eselect": es_drift,
+            "kernel_seed": k_seed,
+        },
+        "drift_total": total_drift,
+        "status": status_code,
+    }
+
+
 def _snapshot_etc_hashes(ctx: Context, spec: HostSpec) -> dict[str, str]:
-    etc_map = system.collect_etc_map(spec)
-    tmpl_vars = system.build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
+    etc_map, tmpl_vars = system.render_etc_map(ctx, spec)
     return {
         rel.as_posix(): _sha256_bytes(system.read_etc_content(ctx, spec, src, tmpl_vars))
         for rel, src in etc_map.items()

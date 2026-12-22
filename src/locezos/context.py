@@ -23,15 +23,27 @@ class Context:
     etc_manifest_path: Path = Path("/var/lib/locezos/managed-etc.json")
 
     @classmethod
-    def from_cli(cls, garden_arg: str | Path | None = None) -> Context:
+    def from_cli(
+        cls,
+        garden_arg: str | Path | None = None,
+        *,
+        prog: str | None = None,
+        brand: str | None = None,
+    ) -> Context:
         fw = config.REPO_ROOT.resolve()
         garden = config.resolve_garden_root(garden_arg, framework_root=fw)
+        resolved_prog = prog or config.PROG
+        resolved_brand = brand or ("LocezOS" if resolved_prog == "locezos" else resolved_prog)
         return cls(
             framework_root=fw,
             garden_root=garden,
-            prog=config.PROG,
-            brand=config.BRAND,
+            prog=resolved_prog,
+            brand=resolved_brand,
         )
+
+    @property
+    def reserved_repos(self) -> frozenset[str]:
+        return frozenset({"DEFAULT", "gentoo", self.repo_dst.name, self.garden_repo_name})
 
     @property
     def is_split_garden(self) -> bool:

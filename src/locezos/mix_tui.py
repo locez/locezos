@@ -5,12 +5,10 @@ from __future__ import annotations
 import curses
 import locale
 import os
-from pathlib import Path
 import re
 import unicodedata
-import xml.etree.ElementTree as ET
 
-from . import layers, mix, mix_ui, mixins as mixin_lib, packages, portage, system, ui
+from . import layers, mix_ops, mixins as mixin_lib, packages, portage, system, ui
 from .context import Context, HostSpec
 from .draft import HostDraft
 
@@ -52,28 +50,6 @@ def _pad(text: str, cols: int) -> str:
 # Full-screen curses Mix Studio
 # ---------------------------------------------------------------------------
 
-def _load_overlay_registry() -> list[tuple[str, str, str, str]]:
-    """Return [(name, desc, sync_type, sync_uri)] from cached Gentoo repositories.xml."""
-    cache = mix._overlay_cache_path()
-    if not cache.is_file():
-        return []
-    try:
-        root = ET.fromstring(cache.read_text(encoding="utf-8", errors="replace"))
-    except ET.ParseError:
-        return []
-    rows: list[tuple[str, str, str, str]] = []
-    for repo in root.findall("repo"):
-        name = (repo.findtext("name") or "").strip()
-        desc = (repo.findtext("description") or "").strip().replace("\n", " ")
-        sources = [(s.attrib.get("type", "").strip(), (s.text or "").strip()) for s in repo.findall("source")]
-        chosen = next(((t, u) for pref in ("git", "mercurial", "rsync", "svn") for t, u in sources if t == pref and u), None)
-        if not chosen:
-            chosen = next(((t, u) for t, u in sources if t and u), None)
-        if name and chosen:
-            rows.append((name, desc, chosen[0], chosen[1]))
-    return sorted(rows)
-
-
 class MixStudioApp:
     def __init__(self, ctx: Context, spec: HostSpec, *, start_section: str | None = None) -> None:
         self.ctx = ctx
@@ -85,12 +61,12 @@ class MixStudioApp:
             if self.draft.host_arch in info.arches
         }
         self.mixin_details = {
-            name: mix_ui.collect_mixin_details(ctx, info)
+            name: mix_ops.collect_mixin_details(ctx, info)
             for name, info in self.available_mixins.items()
         }
-        self.installed_units = mix_ui._list_installed_system_units()
+        self.installed_units = mix_ops.list_installed_system_units()
         self.orig_eff_services = set(self.draft.effective_services())
-        self.registry_overlays = _load_overlay_registry()
+        self.registry_overlays = mix_ops.load_overlay_registry()
         self.registry_map = {r[0]: r for r in self.registry_overlays}
 
         self.tab = 0
@@ -591,7 +567,7 @@ class MixStudioApp:
 
         while True:
             if len(query) >= 2 and query != last_q:
-                results = mix_ui.search_packages(self.ctx, query.split("::", 1)[0], limit=60)
+                results = mix_ops.search_packages(self.ctx, query.split("::", 1)[0], limit=60)
                 sel = 0
                 last_q = query
                 msg = f"{len(results)} match(es) — ↑↓ select · Enter add · Tab add ::overlay · Esc close"
@@ -729,6 +705,97 @@ class MixStudioApp:
         _, msg = self.draft.set_use_flags(atom, val)
         self.status_msg = msg
 
+    def _switch_tab(self, tab_idx: int) -> None:
+        self.tab = tab_idx % len(TABS)
+        self.drill_mixin = None
+        self.filter_text = ""
+        self.cursor = 0
+        self.scroll = 0
+
+    def _handle_key_mixins(self, stdscr, ch: object, sel_id: str | None) -> None:
+        if self.drill_mixin:
+            if ch == " " and sel_id:
+                self.status_msg = self.draft.toggle_mixin_package(self.drill_mixin, sel_id)
+            elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
+                self._edit_use_flow(stdscr, sel_id)
+            elif ch in ("t", "T"):
+                self.status_msg = self.draft.toggle_mixin(self.drill_mixin)
+            return
+        if ch == " " and sel_id:
+            self.status_msg = self.draft.toggle_mixin(sel_id)
+        elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
+            if not self.mixin_details[sel_id]["packages"]:
+                self.status_msg = f"'{sel_id}' has no packages (USE/services/etc only) — press Space to toggle"
+            else:
+                self.saved_mixin_cursor = self.cursor
+                self.saved_mixin_scroll = self.scroll
+                self.drill_mixin = sel_id
+                self.filter_text = ""
+                self.cursor = 0
+                self.scroll = 0
+                self.status_msg = f"Customizing '{sel_id}' — Space to pick/exclude, Enter to edit USE"
+
+    def _handle_key_packages(self, stdscr, ch: object, sel_id: str | None) -> None:
+        if ch in ("a", "A"):
+            self._search_and_add_package_modal(stdscr)
+        elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
+            self._edit_use_flow(stdscr, sel_id.split(":", 1)[1])
+        elif ch in (" ", "d", "D") and sel_id:
+            sign, atom = sel_id.split(":", 1)
+            if sign == "+":
+                if atom in self.draft.added:
+                    self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=False)
+                else:
+                    self.draft.added.add(atom)
+                    self.status_msg = f"Kept host package '{atom}' (draft)"
+            else:
+                if atom in self.draft.excluded:
+                    self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=True)
+                else:
+                    self.draft.excluded.add(atom)
+                    self.status_msg = f"Re-excluded '-{atom}' (draft)"
+
+    def _handle_key_use(self, stdscr, ch: object, sel_id: str | None) -> None:
+        if ch in ("a", "A"):
+            atom = self._prompt_text(stdscr, "Add package.use rule", "Package atom (e.g. media-video/mpv):")
+            if atom:
+                self._edit_use_flow(stdscr, atom)
+        elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
+            self._edit_use_flow(stdscr, sel_id)
+        elif ch in (" ", "d", "D") and sel_id:
+            if sel_id in self.draft.use_rules:
+                self.status_msg = self.draft.remove_use_rule(sel_id)
+            elif sel_id in self.draft.orig_use:
+                self.draft.use_rules[sel_id] = list(self.draft.orig_use[sel_id])
+                self.status_msg = f"Restored USE rule for '{sel_id}' (draft)"
+
+    def _handle_key_services(self, _stdscr, ch: object, sel_id: str | None) -> None:
+        if ch == " " and sel_id:
+            self.status_msg = self.draft.toggle_service(sel_id)
+        elif ch in ("x", "X") and sel_id:
+            self.status_msg = self.draft.disable_service(sel_id)
+        elif ch in ("d", "D") and sel_id:
+            self.status_msg = self.draft.clear_service_override(sel_id)
+
+    def _handle_key_overlays(self, stdscr, ch: object, sel_id: str | None) -> None:
+        if ch in ("a", "A"):
+            name = self._prompt_text(stdscr, "Add Custom Overlay", "Overlay name (e.g. my-overlay):")
+            if name:
+                uri = self._prompt_text(stdscr, f"Git URI for '{name}'", "Git URL (or leave blank to look up Gentoo XML):")
+                if uri is not None:
+                    if uri:
+                        _, self.status_msg = self.draft.add_overlay(name, "git", uri)
+                    else:
+                        found = mix_ops.lookup_gentoo_overlay(name)
+                        if found:
+                            _, self.status_msg = self.draft.add_overlay(name, found[0], found[1])
+                        else:
+                            self.status_msg = f"Overlay '{name}' not found in Gentoo registry — provide Git URL"
+        elif ch == " " and sel_id:
+            self.status_msg = self.draft.toggle_overlay(sel_id, self.registry_map)
+        elif ch in ("d", "D") and sel_id:
+            self.status_msg = self.draft.remove_overlay(sel_id)
+
     def run(self, stdscr) -> str:
         try:
             curses.curs_set(0)
@@ -741,6 +808,14 @@ class MixStudioApp:
             self._draw(stdscr, self._current_items())
             self._search_and_add_package_modal(stdscr)
 
+        tab_handlers = (
+            self._handle_key_mixins,
+            self._handle_key_packages,
+            self._handle_key_use,
+            self._handle_key_services,
+            self._handle_key_overlays,
+        )
+
         while True:
             items = self._current_items()
             self._draw(stdscr, items)
@@ -749,7 +824,6 @@ class MixStudioApp:
             if ch == curses.KEY_RESIZE:
                 continue
 
-            # Inline filter typing mode
             if self.filtering:
                 if ch in ("\n", "\r", curses.KEY_ENTER):
                     self.filtering = False
@@ -784,36 +858,22 @@ class MixStudioApp:
             if ch in (curses.KEY_END, "G"):
                 self.cursor = max(0, len(items) - 1)
                 continue
-
-            # Filter trigger
             if ch == "/":
                 self.filtering = True
                 continue
 
             # Tab switching (1-5, Tab/Shift-Tab, and ←/→ at top level)
             if ch in ("1", "2", "3", "4", "5"):
-                self.tab = int(ch) - 1
-                self.drill_mixin = None
-                self.filter_text = ""
-                self.cursor = 0
-                self.scroll = 0
+                self._switch_tab(int(ch) - 1)
                 continue
             if ch == "\t" or (ch in (curses.KEY_RIGHT, "l") and not self.drill_mixin):
-                self.tab = (self.tab + 1) % len(TABS)
-                self.drill_mixin = None
-                self.filter_text = ""
-                self.cursor = 0
-                self.scroll = 0
+                self._switch_tab(self.tab + 1)
                 continue
             if ch == curses.KEY_BTAB or (ch in (curses.KEY_LEFT, "h") and not self.drill_mixin):
-                self.tab = (self.tab - 1) % len(TABS)
-                self.drill_mixin = None
-                self.filter_text = ""
-                self.cursor = 0
-                self.scroll = 0
+                self._switch_tab(self.tab - 1)
                 continue
 
-            # Esc / Back (from drill-down or clear filter)
+            # Esc / Back
             if ch in ("\x1b", curses.KEY_LEFT, "h", curses.KEY_BACKSPACE, "\x7f"):
                 if self.filter_text:
                     self.filter_text = ""
@@ -850,101 +910,7 @@ class MixStudioApp:
                 continue
 
             sel_id = items[self.cursor][0] if items and 0 <= self.cursor < len(items) else None
-
-            # Universal contract across all tabs:
-            #   Space = toggle checkbox in place (reversible!)
-            #   Enter = open / edit (NEVER silently deletes!)
-            #   a     = add new
-            #   d     = delete / clear override
-            if self.tab == 0 and self.drill_mixin:
-                if ch == " " and sel_id:
-                    self.status_msg = self.draft.toggle_mixin_package(self.drill_mixin, sel_id)
-                elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
-                    self._edit_use_flow(stdscr, sel_id)
-                elif ch in ("t", "T"):
-                    self.status_msg = self.draft.toggle_mixin(self.drill_mixin)
-                continue
-
-            if self.tab == 0:
-                if ch == " " and sel_id:
-                    self.status_msg = self.draft.toggle_mixin(sel_id)
-                elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
-                    if not self.mixin_details[sel_id]["packages"]:
-                        self.status_msg = f"'{sel_id}' has no packages (USE/services/etc only) — press Space to toggle"
-                    else:
-                        self.saved_mixin_cursor = self.cursor
-                        self.saved_mixin_scroll = self.scroll
-                        self.drill_mixin = sel_id
-                        self.filter_text = ""
-                        self.cursor = 0
-                        self.scroll = 0
-                        self.status_msg = f"Customizing '{sel_id}' — Space to pick/exclude, Enter to edit USE"
-                continue
-
-            if self.tab == 1:
-                if ch in ("a", "A"):
-                    self._search_and_add_package_modal(stdscr)
-                elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
-                    self._edit_use_flow(stdscr, sel_id.split(":", 1)[1])
-                elif ch in (" ", "d", "D") and sel_id:
-                    sign, atom = sel_id.split(":", 1)
-                    if sign == "+":
-                        if atom in self.draft.added:
-                            self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=False)
-                        else:
-                            self.draft.added.add(atom)
-                            self.status_msg = f"Kept host package '{atom}' (draft)"
-                    else:
-                        if atom in self.draft.excluded:
-                            self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=True)
-                        else:
-                            self.draft.excluded.add(atom)
-                            self.status_msg = f"Re-excluded '-{atom}' (draft)"
-                continue
-
-            if self.tab == 2:
-                if ch in ("a", "A"):
-                    atom = self._prompt_text(stdscr, "Add package.use rule", "Package atom (e.g. media-video/mpv):")
-                    if atom:
-                        self._edit_use_flow(stdscr, atom)
-                elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
-                    self._edit_use_flow(stdscr, sel_id)
-                elif ch in (" ", "d", "D") and sel_id:
-                    if sel_id in self.draft.use_rules:
-                        self.status_msg = self.draft.remove_use_rule(sel_id)
-                    elif sel_id in self.draft.orig_use:
-                        self.draft.use_rules[sel_id] = list(self.draft.orig_use[sel_id])
-                        self.status_msg = f"Restored USE rule for '{sel_id}' (draft)"
-                continue
-
-            if self.tab == 3:
-                if ch == " " and sel_id:
-                    self.status_msg = self.draft.toggle_service(sel_id)
-                elif ch in ("x", "X") and sel_id:
-                    self.status_msg = self.draft.disable_service(sel_id)
-                elif ch in ("d", "D") and sel_id:
-                    self.status_msg = self.draft.clear_service_override(sel_id)
-                continue
-
-            if self.tab == 4:
-                if ch in ("a", "A"):
-                    name = self._prompt_text(stdscr, "Add Custom Overlay", "Overlay name (e.g. my-overlay):")
-                    if name:
-                        uri = self._prompt_text(stdscr, f"Git URI for '{name}'", "Git URL (or leave blank to look up Gentoo XML):")
-                        if uri is not None:
-                            if uri:
-                                _, self.status_msg = self.draft.add_overlay(name, "git", uri)
-                            else:
-                                found = mix.lookup_gentoo_overlay(name)
-                                if found:
-                                    _, self.status_msg = self.draft.add_overlay(name, found[0], found[1])
-                                else:
-                                    self.status_msg = f"Overlay '{name}' not found in Gentoo registry — provide Git URL"
-                elif ch == " " and sel_id:
-                    self.status_msg = self.draft.toggle_overlay(sel_id, self.registry_map)
-                elif ch in ("d", "D") and sel_id:
-                    self.status_msg = self.draft.remove_overlay(sel_id)
-                continue
+            tab_handlers[self.tab](stdscr, ch, sel_id)
 
 
 def launch_mix_tui(
@@ -978,7 +944,7 @@ def launch_mix_tui(
         if res["changed_portage"]:
             portage.apply_portage(ctx, spec, dry_run=False)
             if res["new_overlays"]:
-                mix._sync_overlays(list(res["new_overlays"]))  # type: ignore[arg-type]
+                mix_ops.sync_overlays(list(res["new_overlays"]))  # type: ignore[arg-type]
             if res["did_add_or_use"]:
                 packages.run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
             if res["did_remove"]:

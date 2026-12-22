@@ -5,15 +5,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import json
-import os
 from pathlib import Path
-import re
 import shutil
 
-from . import mixins as mixin_lib, packages, portage, system, ui
+from . import mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
-
-CFG_PROTECT_RE = re.compile(r"^\._cfg\d{4}_")
 
 
 @dataclass(frozen=True)
@@ -25,18 +21,8 @@ class DoctorCheck:
 
 
 def scan_etc_cfg_protect(etc_root: Path = Path("/etc"), *, limit: int = 20) -> list[str]:
-    """Safely scan /etc for pending ._cfg0000_* config-protect merges without crashing on root-only dirs."""
-    found: list[str] = []
-    if not etc_root.is_dir():
-        return found
-    for dirpath, _dirnames, filenames in os.walk(etc_root, onerror=lambda _err: None):
-        for fn in filenames:
-            if CFG_PROTECT_RE.match(fn):
-                rel = Path(dirpath, fn).relative_to(etc_root).as_posix()
-                found.append(f"/etc/{rel}")
-                if len(found) >= limit:
-                    return sorted(found)
-    return sorted(found)
+    """Safely scan /etc for pending ._cfg0000_* config-protect merges."""
+    return [f"/etc/{rel.as_posix()}" for rel in system.scan_cfg_protect(etc_root, limit=limit)]
 
 
 def _parse_git_porcelain_v2(output: str) -> tuple[int, int, int]:
@@ -108,7 +94,7 @@ def run_doctor_checks(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/e
             checks.append(DoctorCheck("eselect-news", "ok", "No unread Gentoo news"))
 
     # 3. @preserved-rebuild
-    preserved = packages.preserved_rebuild_atoms()
+    preserved = portage.preserved_rebuild_atoms()
     if preserved:
         sample = ", ".join(preserved[:5]) + (" ..." if len(preserved) > 5 else "")
         checks.append(DoctorCheck(

@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, completions, config, deploy, doctor, fleet, hardware, init_host, layers, mix, mix_tui, mix_ui, mixins, packages, plugins, portage, system
+from locezos import cli, completions, config, deploy, doctor, draft as draft_lib, fleet, hardware, init_host, layers, mix, mix_ops, mix_tui, mixins, packages, plugins, portage, system
 from locezos.context import Context
 
 
@@ -407,15 +407,73 @@ class TestMixinsAndLint(unittest.TestCase):
             )
 
     def test_fish_completions_in_sync_with_cli(self) -> None:
-        with mock.patch.object(config, "PROG", "locezos"), mock.patch.object(config, "BRAND", "LocezOS"):
-            expected = completions.render_fish_completions(cli.build_parser(), "locezos")
+        expected = completions.render_fish_completions(cli.build_parser(prog="locezos", brand="LocezOS"), "locezos")
         actual_path = config.REPO_ROOT / "hosts" / "common" / "etc" / "fish" / "completions" / "locezos.fish"
         actual = actual_path.read_text(encoding="utf-8")
         self.assertEqual(actual, expected, "Fish completions are out of sync with cli.py — run 'make completions'")
         for helper in ("__locezos_mix_add", "__locezos_mix_rm", "__locezos_mix_pick", "__locezos_mix_overlay_add"):
             self.assertIn(f"function {helper}", actual)
         if shutil.which("fish"):
+            subprocess.run(["fish", "-n", str(config.TEMPLATES_DIR / "completions" / "helpers.fish")], check=True)
             subprocess.run(["fish", "-n", str(actual_path)], check=True)
+
+    def test_architecture_acyclic_imports_and_no_cross_module_privates(self) -> None:
+        import ast
+
+        pkg_dir = config.PACKAGE_ROOT
+        graph: dict[str, set[str]] = {}
+        local_imports: list[str] = []
+        private_calls: list[str] = []
+
+        for py_file in sorted(pkg_dir.glob("*.py")):
+            mod = py_file.stem
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            deps: set[str] = set()
+            aliases: set[str] = set()
+
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    if node.module:
+                        deps.add(node.module)
+                    else:
+                        for alias in node.names:
+                            deps.add(alias.name)
+                            aliases.add(alias.asname or alias.name)
+
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.ImportFrom) and inner.level == 1:
+                            local_imports.append(f"{mod}.{node.name}: line {inner.lineno}")
+                elif (
+                    isinstance(node, ast.Attribute)
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in aliases
+                    and node.attr.startswith("_")
+                ):
+                    private_calls.append(f"{mod}:{node.lineno} -> {node.value.id}.{node.attr}")
+            graph[mod] = deps
+
+        self.assertEqual(local_imports, [], f"Function-local relative imports (cycle smell): {local_imports}")
+        self.assertEqual(private_calls, [], f"Cross-module private calls detected: {private_calls}")
+
+        # Topological DFS cycle check
+        state: dict[str, int] = {}
+
+        def _visit(m: str, trail: list[str]) -> None:
+            state[m] = 1
+            for dep in sorted(graph.get(m, ())):
+                if dep not in graph:
+                    continue
+                if state.get(dep) == 1:
+                    self.fail(f"Import cycle detected: {' -> '.join([*trail, dep])}")
+                if state.get(dep, 0) == 0:
+                    _visit(dep, [*trail, dep])
+            state[m] = 2
+
+        for m in sorted(graph):
+            if state.get(m, 0) == 0:
+                _visit(m, [m])
 
 
 class TestKernelAndLayers(unittest.TestCase):
@@ -759,22 +817,22 @@ class TestMixCommand(unittest.TestCase):
             "</repositories>"
         )
         self.assertEqual(
-            mix.parse_overlay_xml(sample_xml, "guru"),
+            mix_ops.parse_overlay_xml(sample_xml, "guru"),
             ("git", "https://github.com/gentoo-mirror/guru.git"),
         )
-        self.assertIsNone(mix.parse_overlay_xml(sample_xml, "missing"))
+        self.assertIsNone(mix_ops.parse_overlay_xml(sample_xml, "missing"))
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             cache = base / "repositories.xml"
             cache.write_text(sample_xml, encoding="utf-8")
             self.assertEqual(
-                mix.lookup_gentoo_overlay("guru", cache_path=cache),
+                mix_ops.lookup_gentoo_overlay("guru", cache_path=cache),
                 ("git", "https://github.com/gentoo-mirror/guru.git"),
             )
 
             ctx = self._make_host_ctx(base, "mybox", arch="amd64")
-            with mock.patch.object(mix, "lookup_gentoo_overlay", return_value=("git", "https://github.com/gentoo-mirror/guru.git")):
+            with mock.patch.object(mix_ops, "lookup_gentoo_overlay", return_value=("git", "https://github.com/gentoo-mirror/guru.git")):
                 self._run_mix(ctx, "mybox", ["overlay", "add", "guru"])
             guru_conf = ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "guru.conf"
             self.assertTrue(guru_conf.is_file())
@@ -825,7 +883,7 @@ class TestMixCommand(unittest.TestCase):
             self.assertNotIn("docker.service", (ctx.garden_root / "hosts" / "mybox" / "services").read_text(encoding="utf-8"))
 
             # mix add --with-overlays auto-declares missing overlays
-            with mock.patch.object(mix, "lookup_gentoo_overlay", side_effect=lambda n: ("git", f"https://example.com/{n}.git")):
+            with mock.patch.object(mix_ops, "lookup_gentoo_overlay", side_effect=lambda n: ("git", f"https://example.com/{n}.git")):
                 self._run_mix(ctx, "mybox", ["add", "gaming", "--with-overlays"])
             self.assertTrue((ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "steam-overlay.conf").is_file())
             self.assertTrue((ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "locez.conf").is_file())
@@ -843,11 +901,14 @@ class TestMixCommand(unittest.TestCase):
             self.assertNotIn("cross-aarch64", pkgs)
             self.assertIn(["emerge", "--deselect=y", "app-misc/neofetch"], calls)
 
-            # mix inspect & mix search
+            # mix inspect strips .tmpl suffixes cleanly & mix search annotates mixins
+            insp_hard = self._run_mix(ctx, "mybox", ["inspect", "hardening"])
+            self.assertIn("/etc/nftables.conf", insp_hard)
+            self.assertNotIn(".tmpl", insp_hard)
             insp_out = self._run_mix(ctx, "mybox", ["inspect", "gaming"])
             self.assertIn("gui-wm/gamescope", insp_out)
             self.assertIn("package.use", insp_out)
-            with mock.patch.object(mix_ui, "search_packages", return_value=[("gui-wm/gamescope", "Micro-compositor")]):
+            with mock.patch.object(mix_ops, "search_packages", return_value=[("gui-wm/gamescope", "Micro-compositor")]):
                 srch_out = self._run_mix(ctx, "mybox", ["search", "gamescope"])
             self.assertIn("[mixin: gaming]", srch_out)
 
@@ -857,8 +918,21 @@ class TestMixCommand(unittest.TestCase):
             spec = system.resolve_host(ctx, "mybox")
             parent_before = (spec.prof_dir / "parent").read_text(encoding="utf-8")
 
-            draft = mix_tui.HostDraft.load(ctx, spec)
+            # Pre-seed an existing USE rule & non-git overlay to verify single-write USE updates and sync_type preservation
+            (spec.prof_dir / "package.use").write_text("media-video/mpv dvd\n", encoding="utf-8")
+            (spec.host_dir / "repos.conf").mkdir(parents=True, exist_ok=True)
+            (spec.host_dir / "repos.conf" / "hgov.conf").write_text(
+                "[hgov]\nlocation = /var/db/repos/hgov\nsync-type = mercurial\nsync-uri = https://hg.example.com/hgov\n",
+                encoding="utf-8",
+            )
+
+            draft = draft_lib.HostDraft.load(ctx, spec)
             self.assertEqual(draft.diff_lines(), [])
+            self.assertEqual(draft.orig_overlays["hgov"], ("mercurial", "https://hg.example.com/hgov"))
+
+            # Reserved repos (including garden repo name) are rejected by add_overlay
+            ok_bad, _ = draft.add_overlay(ctx.garden_repo_name, "git", "https://example.com/bad.git")
+            self.assertFalse(ok_bad)
 
             # Toggling a mixin off and back on restores exact original order and yields ZERO diff!
             draft.toggle_mixin("base")
@@ -904,10 +978,11 @@ class TestMixCommand(unittest.TestCase):
             ops = draft.diff_lines()
             self.assertEqual(len(ops), 6)
 
-            # Commit persists cleanly and passes strict lint!
+            # Commit persists cleanly in a single USE write (no spurious "Removed") and passes strict lint!
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 res = draft.commit(ctx, spec)
+            self.assertNotIn("Removed package.use", buf.getvalue())
             self.assertTrue(res["changed_portage"])
             self.assertTrue(res["changed_services"])
             self.assertEqual(res["new_overlays"], ["custom"])
@@ -950,7 +1025,7 @@ class TestDoctorFleetAndErgonomics(unittest.TestCase):
             ctx = Context(repo, repo, portage_dst=portage_dir)
             spec = system.resolve_host(ctx, "box")
             with (
-                mock.patch.object(packages, "preserved_rebuild_atoms", return_value=["app-misc/broken"]),
+                mock.patch.object(portage, "preserved_rebuild_atoms", return_value=["app-misc/broken"]),
                 mock.patch("shutil.which", return_value=None),
             ):
                 checks = {c.name: c for c in doctor.run_doctor_checks(ctx, spec, etc_root=etc_dir)}

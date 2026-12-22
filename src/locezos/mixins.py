@@ -13,9 +13,7 @@ from .context import Context
 
 VALID_TIERS = ("core", "desktop", "extra", "garden")
 VALID_ARCHES = ("amd64", "arm64")
-ATOM_RE = re.compile(
-    r"^-?(?:[<>=~]+)?[A-Za-z0-9_+-]+/[A-Za-z0-9_+.-]+(?::[A-Za-z0-9_.+-]+)?(?:::[A-Za-z0-9_-]+)?$"
-)
+ATOM_RE = config.ATOM_RE
 USE_EXPAND_COLON_RE = re.compile(r"(?:^|\s)[A-Z][A-Z0-9_]+:")
 MAKE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
@@ -36,10 +34,7 @@ class MixinInfo:
 
 
 def load_manifest(root: Path) -> dict[str, dict]:
-    manifest = root / "profiles" / "mixins.toml"
-    if not manifest.is_file():
-        return {}
-    return tomllib.loads(manifest.read_text(encoding="utf-8"))
+    return system.load_toml(root / "profiles" / "mixins.toml")
 
 
 def _scan_mixins(
@@ -80,8 +75,8 @@ def _scan_mixins(
     return result
 
 
-def discover_mixins(ctx: Context) -> dict[str, MixinInfo]:
-    """Return {mixin_name: MixinInfo} merging upstream mixins with optional garden mixins."""
+def discover_mixins_split(ctx: Context) -> tuple[dict[str, MixinInfo], dict[str, MixinInfo]]:
+    """Return (upstream_mixins, garden_mixins) scanned once from disk."""
     upstream_prefix = f"{ctx.repo_dst.name}:mixins/" if ctx.is_split_garden else "../../mixins/"
     up = _scan_mixins(
         ctx.framework_root,
@@ -90,7 +85,7 @@ def discover_mixins(ctx: Context) -> dict[str, MixinInfo]:
         default_tier="core",
     )
     if not ctx.is_split_garden:
-        return up
+        return up, {}
     garden = _scan_mixins(
         ctx.garden_root,
         source=ctx.garden_repo_name,
@@ -98,28 +93,17 @@ def discover_mixins(ctx: Context) -> dict[str, MixinInfo]:
         default_tier="garden",
         upstream=up,
     )
+    return up, garden
+
+
+def discover_mixins(ctx: Context) -> dict[str, MixinInfo]:
+    """Return {mixin_name: MixinInfo} merging upstream mixins with optional garden mixins."""
+    up, garden = discover_mixins_split(ctx)
     return {**up, **garden}
 
 
 def cmd_mixins(ctx: Context, args: argparse.Namespace) -> None:
-    upstream_prefix = f"{ctx.repo_dst.name}:mixins/" if ctx.is_split_garden else "../../mixins/"
-    up = _scan_mixins(
-        ctx.framework_root,
-        source=ctx.repo_dst.name,
-        parent_prefix=upstream_prefix,
-        default_tier="core",
-    )
-    garden = (
-        _scan_mixins(
-            ctx.garden_root,
-            source=ctx.garden_repo_name,
-            parent_prefix="../../mixins/",
-            default_tier="garden",
-            upstream=up,
-        )
-        if ctx.is_split_garden
-        else {}
-    )
+    up, garden = discover_mixins_split(ctx)
 
     def _matches(m: MixinInfo, *, force_tier: str | None = None) -> bool:
         tier = force_tier or m.tier

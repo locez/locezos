@@ -11,29 +11,9 @@ from . import layers, portage, system, ui
 from .context import Context
 
 
-def preserved_rebuild_atoms() -> list[str]:
-    """Return @preserved-rebuild package atoms via Portage API (fast, no emerge fork)."""
-    try:
-        import portage as portage_api
-        from portage._sets import load_default_config
-
-        settings = portage_api.config()
-        trees = portage_api.create_trees()
-        atoms = load_default_config(settings, trees["/"]).getSetAtoms("preserved-rebuild")
-        return sorted(str(a) for a in atoms)
-    except Exception:
-        return []
-
-
 def pending_portage_cfg_files(portage_dst) -> list[str]:
     """Find Portage ._cfg0000_* config-protect files under /etc/portage."""
-    if not portage_dst.is_dir():
-        return []
-    return sorted(
-        str(p.relative_to(portage_dst))
-        for p in portage_dst.rglob("._cfg[0-9][0-9][0-9][0-9]_*")
-        if p.is_file()
-    )
+    return [rel.as_posix() for rel in system.scan_cfg_protect(portage_dst)]
 
 
 def run_weave(
@@ -89,7 +69,7 @@ def run_weave(
             print()
             ui.warn(f"Autounmask updated: {', '.join(drifted)}")
             ui.info(f"Run '{ctx.prog} gather portage' to fold permanent rules into mixins/hosts")
-        preserved = preserved_rebuild_atoms()
+        preserved = portage.preserved_rebuild_atoms()
         if preserved:
             print()
             ui.warn(f"@preserved-rebuild has {len(preserved)} package(s) needing rebuild: {', '.join(preserved[:6])}{' ...' if len(preserved) > 6 else ''}")

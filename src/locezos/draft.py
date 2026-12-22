@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
 from dataclasses import dataclass, field
 
-from . import mix, mix_ui, mixins as mixin_lib, system
+from . import config, mix_ops, mixins as mixin_lib, system
 from .context import Context, HostSpec
 
 
@@ -13,6 +12,7 @@ from .context import Context, HostSpec
 class HostDraft:
     host: str
     host_arch: str
+    reserved_repos: frozenset[str]
     # Initial immutable baseline
     orig_mixins: list[str]
     orig_added: set[str]
@@ -37,15 +37,9 @@ class HostDraft:
 
     @classmethod
     def load(cls, ctx: Context, spec: HostSpec) -> HostDraft:
-        host_arch = mix.detect_host_arch(ctx, spec)
-        orig_mixins = [
-            line.split("mixins/", 1)[1]
-            for line in system.read_entries(spec.prof_dir / "parent")
-            if "mixins/" in line
-        ]
-        _, atoms = mix._read_packages_file(spec.prof_dir / "packages")
-        orig_added = {a for a in atoms if not a.startswith("-")}
-        orig_excluded = {a[1:] for a in atoms if a.startswith("-")}
+        host_arch = mix_ops.detect_host_arch(ctx, spec)
+        orig_mixins = system.active_mixin_names(spec)
+        orig_added, orig_excluded = mix_ops.host_package_state(spec)
 
         orig_use: dict[str, list[str]] = {}
         use_path = spec.prof_dir / "package.use"
@@ -62,25 +56,24 @@ class HostDraft:
             want_dis = entry.startswith("-")
             orig_services[entry[1:] if want_dis else entry] = want_dis
 
-        reserved = {"DEFAULT", "gentoo", ctx.repo_dst.name, ctx.garden_repo_name}
-        declared = mix.declared_overlays(spec)
+        declared = mix_ops.declared_overlays(spec)
         orig_overlays: dict[str, tuple[str, str]] = {}
         common_overlays: set[str] = set()
-        for name, (uri, conf) in declared.items():
-            if name in reserved:
+        for name, (stype, uri, conf) in declared.items():
+            if name in ctx.reserved_repos:
                 continue
             if conf.parent == spec.host_dir / "repos.conf" and conf.stem == name:
-                orig_overlays[name] = ("git", uri)
+                orig_overlays[name] = (stype, uri)
             else:
                 common_overlays.add(name)
 
         available = mixin_lib.discover_mixins(ctx)
-        mixin_pkgs = {m: mix_ui.collect_mixin_details(ctx, info)["packages"] for m, info in available.items()}
+        mixin_pkgs = {m: mix_ops.collect_mixin_details(ctx, info)["packages"] for m, info in available.items()}
 
         mixin_services_map: dict[str, list[tuple[str, bool]]] = {}
         for m, info in available.items():
             svcs: list[tuple[str, bool]] = []
-            for d in mix._collect_mixin_chain_dirs(ctx, info.path):
+            for d in mix_ops.collect_mixin_chain_dirs(ctx, info.path):
                 for entry in system.read_entries(d / "services"):
                     want_dis = entry.startswith("-")
                     svcs.append((entry[1:] if want_dis else entry, want_dis))
@@ -89,6 +82,7 @@ class HostDraft:
         return cls(
             host=spec.host,
             host_arch=host_arch,
+            reserved_repos=ctx.reserved_repos,
             orig_mixins=list(orig_mixins),
             orig_added=set(orig_added),
             orig_excluded=set(orig_excluded),
@@ -156,9 +150,9 @@ class HostDraft:
         ov: str | None = None
         if "::" in atom:
             atom, ov = atom.split("::", 1)
-        if atom.startswith("-") or not mixin_lib.ATOM_RE.match(atom):
+        if atom.startswith("-") or not config.ATOM_RE.match(atom):
             return False, f"Invalid atom '{raw}' (expected cat/pkg or cat/pkg::overlay)"
-        if ov and (ov == "gentoo" or not mix.OVERLAY_NAME_RE.match(ov)):
+        if ov and (ov == "gentoo" or not config.REPO_NAME_RE.match(ov)):
             if ov != "gentoo":
                 return False, f"Invalid overlay name '{ov}'"
             ov = None
@@ -185,13 +179,13 @@ class HostDraft:
 
     def set_use_flags(self, atom: str, raw_flags: str) -> tuple[bool, str]:
         atom = atom.strip()
-        if atom.startswith("*/*") or atom.startswith("-") or not mixin_lib.ATOM_RE.match(atom):
+        if atom.startswith("*/*") or atom.startswith("-") or not config.ATOM_RE.match(atom):
             return False, "Invalid atom (profile package.use expects 'cat/pkg', no '*/*')"
         flags = raw_flags.split()
         if not flags:
             return False, "Specify at least one USE flag (e.g. 'vaapi -dvd')"
         for fl in flags:
-            if ":" in fl or not mix.USE_FLAG_RE.match(fl):
+            if ":" in fl or not config.USE_FLAG_RE.match(fl):
                 return False, f"Invalid USE flag '{fl}' (no USE_EXPAND ':' syntax in profile)"
         by_base: dict[str, str] = {}
         for f in [*self.use_rules.get(atom, []), *flags]:
@@ -247,7 +241,7 @@ class HostDraft:
 
     def add_overlay(self, name: str, sync_type: str, sync_uri: str) -> tuple[bool, str]:
         name = name.strip()
-        if not mix.OVERLAY_NAME_RE.match(name) or name in ("DEFAULT", "gentoo", "locezos"):
+        if not config.REPO_NAME_RE.match(name) or name in self.reserved_repos:
             return False, f"Invalid overlay name '{name}'"
         self.overlays[name] = (sync_type, sync_uri)
         return True, f"Declared overlay '{name}' (draft)"
@@ -308,7 +302,7 @@ class HostDraft:
         return ops
 
     def commit(self, ctx: Context, spec: HostSpec, *, with_overlays: bool = False) -> dict[str, object]:
-        """Persist only the changed operations onto disk via mix.py primitives."""
+        """Persist only the changed operations onto disk via public `mix_ops` primitives."""
         changed_portage = False
         changed_services = False
         did_add_or_use = False
@@ -319,66 +313,65 @@ class HostDraft:
         cur_m = set(self.mixins)
         for m in self.mixins:
             if m not in orig_m:
-                new_overlays.extend(mix._add_mixin(ctx, spec, self.host_arch, m, with_overlays=with_overlays))
+                new_overlays.extend(mix_ops.add_mixin(ctx, spec, self.host_arch, m, with_overlays=with_overlays))
                 spec = system.resolve_host(ctx, spec.host)
                 changed_portage = True
                 did_add_or_use = True
         for m in self.orig_mixins:
             if m not in cur_m:
-                mix._rm_mixin(ctx, spec, m)
+                mix_ops.rm_mixin(ctx, spec, m)
                 spec = system.resolve_host(ctx, spec.host)
                 changed_portage = True
                 did_remove = True
 
         for ov in sorted(set(self.overlays) - set(self.orig_overlays)):
             stype, suri = self.overlays[ov]
-            mix._cmd_overlay_add(ctx, spec, argparse.Namespace(name=ov, uri=suri, sync_type=stype, all_keywords=False))
+            mix_ops.add_overlay(ctx, spec, ov, uri=suri, sync_type=stype, all_keywords=False)
             new_overlays.append(ov)
             changed_portage = True
         for ov in sorted(set(self.orig_overlays) - set(self.overlays)):
-            mix._cmd_overlay_rm(ctx, spec, ov)
+            mix_ops.rm_overlay(ctx, spec, ov)
             changed_portage = True
 
         for a in sorted(self.added - self.orig_added):
             if a in self.picked_from:
-                new_overlays.extend(mix._cmd_pick(ctx, spec, self.picked_from[a], [a], with_overlays=with_overlays))
+                new_overlays.extend(mix_ops.pick_from_mixin(ctx, spec, self.picked_from[a], [a], with_overlays=with_overlays))
             elif a in self.overlay_pkg_kw:
-                mix._add_package(ctx, spec, self.host_arch, f"{a}::{self.overlay_pkg_kw[a]}")
+                mix_ops.add_package(ctx, spec, self.host_arch, f"{a}::{self.overlay_pkg_kw[a]}")
             else:
-                mix._add_package(ctx, spec, self.host_arch, a)
+                mix_ops.add_package(ctx, spec, self.host_arch, a)
             changed_portage = True
             did_add_or_use = True
         for a in sorted(self.orig_added - self.added):
-            mix._rm_package(ctx, spec, a)
+            mix_ops.rm_package(ctx, spec, a)
             changed_portage = True
             did_remove = True
         for a in sorted(self.excluded - self.orig_excluded):
-            mix._rm_package(ctx, spec, a)
+            mix_ops.rm_package(ctx, spec, a)
             changed_portage = True
             did_remove = True
         for a in sorted(self.orig_excluded - self.excluded):
-            mix._add_package(ctx, spec, self.host_arch, a)
+            mix_ops.add_package(ctx, spec, self.host_arch, a)
             changed_portage = True
             did_add_or_use = True
 
         for atom in sorted(set(self.use_rules) | set(self.orig_use)):
             if self.use_rules.get(atom) != self.orig_use.get(atom):
                 if atom not in self.use_rules:
-                    mix._cmd_use(ctx, spec, atom, [], remove=True)
+                    mix_ops.set_use_flags(ctx, spec, atom, [], remove=True)
                 else:
-                    mix._cmd_use(ctx, spec, atom, [], remove=True)
-                    mix._cmd_use(ctx, spec, atom, self.use_rules[atom], remove=False)
+                    mix_ops.set_use_flags(ctx, spec, atom, self.use_rules[atom], replace=True)
                     did_add_or_use = True
                 changed_portage = True
 
         for unit in sorted(set(self.services) | set(self.orig_services)):
             if self.services.get(unit) != self.orig_services.get(unit):
                 if unit not in self.services:
-                    mix._cmd_service(ctx, spec, "rm", [unit], user=False)
+                    mix_ops.set_service(ctx, spec, "rm", [unit], user=False)
                 elif self.services[unit]:
-                    mix._cmd_service(ctx, spec, "disable", [unit], user=False)
+                    mix_ops.set_service(ctx, spec, "disable", [unit], user=False)
                 else:
-                    mix._cmd_service(ctx, spec, "enable", [unit], user=False)
+                    mix_ops.set_service(ctx, spec, "enable", [unit], user=False)
                 changed_services = True
 
         return {
