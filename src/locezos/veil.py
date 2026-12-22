@@ -40,6 +40,9 @@ def _list_orphans(out_path: Path, declared: set[str]) -> list[Path]:
         return []
     out_res = out_path.resolve()
     return [e for e in sorted(out_path.iterdir()) if not e.name.startswith(".") and e.name not in declared and e.parent.resolve() == out_res and (e.is_file() or e.is_symlink())]
+def has_live_secrets(out_dir: Path | None = None) -> bool:
+    """Return True if out_dir contains any live secret file/symlink (used to detect orphans)."""
+    return bool(_list_orphans(DEFAULT_OUT_DIR if out_dir is None else Path(out_dir), set()))
 def is_valid_age_ciphertext(raw: bytes) -> bool:
     """Verify age ASCII-armored or binary v1 header with non-empty ciphertext body."""
     if not isinstance(raw, (bytes, bytearray)) or not raw:
@@ -186,10 +189,10 @@ def _declared_secrets(host_dir: Path, only_name: str | None = None) -> list[tupl
             found.append((name, e))
     return found
 
-def reveal_secrets(ctx: Context, spec: HostSpec, *, out_dir: Path = DEFAULT_OUT_DIR, dry_run: bool = False, age_bin: str = "age", key_path: Path | None = None, only_name: str | None = None, explicit: bool = False) -> bool:
+def reveal_secrets(ctx: Context, spec: HostSpec, *, out_dir: Path | None = None, dry_run: bool = False, age_bin: str = "age", key_path: Path | None = None, only_name: str | None = None, explicit: bool = False) -> bool:
     """Decrypt declared secrets/*.age into out_dir/<name> (0700 dir, 0400 file) and prune orphans."""
     del ctx, explicit
-    declared, out_path = _declared_secrets(spec.host_dir, only_name=only_name), Path(out_dir)
+    declared, out_path = _declared_secrets(spec.host_dir, only_name=only_name), (DEFAULT_OUT_DIR if out_dir is None else Path(out_dir))
     if out_path.is_symlink() or (out_path.exists() and not out_path.is_dir()):
         raise ValueError(f"refusing to reveal secrets into non-directory/symlink path: {out_path}")
     for name, _ in declared:
@@ -234,9 +237,9 @@ def _live_state(path: Path) -> tuple[bool, str | None]:
     except OSError:
         return False, None
 
-def collect_veil_status(ctx: Context, spec: HostSpec, *, out_dir: Path = DEFAULT_OUT_DIR, key_path: Path | None = None) -> dict[str, object]:
+def collect_veil_status(ctx: Context, spec: HostSpec, *, out_dir: Path | None = None, key_path: Path | None = None) -> dict[str, object]:
     """Collect Veil recipient, identity key, encrypted secrets, and live presence status."""
-    sdir, out_path, pub_path = spec.host_dir / "secrets", Path(out_dir), spec.host_dir / "veil.pub"
+    sdir, out_path, pub_path = spec.host_dir / "secrets", (DEFAULT_OUT_DIR if out_dir is None else Path(out_dir)), spec.host_dir / "veil.pub"
     pub_ok = pub_path.is_file() and not pub_path.is_symlink()
     recipients, ident = (read_recipients(spec.host_dir) if pub_ok else []), resolve_identity_key(spec.host_dir, key_path)
     entries = [e for e in sorted(sdir.iterdir()) if e.is_file() and not e.is_symlink() and e.name.endswith(".age")] if (sdir.is_dir() and not sdir.is_symlink()) else []

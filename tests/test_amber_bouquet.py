@@ -1,4 +1,4 @@
-"""Hermetic unit, determinism, tamper-detection, privacy & POSIX sh tests for amber, bouquet & bootstrap.sh."""
+"""Hermetic unit, determinism, privacy & POSIX sh tests for bouquet export (`amber.py`) & `bootstrap.sh`."""
 
 from __future__ import annotations
 
@@ -48,214 +48,6 @@ def _init_git_repo(repo: Path, *, origin: str | None = None) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _make_fake_repos(base: Path, *, timestamp: str = "Tue, 22 Dec 2026 12:00:00 +0000") -> tuple[Path, str]:
-    repos = base / "repos"
-    (repos / "gentoo" / "metadata").mkdir(parents=True, exist_ok=True)
-    (repos / "gentoo" / "metadata" / "timestamp.chk").write_text(f"{timestamp}\n", encoding="utf-8")
-    ov = repos / "locez"
-    ov.mkdir(parents=True, exist_ok=True)
-    (ov / "README.md").write_text("locez overlay\n", encoding="utf-8")
-    ov_rev = _init_git_repo(ov, origin="https://github.com/locez/locez-overlay.git")
-    return repos, ov_rev
-
-
-def _add_host_overlay_conf(host_dir: Path, name: str = "locez", uri: str = "https://github.com/locez/locez-overlay.git") -> None:
-    rc = host_dir / "repos.conf"
-    rc.mkdir(parents=True, exist_ok=True)
-    (rc / f"{name}.conf").write_text(f"[{name}]\nsync-type = git\nsync-uri = {uri}\n", encoding="utf-8")
-
-
-class TestAmberLock(unittest.TestCase):
-    def test_build_serialize_roundtrip_and_determinism(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            ctx = make_host_ctx(base, "web.01", arch="amd64", split=True)
-            host_dir = ctx.garden_root / "hosts" / "web.01"
-            prof_dir = ctx.garden_root / "profiles" / "hosts" / "web.01"
-            (prof_dir / "packages").write_text("app-misc/jq\n", encoding="utf-8")
-            (prof_dir / "make.defaults").write_text('CPU_FLAGS_X86="aes"\n', encoding="utf-8")
-            (prof_dir / "package.use").write_text("app-misc/jq oniguruma\n", encoding="utf-8")
-            (host_dir / "host.toml").write_text('[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n', encoding="utf-8")
-            (host_dir / "services").write_text("sshd.service\n", encoding="utf-8")
-            (host_dir / "etc" / "sysctl.d").mkdir(parents=True, exist_ok=True)
-            (host_dir / "etc" / "sysctl.d" / "90-test.conf").write_text("net.ipv4.ip_forward = 0\n", encoding="utf-8")
-            _add_host_overlay_conf(host_dir)
-
-            fw_rev = _init_git_repo(ctx.framework_root, origin="https://user:secret@github.com/locez/locezos.git")
-            g_rev = _init_git_repo(ctx.garden_root, origin="https://github.com/alice/my-blooms.git")
-            repos_root, ov_rev = _make_fake_repos(base)
-
-            lock1 = amber.build_amber_lock(ctx, portage_repos_root=repos_root)
-            toml1 = amber.serialize_amber_lock(lock1)
-            parsed = tomllib.loads(toml1)
-            self.assertEqual(parsed, lock1)
-            self.assertEqual(lock1["schema_version"], 1)
-            self.assertEqual(lock1["locezos"], {"rev": fw_rev, "url": "https://github.com/locez/locezos.git"})
-            self.assertEqual(lock1["garden"], {"name": "my-blooms", "rev": g_rev, "url": "https://github.com/alice/my-blooms.git"})
-            self.assertEqual(lock1["gentoo"]["timestamp"], "Tue, 22 Dec 2026 12:00:00 +0000")
-            self.assertEqual(lock1["overlays"]["locez"], {"rev": ov_rev, "uri": "https://github.com/locez/locez-overlay.git"})
-            self.assertEqual(lock1["hosts"]["web.01"]["arch"], "amd64")
-            self.assertEqual(lock1["hosts"]["web.01"]["mixins"], ["base", "tools"])
-            self.assertEqual(len(lock1["hosts"]["web.01"]["digest"]), 64)
-
-            # Touching mtimes must not change digest or serialized TOML
-            os.utime(host_dir / "host.toml", (1700000000, 1700000000))
-            lock2 = amber.build_amber_lock(ctx, portage_repos_root=repos_root)
-            self.assertEqual(amber.serialize_amber_lock(lock2), toml1)
-
-    def test_non_git_fallback_and_missing_timestamp(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            ctx = make_host_ctx(base, "plainbox", arch="arm64", split=False)
-            lock = amber.build_amber_lock(ctx, portage_repos_root=base / "no-repos")
-            self.assertEqual(lock["locezos"], {"rev": "", "url": ""})
-            self.assertNotIn("garden", lock)
-            self.assertEqual(lock["gentoo"]["timestamp"], "")
-            self.assertEqual(lock["overlays"], {})
-            self.assertEqual(tomllib.loads(amber.serialize_amber_lock(lock)), lock)
-
-    def test_tamper_detection_across_recipe_inputs_and_metadata(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            ctx = make_host_ctx(base, "mybox", arch="amd64", split=True)
-            host_dir = ctx.garden_root / "hosts" / "mybox"
-            prof_dir = ctx.garden_root / "profiles" / "hosts" / "mybox"
-            (prof_dir / "packages").write_text("app-misc/jq\n", encoding="utf-8")
-            (prof_dir / "make.defaults").write_text('L10N="en"\n', encoding="utf-8")
-            (prof_dir / "package.use").mkdir()
-            (prof_dir / "package.use" / "00-base").write_text("app-misc/jq oniguruma\n", encoding="utf-8")
-            (host_dir / "host.toml").write_text("[network]\nssh_port = 22\n", encoding="utf-8")
-            (host_dir / "services").write_text("sshd.service\n", encoding="utf-8")
-            (host_dir / "user-services").write_text("pipewire.service\n", encoding="utf-8")
-            (host_dir / "etc").mkdir()
-            (host_dir / "etc" / "motd").write_text("hello garden\n", encoding="utf-8")
-            _add_host_overlay_conf(host_dir)
-
-            _init_git_repo(ctx.framework_root)
-            _init_git_repo(ctx.garden_root)
-            repos_root, _ = _make_fake_repos(base)
-            lp = base / "external.lock"
-            lp.write_text(amber.serialize_amber_lock(amber.build_amber_lock(ctx, portage_repos_root=repos_root)), encoding="utf-8")
-            self.assertEqual(amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root), [])
-
-            # Tamper each recipe input individually and confirm exact digest drift
-            targets = [
-                prof_dir / "packages",
-                prof_dir / "make.defaults",
-                prof_dir / "package.use" / "00-base",
-                host_dir / "host.toml",
-                host_dir / "services",
-                host_dir / "user-services",
-                host_dir / "etc" / "motd",
-            ]
-            for fp in targets:
-                orig = fp.read_text(encoding="utf-8")
-                fp.write_text(orig + "# tamper\n", encoding="utf-8")
-                drifts = amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root)
-                self.assertTrue(any(d["scope"] == "hosts" and d["key"] == "mybox.digest" for d in drifts), f"No drift for {fp}")
-                fp.write_text(orig, encoding="utf-8")
-
-            # Tamper gentoo timestamp and overlay git rev
-            (repos_root / "gentoo" / "metadata" / "timestamp.chk").write_text("Wed, 23 Dec 2026 00:00:00 +0000\n", encoding="utf-8")
-            (repos_root / "locez" / "README.md").write_text("updated\n", encoding="utf-8")
-            _git(repos_root / "locez", "add", "-A")
-            _git(repos_root / "locez", "commit", "-q", "-m", "bump overlay")
-            drifts = amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root)
-            keys = {(d["scope"], d["key"]) for d in drifts}
-            self.assertIn(("gentoo", "timestamp"), keys)
-            self.assertIn(("overlays", "locez.rev"), keys)
-
-            # Adding a new host triggers host drift; missing/invalid lockfile raises clearly
-            (ctx.garden_root / "hosts" / "extra").mkdir(parents=True)
-            (ctx.garden_root / "profiles" / "hosts" / "extra").mkdir(parents=True)
-            (ctx.garden_root / "profiles" / "hosts" / "extra" / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n", encoding="utf-8")
-            drifts2 = amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root)
-            self.assertTrue(any(d["scope"] == "hosts" and d["key"] == "extra" and d["expected"] is None for d in drifts2))
-            with self.assertRaises(FileNotFoundError):
-                amber.check_amber_lock(ctx, base / "missing.lock", portage_repos_root=repos_root)
-            bad_schema = base / "bad-schema.lock"
-            bad_schema.write_text("schema_version = 99\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "schema_version"):
-                amber.check_amber_lock(ctx, bad_schema, portage_repos_root=repos_root)
-
-    def test_sync_amber_lock_clean_dry_run_dirty_refusal_and_force(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            ctx = make_host_ctx(base, "mybox", arch="amd64", split=True)
-            fw_rev1 = _init_git_repo(ctx.framework_root)
-            g_rev1 = _init_git_repo(ctx.garden_root)
-            lp = base / "frozen.lock"
-            lp.write_text(amber.serialize_amber_lock(amber.build_amber_lock(ctx, portage_repos_root=base / "no-repos")), encoding="utf-8")
-
-            # Advance both repos to rev2
-            (ctx.framework_root / "README.tmp").write_text("v2\n", encoding="utf-8")
-            _git(ctx.framework_root, "add", "-A")
-            _git(ctx.framework_root, "commit", "-q", "-m", "fw v2")
-            fw_rev2 = _git(ctx.framework_root, "rev-parse", "HEAD")
-
-            (ctx.garden_root / "README.tmp").write_text("v2\n", encoding="utf-8")
-            _git(ctx.garden_root, "add", "-A")
-            _git(ctx.garden_root, "commit", "-q", "-m", "garden v2")
-            g_rev2 = _git(ctx.garden_root, "rev-parse", "HEAD")
-
-            # Dry-run previews checkout without changing HEAD
-            dry_res = amber.sync_amber_lock(ctx, lp, dry_run=True)
-            self.assertEqual([r["action"] for r in dry_res], ["would_checkout", "would_checkout"])
-            self.assertEqual(_git(ctx.framework_root, "rev-parse", "HEAD"), fw_rev2)
-            self.assertEqual(_git(ctx.garden_root, "rev-parse", "HEAD"), g_rev2)
-
-            # Dirty garden tree refuses sync atomically (framework must NOT move either!)
-            (ctx.garden_root / "README.tmp").write_text("dirty\n", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "dirty"):
-                amber.sync_amber_lock(ctx, lp, dry_run=False, force=False)
-            with self.assertRaisesRegex(RuntimeError, "dirty"):
-                amber.sync_amber_lock(ctx, lp, dry_run=True, force=False)
-            self.assertEqual(_git(ctx.framework_root, "rev-parse", "HEAD"), fw_rev2)
-            self.assertEqual(_git(ctx.garden_root, "rev-parse", "HEAD"), g_rev2)
-
-            # Force checks out locked rev even on dirty tree
-            res_force = amber.sync_amber_lock(ctx, lp, dry_run=False, force=True)
-            self.assertEqual([r["action"] for r in res_force], ["checked_out", "checked_out"])
-            self.assertEqual(_git(ctx.framework_root, "rev-parse", "HEAD"), fw_rev1)
-            self.assertEqual(_git(ctx.garden_root, "rev-parse", "HEAD"), g_rev1)
-
-            # Re-running sync reports up_to_date
-            res_again = amber.sync_amber_lock(ctx, lp)
-            self.assertEqual([r["action"] for r in res_again], ["up_to_date", "up_to_date"])
-
-            # Malicious rev in lockfile rejected safely
-            bad_lp = base / "bad.lock"
-            bad_lp.write_text('schema_version = 1\n[locezos]\nrev = "--branch"\nurl = ""\n', encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "invalid locked git revision"):
-                amber.sync_amber_lock(ctx, bad_lp)
-
-    def test_cmd_amber_lock_check_strict_and_json(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            ctx = make_host_ctx(base, "mybox", arch="amd64", split=True)
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                amber.cmd_amber(ctx, argparse.Namespace(action="lock", file=None, json=True))
-            out = json.loads(buf.getvalue())
-            self.assertTrue(Path(out["path"]).is_file())
-
-            # Check passes with zero drift
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                amber.cmd_amber(ctx, argparse.Namespace(action="check", file=None, strict=True, json=True))
-            self.assertTrue(json.loads(buf.getvalue())["ok"])
-
-            # Modify host recipe -> strict check exits 1 after printing JSON
-            (ctx.garden_root / "profiles" / "hosts" / "mybox" / "packages").write_text("app-misc/mc\n", encoding="utf-8")
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
-                amber.cmd_amber(ctx, argparse.Namespace(action="check", file=None, strict=True, json=True))
-            self.assertEqual(cm.exception.code, 1)
-            chk = json.loads(buf.getvalue())
-            self.assertFalse(chk["ok"])
-            self.assertTrue(chk["drifts"])
-
-
 class TestBouquet(unittest.TestCase):
     def test_collect_bouquet_and_render_card(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -281,7 +73,7 @@ class TestBouquet(unittest.TestCase):
             _init_git_repo(ctx.garden_root, origin="git@github.com:locez/my-blooms.git")
 
             spec = system.resolve_host(ctx, "sakura")
-            data = amber.collect_bouquet(ctx, spec, portage_repos_root=base / "no-repos")
+            data = amber.collect_bouquet(ctx, spec)
             self.assertEqual(data["host"], "sakura")
             self.assertEqual(data["arch"], "amd64")
             self.assertEqual(data["preset"], "server")
@@ -289,8 +81,15 @@ class TestBouquet(unittest.TestCase):
             self.assertEqual(data["packages"], {"declared": 2, "inherited": 2, "host_added": 1, "host_excluded": 1})
             self.assertEqual(data["network"]["ssh_port"], 2222)
             self.assertIn("443", data["network"]["tcp_ports"])
-            self.assertEqual(data["amber"]["status"], "unlocked")
+            self.assertNotIn("amber", data)
             self.assertIn("https://github.com/locez/my-blooms.git", data["share"]["clone_cmd"])
+
+            # Digest is deterministic across mtime changes and sensitive to recipe mutations
+            d1 = amber.host_recipe_digest(spec)
+            os.utime(host_dir / "host.toml", (1700000000, 1700000000))
+            self.assertEqual(amber.host_recipe_digest(spec), d1)
+            (prof_dir / "packages").write_text("app-misc/jq\napp-misc/mc\n", encoding="utf-8")
+            self.assertNotEqual(amber.host_recipe_digest(spec), d1)
 
             card = ui.strip_ansi(amber.render_bouquet_card(data))
             self.assertIn("✿ LocezOS Bouquet · sakura", card)
@@ -298,14 +97,6 @@ class TestBouquet(unittest.TestCase):
             self.assertIn("✦veil", card)
             self.assertIn(data["digest"][:16], card)
             self.assertIn("garden clone https://github.com/locez/my-blooms.git", card)
-
-            # Write lockfile -> bouquet detects locked status
-            amber.default_lock_path(ctx).write_text(
-                amber.serialize_amber_lock(amber.build_amber_lock(ctx, portage_repos_root=base / "no-repos")),
-                encoding="utf-8",
-            )
-            locked_data = amber.collect_bouquet(ctx, spec, portage_repos_root=base / "no-repos")
-            self.assertEqual(locked_data["amber"]["status"], "locked")
 
     def test_bouquet_card_and_banners_unbreakable_with_long_url_and_ansi(self) -> None:
         long_url = "https://github.com/locez/" + ("very-long-declarative-gentoo-garden-repository-" * 2) + "locezos-blooms.git"
@@ -320,7 +111,6 @@ class TestBouquet(unittest.TestCase):
             "packages": {"declared": 142, "inherited": 138, "host_added": 5, "host_excluded": 1},
             "badges": ["binpkg", "hardening", "boot-uki", "veil"],
             "digest": "3f9a7c2b1e4d8051deadbeefcafebabe00000000000000000000000000000000",
-            "amber": {"present": True, "status": "locked", "drift_count": 0},
             "network": {"ssh_port": 2222, "tcp_ports": ["443"], "udp_ports": ["41641", "61001-61999"], "forward_policy": "accept"},
             "share": {"garden_url": long_url, "clone_cmd": clone_cmd},
         }
@@ -351,7 +141,7 @@ class TestBouquet(unittest.TestCase):
                 # ui.banner also uses unbreakable open-right rules with ANSI & wide/arrow glyphs
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    ui.banner("✿ Rewound · Ring #12 → #11 ✦ host: gentoo 🌸 " + "x" * 70)
+                    ui.banner("✿ Bloomed · Full convergence ✦ host: gentoo 🌸 " + "x" * 70)
                 banner_plain = ui.strip_ansi(buf.getvalue())
                 self.assertTrue(closed_box_chars.isdisjoint(banner_plain), f"Fragile box wall in ui.banner:\n{banner_plain}")
                 blines = banner_plain.splitlines()
@@ -392,10 +182,9 @@ class TestBouquet(unittest.TestCase):
 
             spec = system.resolve_host(ctx, "mybox")
             out_dir = base / "exported-dir"
-            res = amber.export_bouquet(ctx, spec, out_dir, include_lock=True, portage_repos_root=base / "no-repos")
+            res = amber.export_bouquet(ctx, spec, out_dir)
             self.assertEqual(res["format"], "dir")
             self.assertTrue((out_dir / "BOUQUET.md").is_file())
-            self.assertTrue((out_dir / "locezos.lock").is_file())
             self.assertTrue((out_dir / "hosts" / "mybox" / "etc" / "safe.conf").is_file())
             self.assertFalse((out_dir / "hosts" / "mybox" / "secrets").exists())
             for bad in ("tls/server.key", "tls/cert.pem", "id_ed25519", "id_rsa.bak", "shadow.bak", "api.secret", "escape_link"):
@@ -409,17 +198,16 @@ class TestBouquet(unittest.TestCase):
 
             # Existing destination refused
             with self.assertRaises(FileExistsError):
-                amber.export_bouquet(ctx, spec, out_dir, portage_repos_root=base / "no-repos")
+                amber.export_bouquet(ctx, spec, out_dir)
 
-            # Export to .tar.gz without lockfile
+            # Export to .tar.gz
             out_tar = base / "mybox.tar.gz"
-            res_tar = amber.export_bouquet(ctx, spec, out_tar, include_lock=False, portage_repos_root=base / "no-repos")
+            res_tar = amber.export_bouquet(ctx, spec, out_tar)
             self.assertEqual(res_tar["format"], "tar.gz")
             self.assertTrue(out_tar.is_file())
             with tarfile.open(out_tar, "r:gz") as tf:
                 names = tf.getnames()
                 self.assertIn("mybox-bouquet/BOUQUET.md", names)
-                self.assertNotIn("mybox-bouquet/locezos.lock", names)
                 self.assertIn("mybox-bouquet/hosts/mybox/etc/safe.conf", names)
                 self.assertFalse(any("secrets" in n or n.endswith(".key") for n in names))
                 for m in tf.getmembers():
@@ -444,10 +232,10 @@ class TestBouquet(unittest.TestCase):
                 (etc_dir / "leak.conf").write_text(payload, encoding="utf-8")
                 for dest in (base / f"out-{idx}", base / f"out-{idx}.tar.gz"):
                     with self.assertRaisesRegex(ValueError, f"privacy guard.*{label}"):
-                        amber.export_bouquet(ctx, spec, dest, portage_repos_root=base / "no-repos")
+                        amber.export_bouquet(ctx, spec, dest)
                     self.assertFalse(dest.exists(), f"Partial export left behind at {dest}")
 
-    def test_cmd_export_garden_lock_and_upgraded_card_badges_lock_share(self) -> None:
+    def test_cmd_export_and_upgraded_card_badges_share(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             raw_ctx = make_host_ctx(base, "mybox", arch="amd64", split=True)
@@ -464,13 +252,7 @@ class TestBouquet(unittest.TestCase):
             _init_git_repo(ctx.garden_root, origin="git@github.com:locez/my-blooms.git")
             parser = cli.build_parser()
 
-            # 1. garden lock via CLI parser creates locezos.lock
-            lbuf = io.StringIO()
-            with contextlib.redirect_stdout(lbuf):
-                amber.cmd_amber(ctx, cli.parse_cli_args(parser, ["garden", "lock", "--json"]))
-            self.assertTrue(Path(json.loads(lbuf.getvalue())["path"]).is_file())
-
-            # 2. Upgraded `card --json` and text card surface Badges, Lock (locked/drifted/invalid) & Share
+            # 1. Upgraded `card --json` and text card surface Badges & Share (no lock section)
             with (
                 mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
                 mock.patch.object(layers, "_spawn_host_probes", return_value=([], [])),
@@ -482,7 +264,7 @@ class TestBouquet(unittest.TestCase):
                 cdata = json.loads(cbuf_j.getvalue())
                 self.assertEqual(cdata["host"], "mybox")
                 self.assertEqual(cdata["badges"], ["binpkg", "hardening", "boot-uki", "veil"])
-                self.assertEqual(cdata["lock"], {"present": True, "status": "locked", "drift_count": 0})
+                self.assertNotIn("lock", cdata)
                 self.assertEqual(cdata["share"]["garden_url"], "https://github.com/locez/my-blooms.git")
                 self.assertIn("garden clone https://github.com/locez/my-blooms.git && locezos seed host --from mybox", cdata["share"]["clone_cmd"])
 
@@ -490,40 +272,27 @@ class TestBouquet(unittest.TestCase):
                 with contextlib.redirect_stdout(cbuf_t):
                     layers.cmd_card(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "card"]))
                 card_txt = ui.strip_ansi(cbuf_t.getvalue())
-                for needle in ("Badges", "✦binpkg", "✦hardening", "✦boot-uki", "✦veil", "Lock", "locked", "Share", "seed host --from mybox"):
+                for needle in ("Badges", "✦binpkg", "✦hardening", "✦boot-uki", "✦veil", "Share", "seed host --from mybox"):
                     self.assertIn(needle, card_txt)
 
-                # Mutate host recipe -> Lock reports drifted
-                (prof_dir / "packages").write_text("app-misc/jq\n", encoding="utf-8")
-                cbuf_d = io.StringIO()
-                with contextlib.redirect_stdout(cbuf_d):
-                    layers.cmd_card(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "card", "--json"]))
-                self.assertEqual(json.loads(cbuf_d.getvalue())["lock"]["status"], "drifted")
-
-                # Corrupt lockfile -> Lock reports invalid
-                amber.default_lock_path(ctx).write_text("schema_version = 999\n", encoding="utf-8")
-                cbuf_i = io.StringIO()
-                with contextlib.redirect_stdout(cbuf_i):
-                    layers.cmd_card(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "card", "--json"]))
-                self.assertEqual(json.loads(cbuf_i.getvalue())["lock"]["status"], "invalid")
-
-            # 3. `garden export <dest>` (JSON + text) replaces retired `cmd_bouquet`
+            # 2. `garden export <dest>` (JSON + text) works cleanly; retired lock/bouquet handlers removed
             self.assertFalse(hasattr(amber, "cmd_bouquet"))
+            self.assertFalse(hasattr(amber, "cmd_amber"))
             dest = base / "bundle"
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                amber.cmd_export(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "garden", "export", str(dest), "--no-lock", "--json"]))
+                amber.cmd_export(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "garden", "export", str(dest), "--json"]))
             out = json.loads(buf.getvalue())
             self.assertEqual(out["dest"], str(dest))
             self.assertTrue((dest / "BOUQUET.md").is_file())
             dest_txt = base / "bundle-txt"
             tbuf = io.StringIO()
             with contextlib.redirect_stdout(tbuf):
-                amber.cmd_export(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "garden", "export", str(dest_txt), "--no-lock"]))
+                amber.cmd_export(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "garden", "export", str(dest_txt)]))
             self.assertIn("Garden Export", tbuf.getvalue())
             self.assertTrue((dest_txt / "BOUQUET.md").is_file())
 
-    def test_pure_unified_host_amber_digest_lock_and_bouquet_export_privacy(self) -> None:
+    def test_pure_unified_host_digest_and_bouquet_export_privacy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             ctx = make_host_ctx(base, "classic", arch="amd64", split=True)
@@ -550,37 +319,27 @@ class TestBouquet(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertFalse((ctx.garden_root / "profiles" / "hosts" / "unibox").exists())
-            repos_root, _ = _make_fake_repos(base)
 
-            # build_amber_lock discovers pure unified host, arch, mixins, overlay & deterministic digest
-            lock = amber.build_amber_lock(ctx, portage_repos_root=repos_root)
-            self.assertIn("unibox", lock["hosts"])
-            self.assertEqual(lock["hosts"]["unibox"]["arch"], "arm64")
-            self.assertEqual(lock["hosts"]["unibox"]["mixins"], ["base", "tools", "hardening"])
-            self.assertEqual(len(lock["hosts"]["unibox"]["digest"]), 64)
-            self.assertEqual(lock["overlays"]["guru"]["uri"], "https://github.com/gentoo-mirror/guru.git")
-            lp = amber.default_lock_path(ctx)
-            lp.write_text(amber.serialize_amber_lock(lock), encoding="utf-8")
-            self.assertEqual(amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root), [])
-
-            # Tampering [etc] source file invalidates host_recipe_digest & amber check
+            # host_recipe_digest covers unified host.toml AND [etc] source files deterministically
+            spec = system.resolve_host(ctx, "unibox")
+            digest1 = amber.host_recipe_digest(spec)
+            self.assertEqual(len(digest1), 64)
             asset.write_text("# public asset\nmode = changed\n", encoding="utf-8")
-            drifts = amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root)
-            self.assertTrue(any(d["scope"] == "hosts" and d["key"] == "unibox.digest" for d in drifts))
+            self.assertNotEqual(amber.host_recipe_digest(spec), digest1)
             asset.write_text("# public asset\nmode = clean\n", encoding="utf-8")
+            self.assertEqual(amber.host_recipe_digest(spec), digest1)
 
             # collect_bouquet reads arch, mixins, packages, binhost & badges cleanly
-            spec = system.resolve_host(ctx, "unibox")
-            bq = amber.collect_bouquet(ctx, spec, portage_repos_root=repos_root)
+            bq = amber.collect_bouquet(ctx, spec)
             self.assertEqual(bq["arch"], "arm64")
             self.assertEqual(bq["binhost"], "ustc")
             self.assertEqual(bq["badges"], ["binpkg", "hardening", "veil"])
             self.assertEqual(bq["packages"], {"declared": 3, "inherited": 2, "host_added": 2, "host_excluded": 1})
-            self.assertEqual(bq["amber"]["status"], "locked")
+            self.assertEqual(bq["digest"], digest1)
 
             # export_bouquet copies host.toml + [etc] source + veil.pub, strips secrets/private keys/raw SSH keys/URL creds
             out_dir = base / "uni-bouquet"
-            res = amber.export_bouquet(ctx, spec, out_dir, include_lock=True, portage_repos_root=repos_root)
+            res = amber.export_bouquet(ctx, spec, out_dir)
             self.assertTrue(res["single_file"])
             self.assertFalse((out_dir / "profiles").exists())
             self.assertFalse((out_dir / "hosts" / "unibox" / "secrets").exists())
@@ -598,7 +357,7 @@ class TestBouquet(unittest.TestCase):
             asset.write_text("endpoint = 192.168.1.42\n", encoding="utf-8")
             for bad_dest in (base / "leak-src-dir", base / "leak-src.tar.gz"):
                 with self.assertRaisesRegex(ValueError, "privacy guard.*RFC1918 LAN IP"):
-                    amber.export_bouquet(ctx, spec, bad_dest, portage_repos_root=repos_root)
+                    amber.export_bouquet(ctx, spec, bad_dest)
                 self.assertFalse(bad_dest.exists())
             asset.write_text("# public asset\nmode = clean\n", encoding="utf-8")
 
@@ -607,7 +366,7 @@ class TestBouquet(unittest.TestCase):
             (hdir / "host.toml").write_text(orig_ht + '\n[etc."leak.conf"]\ncontent = "token = ghp_123456789012345678901234567890\\n"\n', encoding="utf-8")
             bad_inline = base / "leak-inline.tar.gz"
             with self.assertRaisesRegex(ValueError, "privacy guard.*secret token"):
-                amber.export_bouquet(ctx, spec, bad_inline, portage_repos_root=repos_root)
+                amber.export_bouquet(ctx, spec, bad_inline)
             self.assertFalse(bad_inline.exists())
 
     def test_bouquet_single_file_distills_classic_host_and_sanitizes(self) -> None:
@@ -638,7 +397,7 @@ class TestBouquet(unittest.TestCase):
             dest_dir = base / "single-dir"
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                amber.cmd_export(ctx, argparse.Namespace(host="mybox", dest=str(dest_dir), no_lock=True, single_file=True, json=True))
+                amber.cmd_export(ctx, argparse.Namespace(host="mybox", dest=str(dest_dir), single_file=True, json=True))
             out = json.loads(buf.getvalue())
             self.assertTrue(out["single_file"])
             self.assertFalse((dest_dir / "profiles").exists())
@@ -664,7 +423,7 @@ class TestBouquet(unittest.TestCase):
             (hdir / "etc" / "large.conf").write_text("".join(f"line_{i} = {i}\n" for i in range(25)) + "gw = 10.20.30.40\n", encoding="utf-8")
             bad_tar = base / "single-leak.tar.gz"
             with self.assertRaisesRegex(ValueError, "privacy guard.*RFC1918 LAN IP"):
-                amber.export_bouquet(ctx, system.resolve_host(ctx, "mybox"), bad_tar, include_lock=False, single_file=True)
+                amber.export_bouquet(ctx, system.resolve_host(ctx, "mybox"), bad_tar, single_file=True)
             self.assertFalse(bad_tar.exists())
 
 

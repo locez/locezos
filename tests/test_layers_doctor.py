@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import ai, chrono, cli, config, deploy, doctor, fleet, hardware, layers, mixins, packages, portage, realm, system, veil
+from locezos import ai, cli, config, deploy, doctor, fleet, hardware, layers, mixins, packages, portage, realm, system, veil
 from locezos.context import Context
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
@@ -474,6 +474,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             # Host without [system]/[users]/[storage] or secrets/*.age: zero noise, zero /etc or /run touches!
             buf = io.StringIO()
             with (
+                mock.patch.object(veil, "DEFAULT_OUT_DIR", base / "run_secrets"),
                 mock.patch.object(realm, "reconcile_realm") as m_realm,
                 mock.patch.object(veil, "reveal_secrets") as m_veil,
                 contextlib.redirect_stdout(buf),
@@ -493,12 +494,13 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             (sdir / "db_pass.age").write_bytes(b"-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n")
 
             with mock.patch.object(layers, "batch_systemd_query", return_value={"fstrim.timer": ("disabled", False, False)}) as bsq:
-                svcs = layers.inspect_services(spec)
+                svcs = layers.inspect_services(spec, ctx=ctx)
                 self.assertIn("fstrim.timer", [r.unit for r in svcs])
                 bsq.assert_called_once()
 
             parser = cli.build_parser()
             with (
+                mock.patch.object(veil, "DEFAULT_OUT_DIR", base / "run_secrets"),
                 mock.patch.object(realm, "reconcile_realm", return_value=True) as m_realm,
                 mock.patch.object(veil, "reveal_secrets", return_value=True) as m_veil,
                 contextlib.redirect_stdout(io.StringIO()),
@@ -508,21 +510,22 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             m_realm.assert_called_once_with(ctx, spec, dry_run=False, explicit=True)
             m_veil.assert_called_once_with(ctx, spec, dry_run=False, explicit=True)
 
-            # bloom (all) records a Ring when realm/veil changed, and doctor verify validates both cleanly
-            rings_dir, etc_root = base / "rings", base / "etc"
-            etc_root.mkdir()
+            # bloom (all) reconciles realm & veil layers cleanly, and doctor verify validates both
             with (
+                mock.patch.object(veil, "DEFAULT_OUT_DIR", base / "run_secrets"),
                 mock.patch.object(portage, "apply_portage", return_value=False),
                 mock.patch.object(layers, "plan_etc", return_value=[]),
+                mock.patch.object(layers, "save_etc_manifest"),
                 mock.patch.object(layers, "inspect_services", return_value=[]),
                 mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(realm, "reconcile_realm", return_value=True),
-                mock.patch.object(veil, "reveal_secrets", return_value=True),
+                mock.patch.object(realm, "reconcile_realm", return_value=True) as m_realm_all,
+                mock.patch.object(veil, "reveal_secrets", return_value=True) as m_veil_all,
                 mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                packages.cmd_bloom(ctx, argparse.Namespace(host="plain", target="all", dry_run=False, diff=False, no_ring=False, note="realm+veil", weave=False, yes=False, rings_dir=rings_dir, etc_root=etc_root))
-            self.assertEqual([r["id"] for r in chrono.list_rings(rings_dir)], [1])
+                packages.cmd_bloom(ctx, argparse.Namespace(host="plain", target="all", dry_run=False, diff=False, weave=False, yes=False))
+            m_realm_all.assert_called_once_with(ctx, spec, dry_run=False, explicit=False)
+            m_veil_all.assert_called_once_with(ctx, spec, dry_run=False, explicit=False)
 
             vrep = ai.run_verify(ctx, spec, strict_lint=True)
             self.assertTrue(vrep["ok"])

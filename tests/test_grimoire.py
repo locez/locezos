@@ -350,7 +350,7 @@ class TestCompilationAndSerialization(unittest.TestCase):
             "system": {"hostname": "starlight", "timezone": "Asia/Tokyo"},
             "users": {"alice": {"groups": ["wheel"], "sudo": "wheel"}},
             "network": {"ssh_port": 2222, "open_tcp_ports": [80, 443]},
-            "storage": {"trim": True, "btrfs_snapshots": "snapper"},
+            "storage": {"trim": True},
             "etc": {
                 "motd": "Hello ✿\nLine 2\n",
                 "sysctl.d/99-custom.conf": {"content": 'a = "quoted"\n# triple """ inside\nends with "', "mode": "0644"},

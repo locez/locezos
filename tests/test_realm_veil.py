@@ -16,7 +16,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from locezos import config, realm, system, veil
+from locezos import config, layers, realm, system, veil
+from locezos.context import Context
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
@@ -105,7 +106,7 @@ class TestHostRealm(unittest.TestCase):
                 "deploy_bot": {"groups": ["docker"], "shell": "/bin/bash", "ssh_keys": ["github:a"], "sudo": "nopasswd"},
                 "guest": {"sudo": "none"},
             },
-            "storage": {"trim": True, "btrfs_snapshots": "snapper"},
+            "storage": {"trim": True},
         }
         self.assertEqual(realm.lint_host_realm(valid), [])
 
@@ -150,6 +151,8 @@ class TestHostRealm(unittest.TestCase):
             {"storage": {"extra": True}},
             {"storage": {"trim": 1}},
             {"storage": {"trim": "true"}},
+            {"storage": {"btrfs_snapshots": "snapper"}},
+            {"storage": {"btrfs_snapshots": "auto"}},
             {"storage": {"btrfs_snapshots": "zfs"}},
         ]
         for cfg in bad_cases:
@@ -164,7 +167,7 @@ class TestHostRealm(unittest.TestCase):
                 "ops": {"sudo": "nopasswd"},
                 "viewer": {"sudo": "none"},
             },
-            "storage": {"trim": True, "btrfs_snapshots": "snapper"},
+            "storage": {"trim": True},
         }
         rendered = realm.render_realm_etc(cfg)
         self.assertEqual(rendered["hostname"], (b"garden-node\n", 0o644))
@@ -175,10 +178,7 @@ class TestHostRealm(unittest.TestCase):
         self.assertEqual(rendered["sudoers.d/90-locezos-ops"][1], 0o440)
         self.assertIn(b"ops ALL=(ALL:ALL) NOPASSWD: ALL\n", rendered["sudoers.d/90-locezos-ops"][0])
         self.assertNotIn("sudoers.d/90-locezos-viewer", rendered)
-        self.assertEqual(
-            realm.realm_services(cfg),
-            [("fstrim.timer", False), ("snapper-timeline.timer", False), ("snapper-cleanup.timer", False)],
-        )
+        self.assertEqual(realm.realm_services(cfg), [("fstrim.timer", False)])
         self.assertEqual(realm.realm_services({"storage": {"trim": False}}), [("fstrim.timer", True)])
         with self.assertRaises(ValueError):
             realm.render_realm_etc({"users": {"root": {"sudo": "nopasswd"}}})
@@ -218,7 +218,8 @@ class TestHostRealm(unittest.TestCase):
     def test_plan_and_reconcile_realm_dry_run_apply_idempotence_and_visudo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            ctx = make_host_ctx(base, "mybox", split=True)
+            raw_ctx = make_host_ctx(base, "mybox", split=True)
+            ctx = Context(raw_ctx.framework_root, raw_ctx.garden_root, etc_manifest_path=base / "managed-etc.json")
             (ctx.garden_root / "hosts/mybox/host.toml").write_text(
                 '[system]\nhostname = "mybox"\ntimezone = "Asia/Tokyo"\nlocale = "en_US.UTF-8"\nkeymap = "us"\n\n'
                 '[users.alice]\ngroups = ["wheel", "docker"]\nshell = "/usr/bin/fish"\n'
@@ -239,7 +240,7 @@ class TestHostRealm(unittest.TestCase):
             actions = realm.plan_realm(ctx, spec, etc_root=etc_root, passwd_entries=passwd, home_root=home_root, fetch_github=fetcher)
             kinds = [a["kind"] for a in actions]
             self.assertIn("symlink", kinds)
-            self.assertIn("etc", kinds)
+            self.assertNotIn("etc", kinds)  # realm /etc files are unified under managed-etc.json (no out-of-band double-writes)
             self.assertIn("user_mod", kinds)
             self.assertIn("user_add", kinds)
             self.assertIn("ssh_keys", kinds)
@@ -250,51 +251,43 @@ class TestHostRealm(unittest.TestCase):
                 self.assertFalse(changed)
                 mrun.assert_not_called()
 
-            # Apply runs visudo -cf BEFORE install -D -m 440 for every sudoers.d file
-            calls: list[list[str]] = []
+            # Realm /etc files (including 0440 sudoers.d/90-locezos-*) reconcile through layers._reconcile_etc with visudo -cf
+            visudo_calls: list[list[str]] = []
 
-            def _fake_run(cmd: list[str], **kwargs):
-                calls.append(list(cmd))
-                if cmd and Path(cmd[0]).name == "visudo":
-                    # Exercise real visudo when available on host!
-                    if Path(cmd[0]).is_file():
-                        return subprocess.run(cmd, check=False, text=True, capture_output=True)
+            def _run_visudo(cmd: list[str], **kwargs):
+                visudo_calls.append(list(cmd))
+                if cmd and Path(cmd[0]).name == "visudo" and Path(cmd[0]).is_file():
+                    return subprocess.run(cmd, check=False, text=True, capture_output=True)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            with mock.patch.object(system, "run", side_effect=_fake_run):
+            with _with_umask(0o000), mock.patch.object(system, "run", side_effect=_run_visudo):
+                etc_changed, _ = _quiet(layers._reconcile_etc, ctx, spec, dry_run=False, etc_root=etc_root, run_hooks=False)
+            self.assertTrue(etc_changed)
+            self.assertEqual(len([c for c in visudo_calls if Path(c[0]).name == "visudo" and c[1] == "-cf"]), 2)
+            for uname in ("alice", "bob"):
+                sf = etc_root / "sudoers.d" / f"90-locezos-{uname}"
+                self.assertTrue(sf.is_file())
+                self.assertEqual(stat.S_IMODE(sf.stat().st_mode), 0o440)
+            self.assertEqual((etc_root / "hostname").read_text(encoding="utf-8"), "mybox\n")
+
+            # If visudo rejects a sudoers file, layers._reconcile_etc MUST NOT install it!
+            (etc_root / "sudoers.d" / "90-locezos-alice").unlink()
+            with mock.patch.object(system, "run", return_value=subprocess.CompletedProcess(["visudo"], 1, "", "syntax error")):
+                with self.assertRaises(ValueError):
+                    _quiet(layers._reconcile_etc, ctx, spec, dry_run=False, etc_root=etc_root, run_hooks=False)
+            self.assertFalse((etc_root / "sudoers.d" / "90-locezos-alice").exists())
+
+            # Apply realm accounts, symlink & authorized_keys
+            calls: list[list[str]] = []
+            with mock.patch.object(system, "run", side_effect=lambda cmd, **kw: calls.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")):
                 changed, _ = _quiet(realm.reconcile_realm, ctx, spec, dry_run=False, etc_root=etc_root, passwd_entries=passwd, home_root=home_root, fetch_github=fetcher)
             self.assertTrue(changed)
-
-            # Verify visudo -cf immediately precedes every sudoers.d install
-            sudo_install_idxs = [i for i, c in enumerate(calls) if c[0] == "install" and "sudoers.d/90-locezos-" in c[-1]]
-            self.assertEqual(len(sudo_install_idxs), 2)
-            for idx in sudo_install_idxs:
-                self.assertEqual(Path(calls[idx - 1][0]).name, "visudo")
-                self.assertEqual(calls[idx - 1][1], "-cf")
-                self.assertIn("440", calls[idx])
             self.assertTrue(any(c[:3] == ["ln", "-sfn", "--"] for c in calls))
             self.assertTrue(any(c[0] == "usermod" and "-aG" in c and "docker" in c and c[-1] == "alice" for c in calls))
             self.assertTrue(any(c[0] == "useradd" and "-m" in c and c[-1] == "bob" for c in calls))
 
-            # If visudo rejects a sudoers file, install MUST NOT be called!
-            def _fail_visudo(cmd: list[str], **kwargs):
-                if Path(cmd[0]).name == "visudo":
-                    return subprocess.CompletedProcess(cmd, 1, "", "syntax error")
-                if cmd[0] == "install" and "sudoers.d/" in cmd[-1]:
-                    raise AssertionError("install must never run when visudo fails")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
-
-            with mock.patch.object(system, "run", side_effect=_fail_visudo):
-                with self.assertRaises(ValueError):
-                    _quiet(realm.reconcile_realm, ctx, spec, dry_run=False, etc_root=etc_root, passwd_entries=passwd, home_root=home_root, fetch_github=fetcher)
-
-            # Now materialize exact desired state and verify plan_realm == [] & reconcile_realm == False
+            # Materialize exact desired realm state and verify plan_realm == [] & reconcile_realm == False
             (etc_root / "localtime").symlink_to("/usr/share/zoneinfo/Asia/Tokyo")
-            for rel, (data, mode) in realm.render_realm_etc(system.load_host_config(spec)).items():
-                p = etc_root / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(data)
-                p.chmod(mode)
             (home_root / "alice" / ".ssh").chmod(0o700)
             ak = home_root / "alice" / ".ssh" / "authorized_keys"
             ak.write_text(realm.merge_authorized_keys(ak.read_text(encoding="utf-8"), [_ED25519_A, _ED25519_B]), encoding="utf-8")
@@ -310,7 +303,8 @@ class TestHostRealm(unittest.TestCase):
     def test_realm_security_guards_symlink_escape_missing_visudo_and_dir_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            ctx = make_host_ctx(base, "mybox", split=True)
+            raw_ctx = make_host_ctx(base, "mybox", split=True)
+            ctx = Context(raw_ctx.framework_root, raw_ctx.garden_root, etc_manifest_path=base / "managed-etc.json")
             (ctx.garden_root / "hosts/mybox/host.toml").write_text(
                 f'[system]\ntimezone = "UTC"\n\n[users.alice]\nsudo = "wheel"\nssh_keys = ["{_ED25519_A}"]\n',
                 encoding="utf-8",
@@ -320,12 +314,12 @@ class TestHostRealm(unittest.TestCase):
             etc_root.mkdir()
             passwd = {"alice": {"shell": "/bin/bash", "home": str(home_root / "alice"), "groups": []}}
 
-            # Escaping sudoers.d symlink caught by plan_realm
+            # Escaping sudoers.d symlink skipped safely by layers.plan_etc (never writes outside etc_root)
             outside = base / "outside"
             outside.mkdir()
             (etc_root / "sudoers.d").symlink_to(outside)
-            with self.assertRaises(ValueError):
-                realm.plan_realm(ctx, spec, etc_root=etc_root, passwd_entries=passwd, home_root=home_root)
+            etc_diffs = layers.plan_etc(ctx, spec, etc_root=etc_root)
+            self.assertFalse(any("sudoers.d" in str(c.dst) for c in etc_diffs))
             (etc_root / "sudoers.d").unlink()
 
             # Directory at /etc/localtime refused
@@ -337,22 +331,18 @@ class TestHostRealm(unittest.TestCase):
             (etc_root / "localtime").rmdir()
             (etc_root / "localtime").symlink_to("/usr/share/zoneinfo/UTC")
 
-            # Missing visudo refuses to install sudoers.d file
+            # Missing visudo refuses to install sudoers.d file via layers._reconcile_etc
             with (
-                mock.patch.object(realm.shutil, "which", return_value=None),
+                mock.patch.object(layers.shutil, "which", return_value=None),
                 mock.patch.object(Path, "is_file", autospec=True, side_effect=lambda p: False if str(p).endswith("/visudo") else os.path.isfile(p)),
                 mock.patch.object(system, "run") as mrun,
             ):
                 with self.assertRaises(RuntimeError):
-                    _quiet(realm.reconcile_realm, ctx, spec, dry_run=False, etc_root=etc_root, passwd_entries=passwd, home_root=home_root)
+                    _quiet(layers._reconcile_etc, ctx, spec, dry_run=False, etc_root=etc_root, run_hooks=False)
                 mrun.assert_not_called()
+            self.assertFalse((etc_root / "sudoers.d" / "90-locezos-alice").exists())
 
             # Symlinked ~/.ssh directory refused
-            for rel, (data, mode) in realm.render_realm_etc(system.load_host_config(spec)).items():
-                p = etc_root / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(data)
-                p.chmod(mode)
             (home_root / "alice").mkdir(parents=True)
             (home_root / "alice" / ".ssh").symlink_to(outside)
             with mock.patch.object(system, "run") as mrun:

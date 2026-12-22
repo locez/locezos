@@ -280,7 +280,7 @@ class TestMixAndStudio(unittest.TestCase):
             '[system]\nhostname = "unibox"\ntimezone = "Asia/Tokyo"\nlocale = "en_US.UTF-8"\nkeymap = "us"\n\n'
             '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n\n'
             '[network]\nssh_port = 2222\n\n'
-            '[storage]\ntrim = true\nbtrfs_snapshots = "auto"\n\n'
+            '[storage]\ntrim = true\n\n'
             '[etc."sysctl.d/99-custom.conf"]\ncontent = "vm.swappiness = 10\\n"\nmode = "0644"\n',
             encoding="utf-8",
         )

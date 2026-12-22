@@ -65,28 +65,29 @@ class TestMultiShellCompletions(unittest.TestCase):
             def _vals(prev: list[str], cur: str = "") -> list[str]:
                 return [v for v, _ in completions.compute_completions(prev, cur, framework_root=ctx.framework_root, garden_root=ctx.garden_root)]
 
-            # Top-level subcommands: exact 13 visible commands + garden plugins (never hidden completions or retired cmds)
+            # Top-level subcommands: exact 12 visible commands + garden plugins (never hidden completions or retired cmds)
             top = _vals([], "")
-            expected_13 = [
+            expected_12 = [
                 "seed", "wish", "mix", "bloom", "weave", "prune", "gather",
-                "card", "status", "doctor", "rings", "veil", "garden",
+                "card", "status", "doctor", "veil", "garden",
             ]
-            self.assertEqual(top, [*expected_13, "backup"])
+            self.assertEqual(top, [*expected_12, "backup"])
             self.assertNotIn("completions", top)
             for retired in (
-                "awaken", "bouquet", "amber", "distill", "rewind", "init", "lint", "verify",
+                "rings", "awaken", "bouquet", "amber", "distill", "rewind", "init", "lint", "verify",
                 "diff", "deploy", "update", "mixins", "probe", "context", "check", "seal", "crossdev",
             ):
                 self.assertNotIn(retired, top)
             self.assertEqual(_vals([], "comp"), [])
 
-            # Flags & option values on 13-command surface
+            # Flags & option values on 12-command surface
             self.assertIn("--portable", _vals(["seed", "host"], "--p"))
             self.assertIn("--probe", _vals(["seed", "host"], "--p"))
             self.assertIn("--unified", _vals(["seed", "host"], "--u"))
             self.assertIn("--classic", _vals(["seed", "host"], "--c"))
             self.assertIn("--classic", _vals(["wish"], "--c"))
             self.assertIn("--single-file", _vals(["garden", "export"], "--s"))
+            self.assertNotIn("--no-lock", _vals(["garden", "export"], "--"))
             self.assertEqual(_vals(["garden", "export"], ""), [completions.FILE_DIRECTIVE])
             for dflag in ("--dry-run", "--show-compiled", "--prune-legacy", "--out", "--json"):
                 self.assertIn(dflag, _vals(["garden", "migrate"], "--"))
@@ -119,8 +120,10 @@ class TestMultiShellCompletions(unittest.TestCase):
             self.assertEqual(_vals(["seed", "host", "--ssh-key"], ""), [])
             self.assertEqual(_vals(["garden", "deploy", "--ssh-key"], ""), [completions.FILE_DIRECTIVE])
             self.assertIn("mybox", _vals(["seed", "host", "--from"], ""))
-            for gsub in ("status", "doctor", "bloom", "update", "clone", "link", "deploy", "lock", "export", "migrate"):
-                self.assertIn(gsub, _vals(["garden"], ""))
+            garden_subs = _vals(["garden"], "")
+            for gsub in ("status", "doctor", "bloom", "update", "clone", "link", "deploy", "export", "migrate"):
+                self.assertIn(gsub, garden_subs)
+            self.assertNotIn("lock", garden_subs)
             self.assertEqual(_vals(["garden", "link"], ""), [completions.FILE_DIRECTIVE])
             self.assertIn("list", _vals(["mix"], ""))
             self.assertIn("core", _vals(["mix", "list", "--tier"], ""))
@@ -131,25 +134,14 @@ class TestMultiShellCompletions(unittest.TestCase):
             self.assertIn("crossdev", _vals(["weave"], ""))
             self.assertIn("--bloom", _vals(["weave"], "--"))
             self.assertIn("--diff", _vals(["bloom"], "--d"))
-            self.assertIn("--no-ring", _vals(["bloom"], "--n"))
+            self.assertNotIn("--no-ring", _vals(["bloom"], "--"))
             self.assertIn("--weave", _vals(["bloom"], "--w"))
             self.assertIn("realm", _vals(["bloom"], ""))
             self.assertIn("veil", _vals(["bloom"], ""))
             self.assertIn("zsh", _vals(["completions"], ""))
             self.assertIn("bash", _vals(["completions"], ""))
 
-            # Dynamic completions: rings rollback/diff, veil secrets, garden lock
-            rings_dir = base / "rings"
-            rings_dir.mkdir()
-            for rname in ("ring-0001.json", "ring-0002.json", "ring-0010.json", "notes.json"):
-                (rings_dir / rname).write_text("{}\n", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"LOCEZOS_RINGS_DIR": str(rings_dir)}):
-                self.assertIn("rollback", _vals(["rings"], ""))
-                self.assertEqual(_vals(["rings", "rollback"], ""), ["10", "2", "1"])
-                self.assertEqual(_vals(["rings", "rollback", "2"], ""), [])
-                self.assertEqual(_vals(["rings", "diff"], ""), ["10", "2", "1"])
-                self.assertEqual(_vals(["rings", "diff", "10"], ""), ["2", "1"])
-                self.assertEqual(_vals(["rings", "diff", "10", "2"], ""), [])
+            # Dynamic completions: veil secrets
             sdir = ctx.garden_root / "hosts" / "mybox" / "secrets"
             sdir.mkdir(parents=True, exist_ok=True)
             (sdir / "api_token.age").write_text("age-encryption.org/v1\nbody\n", encoding="utf-8")
@@ -159,9 +151,6 @@ class TestMultiShellCompletions(unittest.TestCase):
             self.assertEqual(_vals(["--host", "mybox", "veil", "seal"], ""), ["api_token", "wg0.key"])
             self.assertEqual(_vals(["--host", "mybox", "veil", "seal", "api_token"], ""), [completions.FILE_DIRECTIVE])
             self.assertEqual(_vals(["veil", "init", "--ssh"], ""), [completions.FILE_DIRECTIVE])
-            self.assertEqual(_vals(["garden", "lock", "check", "--file"], ""), [completions.FILE_DIRECTIVE])
-            for lsub in ("lock", "check", "sync"):
-                self.assertIn(lsub, _vals(["garden", "lock"], ""))
 
             # mix context-aware completions (add skips active mixins; rm includes active + inherited pkgs)
             add_vals = _vals(["--host", "mybox", "mix", "add"], "")
@@ -197,33 +186,44 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
     def test_parser_all_subcommands_and_lazy_handlers(self) -> None:
         parser = cli.build_parser(prog="locezos", brand="LocezOS")
 
-        # Root --help shows exact 4 semantic groups & 13 visible commands, never hidden completions or retired commands
+        # Root --help shows exact 4 semantic groups & 12 visible commands, never hidden completions or retired commands
+        visible_12 = ("seed", "wish", "mix", "bloom", "weave", "prune", "gather", "card", "status", "doctor", "veil", "garden")
+        self.assertEqual([k for k, v in completions.CLI_SCHEMA["subs"].items() if not v.get("hidden")], list(visible_12))
+        self.assertTrue(completions.CLI_SCHEMA["subs"]["completions"].get("hidden"))
         help_txt = parser.format_help()
-        for grp in ("Create & Compose:", "Apply & Maintain:", "Inspect & Diagnose:", "History, Secrets & Fleet:"):
+        for grp in ("Create & Compose:", "Apply & Maintain:", "Inspect & Diagnose:", "Secrets & Fleet:"):
             self.assertIn(grp, help_txt)
-        for cmd in ("seed", "wish", "mix", "bloom", "weave", "prune", "gather", "card", "status", "doctor", "rings", "veil", "garden"):
+        for cmd in visible_12:
             self.assertRegex(help_txt, rf"(?m)^  {cmd}\s+")
         self.assertNotRegex(help_txt, r"(?m)^  completions\s+")
         retired_cmds = (
-            "awaken", "bouquet", "amber", "distill", "rewind", "init", "lint", "verify",
+            "rings", "awaken", "bouquet", "amber", "distill", "rewind", "init", "lint", "verify",
             "diff", "deploy", "update", "mixins", "probe", "context", "check", "seal", "crossdev",
         )
         for retired in retired_cmds:
             self.assertNotRegex(help_txt, rf"(?m)^  {retired}\s+")
             self.assertNotIn(retired, completions.CLI_SCHEMA["subs"])
 
-        # All 17 retired top-level commands return exit code 2 (both main() and parse_cli_args())
-        for retired in retired_cmds:
+        # All retired top-level commands AND removed subcommands/flags (`rings`, `garden lock`, `--no-ring`, `--no-lock`) exit 2
+        rejected_invocations = [
+            *([retired] for retired in retired_cmds),
+            ["rings", "list"],
+            ["garden", "lock"],
+            ["garden", "lock", "check"],
+            ["bloom", "--no-ring"],
+            ["garden", "export", "/tmp/x", "--no-lock"],
+        ]
+        for bad_argv in rejected_invocations:
             with mock.patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()), self.assertRaises(SystemExit) as cm_p:
-                cli.parse_cli_args(parser, [retired])
-            self.assertEqual(cm_p.exception.code, 2, f"retired command {retired!r} did not exit 2 in parser")
+                cli.parse_cli_args(parser, bad_argv)
+            self.assertEqual(cm_p.exception.code, 2, f"rejected argv {bad_argv!r} did not exit 2 in parser")
             with (
                 mock.patch.object(cli, "_try_dispatch_plugin", return_value=None),
                 mock.patch("sys.stderr", new_callable=lambda: __import__("io").StringIO()),
                 self.assertRaises(SystemExit) as cm_m,
             ):
-                cli.main([retired])
-            self.assertEqual(cm_m.exception.code, 2, f"retired command {retired!r} did not exit 2 in cli.main")
+                cli.main(bad_argv)
+            self.assertEqual(cm_m.exception.code, 2, f"rejected argv {bad_argv!r} did not exit 2 in cli.main")
 
         cases = [
             (["seed"], "seed"),
@@ -255,7 +255,7 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (["bloom", "kernel", "--dry-run", "--diff"], "bloom"),
             (["bloom", "realm", "--dry-run"], "bloom"),
             (["bloom", "veil", "--dry-run"], "bloom"),
-            (["bloom", "--no-ring", "--note", "first light", "--weave", "-y"], "bloom"),
+            (["bloom", "--weave", "-y"], "bloom"),
             (["weave"], "weave"),
             (["weave", "world", "--sync", "--bloom", "--yes"], "weave"),
             (["weave", "crossdev", "--dry-run"], "weave"),
@@ -270,16 +270,6 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (["doctor", "check", "--json", "--strict"], "doctor"),
             (["doctor", "lint", "--strict"], "doctor"),
             (["doctor", "verify", "--weave", "--no-strict", "--json"], "doctor"),
-            (["rings"], "rings"),
-            (["rings", "--json"], "rings"),
-            (["rings", "list", "--json"], "rings"),
-            (["rings", "diff"], "rings"),
-            (["rings", "diff", "1", "2", "--json"], "rings"),
-            (["rings", "--json", "diff", "1", "2"], "rings"),
-            (["rings", "rollback"], "rings"),
-            (["rings", "rollback", "2", "--dry-run", "-y", "--json"], "rings"),
-            (["rings", "--json", "rollback", "2"], "rings"),
-            (["rings", "prune", "--keep", "5", "--dry-run", "--json"], "rings"),
             (["veil"], "veil"),
             (["veil", "--json"], "veil"),
             (["veil", "init", "--ssh", "/tmp/id.pub", "--key", "/tmp/veil.key", "--force"], "veil"),
@@ -294,12 +284,7 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (["garden", "clone", "https://example.com/my-blooms.git", "/tmp/my-blooms", "--no-link"], "garden"),
             (["garden", "link", "/tmp/my-blooms"], "garden"),
             (["garden", "deploy", "root@example.com", "--host", "edge", "--reinstall", "--no-pull-back", "--dry-run"], "garden"),
-            (["garden", "lock"], "garden"),
-            (["garden", "lock", "--json"], "garden"),
-            (["garden", "lock", "lock", "--file", "/tmp/a.lock", "--json"], "garden"),
-            (["garden", "lock", "--file", "/tmp/a.lock", "check", "--strict", "--json"], "garden"),
-            (["garden", "lock", "sync", "--dry-run", "--force", "--file", "/tmp/a.lock", "--json"], "garden"),
-            (["garden", "export", "/tmp/box.tar.gz", "--no-lock", "--single-file", "--json"], "garden"),
+            (["garden", "export", "/tmp/box.tar.gz", "--single-file", "--json"], "garden"),
             (["garden", "migrate"], "garden"),
             (["garden", "migrate", "--dry-run", "--show-compiled", "--prune-legacy", "--out", "/tmp/h.toml", "--json"], "garden"),
             (["completions", "zsh", "--name", "myos"], "completions"),
@@ -310,21 +295,15 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             self.assertEqual(ns.command, expected_cmd)
             self.assertTrue(callable(cli.resolve_handler(ns.handler)))
 
-        # Verify exact attribute contracts for 13-command CLI handlers
-        ns_bl = cli.parse_cli_args(parser, ["bloom", "--no-ring", "--note", "v1", "--weave", "-y"])
-        self.assertEqual((ns_bl.target, ns_bl.no_ring, ns_bl.note, ns_bl.weave, ns_bl.yes), ("all", True, "v1", True, True))
+        # Verify exact attribute contracts for 12-command CLI handlers
+        ns_bl = cli.parse_cli_args(parser, ["bloom", "--weave", "-y"])
+        self.assertEqual((ns_bl.target, ns_bl.weave, ns_bl.yes), ("all", True, True))
         ns_wv = cli.parse_cli_args(parser, ["weave", "crossdev", "--bloom", "--dry-run"])
         self.assertEqual((ns_wv.scope, ns_wv.bloom, ns_wv.dry_run), ("crossdev", True, True))
-        ns_rg = cli.parse_cli_args(parser, ["rings", "--json", "diff", "1", "2"])
-        self.assertEqual((ns_rg.rings_action, ns_rg.a, ns_rg.b, ns_rg.json), ("diff", 1, 2, True))
-        ns_rb = cli.parse_cli_args(parser, ["rings", "rollback", "3", "--dry-run", "-y", "--json"])
-        self.assertEqual((ns_rb.rings_action, ns_rb.target_id, ns_rb.dry_run, ns_rb.yes, ns_rb.json), ("rollback", 3, True, True, True))
         ns_vl = cli.parse_cli_args(parser, ["veil", "seal", "tok", "/tmp/in", "--recipient", "age1abc"])
         self.assertEqual((ns_vl.veil_action, ns_vl.name, ns_vl.src_file, ns_vl.recipient), ("seal", "tok", "/tmp/in", "age1abc"))
-        ns_lk = cli.parse_cli_args(parser, ["garden", "lock", "--file", "/tmp/x.lock", "check", "--strict", "--json"])
-        self.assertEqual((ns_lk.garden_action, ns_lk.amber_action, ns_lk.file, ns_lk.strict, ns_lk.json), ("lock", "check", "/tmp/x.lock", True, True))
-        ns_ex = cli.parse_cli_args(parser, ["garden", "export", "/tmp/out.tar.gz", "--no-lock", "--single-file", "--json"])
-        self.assertEqual((ns_ex.garden_action, ns_ex.dest, ns_ex.no_lock, ns_ex.single_file, ns_ex.json), ("export", "/tmp/out.tar.gz", True, True, True))
+        ns_ex = cli.parse_cli_args(parser, ["garden", "export", "/tmp/out.tar.gz", "--single-file", "--json"])
+        self.assertEqual((ns_ex.garden_action, ns_ex.dest, ns_ex.single_file, ns_ex.json), ("export", "/tmp/out.tar.gz", True, True))
         self.assertFalse(cli.parse_cli_args(parser, ["garden", "export", "/tmp/out"]).single_file)
         ns_mg = cli.parse_cli_args(parser, ["garden", "migrate", "--dry-run", "--show-compiled", "--prune-legacy", "--out", "/tmp/x.toml", "--json"])
         self.assertEqual((ns_mg.garden_action, ns_mg.dry_run, ns_mg.show_compiled, ns_mg.prune_legacy, ns_mg.out, ns_mg.json), ("migrate", True, True, True, "/tmp/x.toml", True))
@@ -407,7 +386,7 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
                 '[network]\nssh_port = 2222\n\n'
                 '[system]\nhostname = "box"\ntimezone = "Asia/Tokyo"\nlocale = "en_US.UTF-8"\nkeymap = "us"\nkernel = "uki"\n\n'
                 '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nssh_keys = ["github:octocat"]\nsudo = "wheel"\n\n'
-                '[storage]\ntrim = true\nbtrfs_snapshots = "snapper"\n',
+                '[storage]\ntrim = true\n',
                 encoding="utf-8",
             )
             (hdir / "veil.pub").write_text("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n", encoding="utf-8")
@@ -418,9 +397,9 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             # Valid realm + valid .age ciphertext (even with bytes matching IP text) must be spotless!
             self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
 
-            # Invalid realm + plaintext leaks in secrets/ + secret key in veil.pub must fail lint!
+            # Invalid realm + obsolete btrfs_snapshots + plaintext leaks in secrets/ + secret key in veil.pub must fail lint!
             (hdir / "host.toml").write_text(
-                '[system]\nkernel = "invalid"\n[users.root]\nsudo = "nopasswd"\n[storage]\ntrim = "yes"\n',
+                '[system]\nkernel = "invalid"\n[users.root]\nsudo = "nopasswd"\n[storage]\ntrim = "yes"\nbtrfs_snapshots = "snapper"\n',
                 encoding="utf-8",
             )
             (sdir / "leak.txt").write_text("LAN=192.168.1.50\n", encoding="utf-8")
@@ -431,6 +410,7 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             self.assertIn("ERROR:hosts/box/host.toml:[system] invalid kernel", joined)
             self.assertIn("ERROR:hosts/box/host.toml:[users.root]", joined)
             self.assertIn("ERROR:hosts/box/host.toml:[storage] invalid trim", joined)
+            self.assertIn("ERROR:hosts/box/host.toml:[storage] unknown key 'btrfs_snapshots'", joined)
             self.assertIn("ERROR:hosts/box/secrets/leak.txt:secret file must end in '.age'", joined)
             self.assertIn("ERROR:hosts/box/secrets/fake.age:not valid age ciphertext", joined)
             self.assertIn("ERROR:hosts/box/veil.pub:1:contains private key material", joined)

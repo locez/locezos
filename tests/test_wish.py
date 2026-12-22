@@ -246,7 +246,7 @@ class TestWishPureModelAndValidation(unittest.TestCase):
             self.assertEqual(parsed["users"]["alice"]["shell"], "/usr/bin/fish")
             self.assertEqual(parsed["users"]["alice"]["ssh_keys"], ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest "quoted" \\ comment'])
             self.assertEqual(parsed["network"]["ssh_port"], 2222)
-            self.assertEqual(parsed["storage"], {"trim": True, "btrfs_snapshots": "auto"})
+            self.assertEqual(parsed["storage"], {"trim": True})
             self.assertEqual(grimoire.lint_unified_manifest(parsed, all_mixins=set(d.available_mixins), reserved_repos=ctx.reserved_repos), [])
             self.assertEqual(realm.lint_host_realm(parsed), [])
 
@@ -302,7 +302,7 @@ class TestWishApplyAndNonInteractive(unittest.TestCase):
             self.assertEqual(parsed["system"], {"hostname": "starbox", "timezone": "Asia/Tokyo", "locale": "en_US.UTF-8", "keymap": "us", "kernel": "uki"})
             self.assertEqual(parsed["users"]["alice"]["ssh_keys"], ["github:locez"])
             self.assertEqual(parsed["network"]["ssh_port"], 2222)
-            self.assertEqual(parsed["storage"], {"trim": True, "btrfs_snapshots": "auto"})
+            self.assertEqual(parsed["storage"], {"trim": True})
 
             # Unified manifest lint + realm lint + compilation + repo lint all pass with 0 issues!
             self.assertEqual(grimoire.lint_unified_manifest(parsed, all_mixins=set(d.available_mixins), reserved_repos=ctx.reserved_repos), [])

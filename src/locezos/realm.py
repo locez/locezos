@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import pwd
 import re
-import shutil
 import tempfile
 from typing import Callable
 
@@ -21,8 +20,8 @@ USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z")
 SHELL_RE = re.compile(r"^/[A-Za-z0-9_./+-]+\Z")
 SSH_PUBKEY_RE = re.compile(r"^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+(?:[ \t]+[^\r\n\x00]*)?\Z")
 GITHUB_HANDLE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
-VALID_KERNELS, VALID_SUDO, VALID_SNAPSHOTS = frozenset({"bin", "uki", "custom"}), frozenset({"none", "wheel", "nopasswd"}), frozenset({"none", "auto", "btrfs", "snapper"})
-_KEYS = {k: frozenset(v.split()) for k, v in (("system", "hostname timezone locale keymap kernel"), ("user", "groups shell ssh_keys sudo"), ("storage", "trim btrfs_snapshots"))}
+VALID_KERNELS, VALID_SUDO = frozenset({"bin", "uki", "custom"}), frozenset({"none", "wheel", "nopasswd"})
+_KEYS = {k: frozenset(v.split()) for k, v in (("system", "hostname timezone locale keymap kernel"), ("user", "groups shell ssh_keys sudo"), ("storage", "trim"))}
 AUTH_KEYS_BEGIN, AUTH_KEYS_END, ZONEINFO_ROOT = "# >>> locezos-realm managed keys (do not edit inside) >>>", "# <<< locezos-realm managed keys <<<", Path("/usr/share/zoneinfo")
 
 def is_valid_ssh_pubkey(line: object) -> bool:
@@ -72,7 +71,6 @@ def lint_host_realm(host_toml_data: object) -> list[tuple[str, str]]:
     if "storage" in host_toml_data:
         _lint_table(host_toml_data["storage"], _KEYS["storage"], "[storage]", (
             ("trim", lambda v: isinstance(v, bool), "boolean"),
-            ("btrfs_snapshots", lambda v: isinstance(v, str) and v in VALID_SNAPSHOTS, "auto, btrfs, none, or snapper"),
         ), issues)
     return issues
 
@@ -93,7 +91,7 @@ def realm_services(host_cfg: dict) -> list[tuple[str, bool]]:
     """Derive declarative systemd timer/service toggles from [storage]."""
     _require_valid_realm(host_cfg)
     st = host_cfg.get("storage") or {}
-    return ([("fstrim.timer", not st["trim"])] if "trim" in st else []) + ([("snapper-timeline.timer", False), ("snapper-cleanup.timer", False)] if st.get("btrfs_snapshots") == "snapper" else [])
+    return [("fstrim.timer", not st["trim"])] if "trim" in st else []
 
 def _default_fetch_github(handle: str) -> str:
     import urllib.request
@@ -151,24 +149,15 @@ def _lookup_user(uname: str, passwd_entries: dict[str, object] | None) -> dict[s
     return {"shell": pw.pw_shell, "home": pw.pw_dir, "groups": [g.gr_name for g in all_grps if uname in g.gr_mem or g.gr_gid == pw.pw_gid], "gid": pw.pw_gid}
 
 def plan_realm(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/etc"), passwd_entries: dict[str, object] | None = None, home_root: Path | None = None, fetch_github: Callable[[str], str] | None = None) -> list[dict[str, object]]:
-    """Plan timezone symlink, generated /etc files, users/groups/shells, and authorized_keys."""
+    """Plan timezone symlink, users/groups/shells, and authorized_keys (/etc files live in managed-etc)."""
     del ctx
     host_cfg = system.load_host_config(spec)
     _require_valid_realm(host_cfg)
-    actions, er, base_home = [], etc_root.resolve(), home_root or Path("/home")
+    actions, base_home = [], home_root or Path("/home")
     if tz := (host_cfg.get("system") or {}).get("timezone"):
         tz_target, tz_link = ZONEINFO_ROOT / tz, etc_root / "localtime"
         if not (tz_link.is_symlink() and os.readlink(tz_link) == str(tz_target)):
             actions.append({"kind": "symlink", "dst": tz_link, "target": tz_target, "summary": f"timezone -> {tz}"})
-    for rel, (data, mode) in sorted(render_realm_etc(host_cfg).items()):
-        rel_p = Path(rel)
-        if rel_p.is_absolute() or ".." in rel_p.parts or not (etc_root / rel_p.parent).resolve().is_relative_to(er):
-            raise ValueError(f"realm /etc path escapes etc_root: {rel!r}")
-        dst = etc_root / rel_p
-        if dst.is_dir() and not dst.is_symlink():
-            actions.append({"kind": "etc", "action": "CONFLICT_DIR", "rel": rel, "dst": dst, "content": data, "mode": mode, "validate_sudoers": rel.startswith("sudoers.d/")})
-        elif not (dst.is_file() and not dst.is_symlink() and dst.read_bytes() == data and system.current_mode(dst) == mode):
-            actions.append({"kind": "etc", "action": "UPDATE" if (dst.exists() or dst.is_symlink()) else "NEW", "rel": rel, "dst": dst, "content": data, "mode": mode, "validate_sudoers": rel.startswith("sudoers.d/")})
     for uname, ucfg in sorted((host_cfg.get("users") or {}).items()):
         want_groups, want_shell = list(dict.fromkeys(str(g) for g in ucfg.get("groups", ()))), ucfg.get("shell")
         if (info := _lookup_user(uname, passwd_entries)) is None:
@@ -180,33 +169,29 @@ def plan_realm(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/etc"), p
             if missing or sh_chg:
                 actions.append({"kind": "user_mod", "user": uname, "groups": missing, "shell": sh_chg})
             user_home = Path(str(info["home"])) if info.get("home") else (base_home / uname)
-        if "ssh_keys" in ucfg:
-            ssh_dir, ak_path = user_home / ".ssh", user_home / ".ssh" / "authorized_keys"
-            existing = ak_path.read_text(encoding="utf-8", errors="replace") if (ak_path.is_file() and not ak_path.is_symlink()) else ""
-            desired = merge_authorized_keys(existing, resolve_ssh_keys(list(ucfg["ssh_keys"]), fetch_github=fetch_github)).encode("utf-8")
+        ssh_dir, ak_path = user_home / ".ssh", user_home / ".ssh" / "authorized_keys"
+        existing = ak_path.read_text(encoding="utf-8", errors="replace") if (ak_path.is_file() and not ak_path.is_symlink()) else ""
+        if "ssh_keys" in ucfg or AUTH_KEYS_BEGIN in existing:
+            keys = resolve_ssh_keys(list(ucfg["ssh_keys"]), fetch_github=fetch_github) if "ssh_keys" in ucfg else []
+            desired = merge_authorized_keys(existing, keys).encode("utf-8")
             dir_ok = ssh_dir.is_dir() and not ssh_dir.is_symlink() and system.current_mode(ssh_dir) == 0o700
             file_ok = ak_path.is_file() and not ak_path.is_symlink() and ak_path.read_bytes() == desired and system.current_mode(ak_path) == 0o600
             if not (dir_ok and file_ok):
                 actions.append({"kind": "ssh_keys", "user": uname, "ssh_dir": ssh_dir, "dst": ak_path, "content": desired, "dir_mode": 0o700, "file_mode": 0o600})
     return actions
 
-def _install_file(dst: Path, data: bytes, mode: int, *, owner: str = "root", group: str = "root", validate_sudoers: bool = False) -> None:
+def _install_file(dst: Path, data: bytes, mode: int, *, owner: str = "root", group: str = "root") -> None:
     fd, tmp = tempfile.mkstemp(prefix=f".{dst.name}.tmp.")
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        if validate_sudoers:
-            if not (visudo := shutil.which("visudo") or next((p for p in ("/usr/sbin/visudo", "/sbin/visudo") if Path(p).is_file()), None)):
-                raise RuntimeError(f"visudo not found; refusing to install unvalidated sudoers file {dst}")
-            if (cp := system.run([visudo, "-cf", tmp], check=False, capture=True)).returncode != 0:
-                raise ValueError(f"visudo validation failed for {dst}: {' | '.join((cp.stderr or cp.stdout).strip().splitlines()[:2])}")
         system.run(["install", "-D", "-m", f"{mode:o}", "-o", owner, "-g", group, tmp, str(dst)], sudo=True)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 def reconcile_realm(ctx: Context, spec: HostSpec, dry_run: bool = False, *, explicit: bool = False, etc_root: Path = Path("/etc"), passwd_entries: dict[str, object] | None = None, home_root: Path | None = None, fetch_github: Callable[[str], str] | None = None) -> bool:
-    """Reconcile host.toml [system], [users], and [storage] onto the live machine."""
+    """Reconcile host.toml [system] timezone symlink and [users] accounts/authorized_keys."""
     del explicit
     ui.heading(f"Host realm ({'preview, ' if dry_run else ''}host={spec.host})")
     if not (actions := plan_realm(ctx, spec, etc_root=etc_root, passwd_entries=passwd_entries, home_root=home_root, fetch_github=fetch_github)):
@@ -214,7 +199,7 @@ def reconcile_realm(ctx: Context, spec: HostSpec, dry_run: bool = False, *, expl
         return False
     if dry_run:
         for a in actions:
-            (ui.fail if a.get("action") == "CONFLICT_DIR" else ui.warn)({"symlink": f"[SYMLINK] {a.get('dst')} -> {a.get('target')}", "etc": f"[{a.get('action')}] {a.get('dst')} ({int(a.get('mode', 0)):o})", "user_add": f"[USERADD] {a.get('user')} (groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'default'})", "user_mod": f"[USERMOD] {a.get('user')} (+groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'keep'})", "ssh_keys": f"[SSH-KEYS] {a.get('dst')} ({int(a.get('file_mode', 0)):o})"}[str(a["kind"])])  # type: ignore[arg-type]
+            ui.warn({"symlink": f"[SYMLINK] {a.get('dst')} -> {a.get('target')}", "user_add": f"[USERADD] {a.get('user')} (groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'default'})", "user_mod": f"[USERMOD] {a.get('user')} (+groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'keep'})", "ssh_keys": f"[SSH-KEYS] {a.get('dst')} ({int(a.get('file_mode', 0)):o})"}[str(a["kind"])])  # type: ignore[arg-type]
         return False
     applied = 0
     for a in actions:
@@ -223,12 +208,6 @@ def reconcile_realm(ctx: Context, spec: HostSpec, dry_run: bool = False, *, expl
             if (dst := Path(str(a["dst"]))).is_dir() and not dst.is_symlink():
                 raise ValueError(f"refusing to symlink over directory: {dst}")
             system.run(["ln", "-sfn", "--", str(a["target"]), str(dst)], sudo=True)
-            applied += 1
-        elif k == "etc":
-            if a.get("action") == "CONFLICT_DIR":
-                ui.fail(f"[CONFLICT] refusing to overwrite existing directory {a['dst']}")
-                continue
-            _install_file(a["dst"], a["content"], int(a["mode"]), validate_sudoers=bool(a["validate_sudoers"]))  # type: ignore[arg-type]
             applied += 1
         elif k in ("user_add", "user_mod"):
             cmd = (["useradd", "-m"] if k == "user_add" else ["usermod"]) + (["-s", str(a["shell"])] if a["shell"] else []) + (["-G" if k == "user_add" else "-aG", ",".join(a["groups"])] if a["groups"] else [])  # type: ignore[arg-type]

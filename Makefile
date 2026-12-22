@@ -5,7 +5,7 @@ SKILLSDIR ?=
 SUDO      := $(shell [ $$(id -u) -eq 0 ] || echo sudo)
 CLI       := ./bin/locezos --host $(HOST)
 
-.PHONY: help install install-skills _install-skills-auto completions test bench lint verify context mixins card status doctor bloom bloom-dry bloom-diff diff weave weave-world crossdev crossdev-dry prune gather wish veil rings rollback lock migrate
+.PHONY: help install install-skills _install-skills-auto completions test bench lint verify context mixins card status doctor bloom bloom-dry bloom-diff diff weave weave-world crossdev crossdev-dry prune gather wish veil migrate
 
 help:
 	@$(CLI) --help
@@ -126,15 +126,6 @@ wish:
 
 veil:
 	@$(CLI) veil
-
-rings:
-	@$(CLI) rings
-
-rollback:
-	@$(CLI) rings rollback
-
-lock:
-	@$(CLI) garden lock
 
 migrate:
 	@$(CLI) garden migrate

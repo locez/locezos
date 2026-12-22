@@ -6,6 +6,8 @@ import contextlib
 from dataclasses import dataclass
 import filecmp
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -22,7 +24,10 @@ class _UnifiedStage:
     host_portage: Path
     compiled: grimoire.CompiledHost
 
+DEFAULT_PORTAGE_MANIFEST = Path("/var/lib/locezos/managed-portage.json")
+_PORTAGE_NEVER_PRUNE = frozenset({"zz-autounmask"})
 PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "mixins.toml", "hardware.toml", "presets.toml", "README.md")
+_sha256_bytes = lambda data: hashlib.sha256(data).hexdigest()
 _USE_DESC_CACHE: dict[str, str] | None = None
 _USE_EXPAND_CACHE: tuple[str, ...] | None = None
 _PVR_RE = re.compile(r"^\d+(?:\.\d+)*[a-z]?(?:_(?:alpha|beta|pre|rc|p)\d*)*(?:-r\d+)?\Z")
@@ -57,13 +62,6 @@ def _walk_entries(root: Path, excludes: tuple[str, ...], prefix: Path | None = N
         except OSError:
             continue
     return out
-def _plan_file_sync(label: str, src: Path, dst: Path) -> list[str]:
-    if not dst.is_file():
-        return [f"{label}: [NEW]    {src.name}"]
-    try:
-        return [] if src.stat().st_size == dst.stat().st_size and filecmp.cmp(src, dst, shallow=False) else [f"{label}: [UPDATE] {src.name}"]
-    except OSError:
-        return [f"{label}: [CHECK]  {src.name}"]
 def _plan_dir_sync(label: str, srcs: list[Path], dst: Path, *, excludes: tuple[str, ...] = (), prefix_name: bool = False) -> list[str]:
     if not dst.is_dir():
         return [] if not srcs else [f"[NEW]    {dst}/"]
@@ -136,7 +134,60 @@ def _portage_stage(ctx: Context, spec: HostSpec):
                     shutil.copyfile(fp, out_f)
         yield _UnifiedStage(rstage, hport, compiled)
 
-def _plan_portage_ops(ctx: Context, spec: HostSpec, *, stage: _UnifiedStage | None = None) -> tuple[list[str], list[tuple]]:
+def resolve_portage_manifest_path(ctx: Context | None = None, manifest_path: Path | str | None = None) -> Path:
+    if manifest_path is not None:
+        return Path(manifest_path).expanduser()
+    if env_dir := os.environ.get("LOCEZOS_STATE_DIR", "").strip():
+        return Path(env_dir).expanduser() / "managed-portage.json"
+    if ctx is not None and ctx.etc_manifest_path != Path("/var/lib/locezos/managed-etc.json"):
+        return ctx.etc_manifest_path.parent / "managed-portage.json"
+    if ctx is not None and ctx.portage_dst != config.PORTAGE_DST:
+        return ctx.portage_dst.parent / ".managed-portage.json"
+    return DEFAULT_PORTAGE_MANIFEST
+
+def load_portage_manifest(path: Path) -> dict[str, str]:
+    try:
+        f = json.loads(path.read_text(encoding="utf-8")).get("files", {}) if path.is_file() else {}
+        return {k: str(v) for k, v in f.items() if system.is_canonical_rel(k)} if isinstance(f, dict) else {}
+    except Exception:
+        return {}
+
+def save_portage_manifest(path: Path, files: dict[str, str], *, sudo: bool | None = None) -> None:
+    payload = (json.dumps({"files": dict(sorted(files.items()))}, indent=2) + "\n").encode("utf-8")
+    system.atomic_write_bytes(path, payload, 0o644, sudo=sudo)
+
+def _entry_fingerprint(path: Path) -> str:
+    return f"symlink:{os.readlink(path)}" if path.is_symlink() else _sha256_bytes(path.read_bytes())
+
+def _collect_portage_entries(spec: HostSpec, stage: _UnifiedStage | None) -> dict[Path, tuple[bool, str | int, Path]]:
+    wanted: dict[Path, tuple[bool, str | int, Path]] = {}
+    if stage is not None:
+        rc_dirs = [*([stage.host_portage / "repos.conf"] if (stage.host_portage / "repos.conf").is_dir() else ()), *(b / "repos.conf" for b in (*reversed(spec.common_dirs[1:]), *reversed(spec.active_mixins), *spec.common_dirs[:1]) if (b / "repos.conf").is_dir())]
+    else:
+        rc_dirs = repos_conf_dirs(spec)
+    for sr in rc_dirs:
+        for rel, meta in _walk_entries(sr, (), Path("repos.conf")).items():
+            wanted.setdefault(rel, meta)
+    for fn in config.PORTAGE_FILES:
+        src = (stage.host_portage / fn) if (stage is not None and (stage.host_portage / fn).is_file()) else (spec.host_dir / fn)
+        if src.is_symlink():
+            wanted[Path(fn)] = (True, os.readlink(src), src)
+        elif src.is_file():
+            wanted[Path(fn)] = (False, src.stat().st_size, src)
+    for d in config.PORTAGE_DIRS:
+        sdir = (stage.host_portage / d) if (stage is not None and d in ("binrepos.conf", "package.accept_keywords")) else (spec.host_dir / d)
+        if sdir.is_dir():
+            for rel, meta in _walk_entries(sdir, config.PORTAGE_EXCLUDES, Path(d)).items():
+                wanted.setdefault(rel, meta)
+    return wanted
+
+def _plan_portage_ops(
+    ctx: Context,
+    spec: HostSpec,
+    *,
+    stage: _UnifiedStage | None = None,
+    manifest_path: Path | str | None = None,
+) -> tuple[list[str], list[tuple], dict[str, str], dict[str, str]]:
     changes, ops = [], []
     def add(diff: list[str], op: tuple) -> None:
         if diff:
@@ -153,67 +204,128 @@ def _plan_portage_ops(ctx: Context, spec: HostSpec, *, stage: _UnifiedStage | No
     want_prof, plink = f"../../{ctx.garden_repo_dst.relative_to('/')}/profiles/hosts/{spec.host}", ctx.portage_dst / "make.profile"
     if (cur_prof := os.readlink(plink) if plink.is_symlink() else "none") != want_prof:
         add([f"profile: {cur_prof} -> {want_prof}"], ("symlink", want_prof, plink))
-    if stage is not None:
-        rc_dirs = [*( [stage.host_portage / "repos.conf"] if (stage.host_portage / "repos.conf").is_dir() else () ), *(b / "repos.conf" for b in (*reversed(spec.common_dirs[1:]), *reversed(spec.active_mixins), *spec.common_dirs[:1]) if (b / "repos.conf").is_dir())]
-    else:
-        rc_dirs = repos_conf_dirs(spec)
-    add(_plan_dir_sync("repos", rc_dirs, rdst := ctx.portage_dst / "repos.conf"), ("dir", [f"{d}/" for d in rc_dirs], rdst, ()))
-    for fn in config.PORTAGE_FILES:
-        src = (stage.host_portage / fn) if (stage is not None and (stage.host_portage / fn).is_file()) else (spec.host_dir / fn)
-        if src.is_file():
-            add(_plan_file_sync("portage", src, dst := ctx.portage_dst / fn), ("file", src, dst))
-    for d in config.PORTAGE_DIRS:
-        ddir = ctx.portage_dst / d
-        if stage is not None and d in ("binrepos.conf", "package.accept_keywords"):
-            sdir = stage.host_portage / d
+
+    wanted = _collect_portage_entries(spec, stage)
+    wanted_hashes: dict[str, str] = {}
+    wanted_rels: set[str] = set()
+    for rel in sorted(wanted):
+        is_lnk, val, src = wanted[rel]
+        rstr, dst = rel.as_posix(), ctx.portage_dst / rel
+        wanted_rels.add(rstr)
+        lbl = "portage" if len(rel.parts) == 1 else ("repos" if rel.parts[0] == "repos.conf" else rel.parts[0])
+        disp = rel.name if len(rel.parts) == 1 else rel.relative_to(rel.parts[0]).as_posix()
+        want_fp = f"symlink:{val}" if is_lnk else _sha256_bytes(src.read_bytes())
+        if dst.is_dir() and not dst.is_symlink():
+            changes.append(f"[CONFLICT] {dst}")
+            continue
+        if rel.name not in _PORTAGE_NEVER_PRUNE:
+            wanted_hashes[rstr] = want_fp
+        if not dst.exists() and not dst.is_symlink():
+            add([f"{lbl}: [NEW]    {disp}"], ("file", src, dst))
+        elif is_lnk:
+            if not dst.is_symlink() or os.readlink(dst) != val:
+                add([f"{lbl}: [UPDATE] {disp}"], ("file", src, dst))
+        elif dst.is_symlink() or not dst.is_file():
+            add([f"{lbl}: [UPDATE] {disp}"], ("file", src, dst))
         else:
-            sdir = spec.host_dir / d
-        if sdir.is_dir():
-            add(_plan_dir_sync(d, [sdir], ddir, excludes=config.PORTAGE_EXCLUDES), ("dir", [f"{sdir}/"], ddir, config.PORTAGE_EXCLUDES))
-        elif ddir.is_dir():
-            add(_plan_dir_sync(d, [], ddir, excludes=config.PORTAGE_EXCLUDES), ("prune_dir", ddir, config.PORTAGE_EXCLUDES))
+            try:
+                if dst.stat().st_size != val or not filecmp.cmp(src, dst, shallow=False):
+                    add([f"{lbl}: [UPDATE] {disp}"], ("file", src, dst))
+            except OSError:
+                add([f"{lbl}: [CHECK]  {disp}"], ("file", src, dst))
+
+    mpath = resolve_portage_manifest_path(ctx, manifest_path)
+    old_manifest = load_portage_manifest(mpath)
+    kept_modified: dict[str, str] = {}
+    pr = ctx.portage_dst.resolve()
+    for rstr, rhash in sorted(old_manifest.items()):
+        if not system.is_canonical_rel(rstr):
+            continue
+        rp = Path(rstr)
+        if rp.as_posix() in wanted_rels:
+            continue
+        if rp.name in _PORTAGE_NEVER_PRUNE or rp.parts[0] in ("make.profile", "gnupg") or _excluded(rp.name, rstr, False, config.PORTAGE_EXCLUDES):
+            continue
+        dst = ctx.portage_dst / rp
+        if (not dst.exists() and not dst.is_symlink()) or (dst.is_dir() and not dst.is_symlink()):
+            continue
+        if not dst.parent.resolve().is_relative_to(pr) or (not dst.is_symlink() and not dst.resolve().is_relative_to(pr)):
+            continue
+        try:
+            disk_fp = _entry_fingerprint(dst)
+        except OSError:
+            continue
+        if disk_fp == rhash:
+            add([f"[PRUNE] {dst}"], ("prune_file", rstr, dst))
+        else:
+            changes.append(f"[KEEP_MODIFIED] {dst}")
+            kept_modified[rstr] = rhash
+
     has_binrepos = (stage.host_portage / "binrepos.conf").is_dir() if stage is not None else (spec.host_dir / "binrepos.conf").is_dir()
     if has_binrepos and not (ctx.portage_dst / "gnupg").is_dir():
         add([f"[INIT]   {ctx.portage_dst / 'gnupg'} (run 'getuto' for signed binpkgs)"], ("getuto",))
-    return changes, ops
+    return changes, ops, old_manifest, {**wanted_hashes, **kept_modified}
 
-def plan_portage(ctx: Context, spec: HostSpec) -> list[str]:
+def plan_portage(ctx: Context, spec: HostSpec, *, manifest_path: Path | str | None = None) -> list[str]:
     with _portage_stage(ctx, spec) as stage:
-        return _plan_portage_ops(ctx, spec, stage=stage)[0]
+        return _plan_portage_ops(ctx, spec, stage=stage, manifest_path=manifest_path)[0]
 def _rsync(srcs: list[str], dst: Path, *, excludes: tuple[str, ...] = (), is_file: bool = False) -> None:
     if not is_file:
         system.run(["mkdir", "-p", str(dst)], sudo=True)
     excl = [a for p in excludes for a in ("--exclude", p)]
     system.run(["rsync", "-rlpci", *([] if is_file else ["--delete"]), *excl, "--chown=root:root", "--chmod=" + ("F644" if is_file else "D755,F644"), *srcs, str(dst) if is_file else f"{dst}/"], sudo=True)
-def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool) -> bool:
+def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool, manifest_path: Path | str | None = None) -> bool:
     ui.heading(f"Portage ({'preview, ' if dry_run else ''}host={spec.host})")
+    mpath = resolve_portage_manifest_path(ctx, manifest_path)
     with _portage_stage(ctx, spec) as stage:
-        changes, ops = _plan_portage_ops(ctx, spec, stage=stage)
+        changes, ops, old_manifest, new_manifest = _plan_portage_ops(ctx, spec, stage=stage, manifest_path=mpath)
         if not changes:
+            if not dry_run and not mpath.is_file() and new_manifest:
+                save_portage_manifest(mpath, new_manifest)
             ui.ok("Portage profile & /etc/portage are already in bloom")
             return False
         if dry_run:
             for ch in changes:
                 ui.warn(ch)
-            return True
+            return bool(ops)
+        for ch in changes:
+            if ch.startswith(("[KEEP_MODIFIED]", "[CONFLICT]")):
+                (ui.fail if ch.startswith("[CONFLICT]") else ui.warn)(ch)
+        if not ops:
+            return False
+        pr = ctx.portage_dst.resolve()
         for op in ops:
             if op[0] == "dir":
                 _rsync(op[1], op[2], excludes=op[3])
             elif op[0] == "file":
+                if not op[2].parent.is_dir():
+                    system.run(["mkdir", "-p", str(op[2].parent)], sudo=True)
                 _rsync([str(op[1])], op[2], is_file=True)
             elif op[0] == "symlink":
+                if not op[2].parent.is_dir():
+                    system.run(["mkdir", "-p", str(op[2].parent)], sudo=True)
                 system.run(["ln", "-sfn", op[1], str(op[2])], sudo=True)
-            elif op[0] == "prune_dir":
-                with tempfile.TemporaryDirectory() as empty:
-                    _rsync([f"{empty}/"], op[1], excludes=op[2])
-                if op[1].is_dir() and not any(os.scandir(op[1])):
-                    system.run(["rmdir", str(op[1])], sudo=True, check=False)
+            elif op[0] == "prune_file":
+                dst = op[2]
+                system.run(["rm", "-f", str(dst)], sudo=True)
+                cur = dst.parent
+                while cur.resolve() != pr and cur.resolve().is_relative_to(pr):
+                    if cur.is_dir() and not cur.is_symlink():
+                        with os.scandir(cur) as it:
+                            is_empty = next(it, None) is None
+                        if is_empty:
+                            system.run(["rmdir", str(cur)], sudo=True, check=False)
+                            cur = cur.parent
+                            continue
+                    break
             elif op[0] == "getuto":
                 if shutil.which("getuto"):
                     ui.info("Initializing /etc/portage/gnupg via getuto for signed binpkgs")
                     system.run(["getuto"], sudo=True)
                 else:
                     ui.warn("getuto not found; install app-portage/getuto and run 'sudo getuto' for signed binpkgs")
+        if new_manifest != old_manifest or (not mpath.is_file() and new_manifest):
+            save_portage_manifest(mpath, new_manifest)
     ui.ok(f"Synced Portage config for host={spec.host}")
     return True
 

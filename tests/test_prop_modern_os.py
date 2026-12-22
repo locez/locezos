@@ -1,12 +1,12 @@
-"""Property-based & stateful model tests for Phase 4 modern OS & Phase 5 Grimoire pillars.
+"""Property-based tests for LocezOS realm, veil, bouquet export, wish, grimoire & deletion convergence.
 
 Covers:
-1. `chrono.py`   — `RingsStateMachine` (`RuleBasedStateMachine`) + adversarial rewind security
-2. `realm.py`    — `[system]`/`[users]`/`[storage]` lint, `0440` sudoers, `authorized_keys` markers & injection defense
-3. `veil.py`     — secret name & ciphertext validation, `lint_secrets_dir`, `reveal_secrets` `0700`/`0400` & containment
-4. `amber.py`    — lockfile TOML round-trip/determinism, single-byte tamper detection, `export_bouquet` privacy guard
-5. `wish.py`     — `WishDraft` -> `render_host_toml` TOML validity & `realm.lint_host_realm` compliance
-6. `grimoire.py` — `dump_host_toml` round-trip, adversarial `[etc]` validation, `make_conf`/`hardware` injection & jobs, unified `HostDraft` CRUD
+1. `realm.py`    — `[system]`/`[users]`/`[storage]` lint, `0440` sudoers via managed-etc, `authorized_keys` markers & injection defense
+2. `veil.py`     — secret name & ciphertext validation, `lint_secrets_dir`, `reveal_secrets` `0700`/`0400` & containment
+3. `amber.py`    — `host_recipe_digest` single-byte tamper detection & `export_bouquet` privacy guard
+4. `wish.py`     — `WishDraft` -> `render_host_toml` TOML validity & `realm.lint_host_realm` compliance
+5. `grimoire.py` — `dump_host_toml` round-trip, adversarial `[etc]` validation, `make_conf`/`hardware` injection & jobs, unified `HostDraft` CRUD
+6. Path-Independence — shrinking property verifying `bloom(bloom(S, C1), C2) == bloom(S, C2)` across Portage, `/etc`+`realm` & systemd services
 """
 
 from __future__ import annotations
@@ -15,11 +15,10 @@ import base64
 import contextlib
 import hashlib
 import io
-import json
 import os
 from pathlib import Path
-import random
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -34,25 +33,21 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import amber, chrono, draft, grimoire, layers, mix_ops, mixins, portage, realm, system, veil, wish
+from locezos import amber, draft, grimoire, layers, mixins, portage, realm, system, veil, wish
 from locezos.context import Context
 
-from helpers import make_host_ctx
+from helpers import make_host_ctx, make_temp_repo
 from prop_engine import (
-    RuleBasedStateMachine,
     Strategy,
     booleans,
     dicts,
     fixed_dicts,
     integers,
-    invariant,
     just,
     lists,
     one_of,
     optional,
     property_test,
-    rule,
-    run_state_machine,
     sampled_from,
     text,
     tuples,
@@ -355,12 +350,9 @@ def st_valid_realm_cfg() -> Strategy[dict]:
     stor_cfg = fixed_dicts({
         "has_trim": booleans(),
         "trim": booleans(),
-        "has_snap": booleans(),
-        "btrfs_snapshots": sampled_from(("none", "auto", "btrfs", "snapper")),
     }).map(
         lambda d: {
             **({"trim": d["trim"]} if d["has_trim"] else {}),
-            **({"btrfs_snapshots": d["btrfs_snapshots"]} if d["has_snap"] else {}),
         }
     )
 
@@ -391,7 +383,7 @@ def st_adversarial_realm_cfg() -> Strategy[dict]:
         sampled_from(("gentoo", "invalid", "", True)).map(lambda k: {"system": {"kernel": k}}),
         sampled_from(("root", "all", "", True)).map(lambda s: {"users": {"alice": {"sudo": s}}}),
         sampled_from((1, 0, "true", "yes")).map(lambda t: {"storage": {"trim": t}}),
-        sampled_from(("zfs", "lvm", "", True)).map(lambda b: {"storage": {"btrfs_snapshots": b}}),
+        sampled_from(("none", "auto", "btrfs", "snapper", "zfs", "lvm", "", True)).map(lambda b: {"storage": {"btrfs_snapshots": b}}),
         sampled_from(("-wheel", "BadGroup", "a/b", "grp\n")).map(lambda g: {"users": {"alice": {"groups": [g]}}}),
         just({"system": {"unknown_key": "x"}}),
         just({"users": {"alice": {"unknown_key": "x"}}}),
@@ -452,424 +444,8 @@ def st_invalid_age_ciphertext() -> Strategy[bytes]:
     )
 
 
-def st_amber_lock_dict() -> Strategy[dict]:
-    hex_rev = one_of(just(""), text(_HEX_CHARS, min_size=40, max_size=40))
-    url_str = one_of(
-        just(""),
-        st_ident().map(lambda s: f"https://github.com/example/{s}.git"),
-        just('https://example.org/repo "quoted"\\path'),
-    )
-    ts_str = one_of(
-        just(""),
-        sampled_from((
-            "Tue, 22 Dec 2026 12:00:00 +0000",
-            "Wed, 23 Dec 2026 00:00:00 +0000",
-        )),
-        text(ALNUM + " ,:+-\t\"\\", min_size=1, max_size=24),
-    )
-    overlay_entry = fixed_dicts({"rev": hex_rev, "uri": url_str})
-    host_entry = fixed_dicts({
-        "arch": sampled_from(("amd64", "arm64")),
-        "digest": text(_HEX_CHARS, min_size=64, max_size=64),
-        "mixins": lists(sampled_from(("base", "tools", "dev", "hardening", "boot-uki")), min_size=0, max_size=4, unique_by=lambda x: x),
-    })
-    return fixed_dicts({
-        "schema_version": just(amber.LOCK_SCHEMA_VERSION),
-        "locezos": fixed_dicts({"rev": hex_rev, "url": url_str}),
-        "has_garden": booleans(),
-        "garden": fixed_dicts({"name": st_repo_name(valid=True), "rev": hex_rev, "url": url_str}),
-        "gentoo": fixed_dicts({"timestamp": ts_str}),
-        "overlays": dicts(st_repo_name(valid=True), overlay_entry, min_size=0, max_size=3),
-        "hosts": dicts(st_host_name(valid=True), host_entry, min_size=0, max_size=3),
-    }).map(
-        lambda d: {
-            "schema_version": d["schema_version"],
-            "locezos": d["locezos"],
-            **({"garden": d["garden"]} if d["has_garden"] else {}),
-            "gentoo": d["gentoo"],
-            "overlays": d["overlays"],
-            "hosts": d["hosts"],
-        }
-    )
-
-
-def st_privacy_leak_payload() -> Strategy[tuple[str, str]]:
-    pem = sampled_from(("PRIVATE KEY", "RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "EC PRIVATE KEY")).map(
-        lambda kind: ("private key", f"-----BEGIN {kind}-----\nMIIFAKEKEYDATA\n-----END {kind}-----\n")
-    )
-    token = one_of(
-        text(ALNUM + "ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=22, max_size=28).map(lambda s: ("secret token", f"TOKEN=ghp_{s}\n")),
-        text(ALNUM + "ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=22, max_size=28).map(lambda s: ("secret token", f"OPENAI=sk-{s}\n")),
-        text("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=16, max_size=16).map(lambda s: ("secret token", f"AWS=AKIA{s}\n")),
-    )
-    rfc1918 = one_of(
-        tuples(integers(0, 255), integers(0, 255), integers(1, 254)).map(
-            lambda t: ("RFC1918 LAN IP", f"gateway = 10.{t[0]}.{t[1]}.{t[2]}\n")
-        ),
-        tuples(integers(0, 255), integers(1, 254)).map(
-            lambda t: ("RFC1918 LAN IP", f"lan = 192.168.{t[0]}.{t[1]}\n")
-        ),
-        tuples(integers(16, 31), integers(0, 255), integers(1, 254)).map(
-            lambda t: ("RFC1918 LAN IP", f"net = 172.{t[0]}.{t[1]}.{t[2]}\n")
-        ),
-    )
-    uuid_s = tuples(
-        text(_HEX_CHARS, min_size=8, max_size=8),
-        text(_HEX_CHARS, min_size=4, max_size=4),
-        text(_HEX_CHARS, min_size=4, max_size=4),
-        text(_HEX_CHARS, min_size=4, max_size=4),
-        text(_HEX_CHARS, min_size=12, max_size=12),
-    ).map(lambda t: ("UUID", f"UUID={'-'.join(t)}\n"))
-    return one_of(pem, token, rfc1918, uuid_s)
-
-
 # ---------------------------------------------------------------------------
-# 1. Pillar 1: Chrono Rings Stateful Model & Rewind Security
-# ---------------------------------------------------------------------------
-
-class RingsStateMachine(RuleBasedStateMachine):
-    """Stateful model verifying record_ring, diff_rings, prune_rings & rewind_to_ring invariants."""
-
-    MANAGED_POOL = (
-        "app.conf",
-        "sub/service.conf",
-        "sudoers.d/90-admin",
-        "profile.d/hook.sh",
-        "extra.conf",
-    )
-    UNMANAGED_POOL = (
-        "fstab",
-        "hosts",
-        "custom/local.conf",
-    )
-
-    def setup(self, rng: random.Random) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="locezos-prop-rings-")
-        base = Path(self._tmp.name)
-        self.ctx = _make_light_host_ctx(base, "mybox", arch="amd64", split=True)
-        self.spec = system.resolve_host(self.ctx, "mybox")
-        self.etc_root = base / "live_etc"
-        self.etc_root.mkdir(parents=True, exist_ok=True)
-        self.rings_dir = base / "state" / "rings"
-        self._patch_pw = mock.patch.object(portage, "load_profile_and_world", return_value=(None, set(), []))
-        self._patch_pw.start()
-
-        # Model state
-        self.unmanaged: dict[str, tuple[bytes, int]] = {}
-        self.declared: dict[str, tuple[bytes, int]] = {}
-        self.rings: dict[int, dict[str, tuple[bytes, int]]] = {}
-        self.current_ring: int | None = None
-        self.hand_edited: dict[str, bytes] = {}
-
-        # Always seed at least one unmanaged file from the start
-        init_unm = b"# unmanaged fstab\nUUID=kept-safe\n"
-        _write_mode_file(self.etc_root / "fstab", init_unm, 0o644)
-        self.unmanaged["fstab"] = (init_unm, 0o644)
-
-    def teardown(self) -> None:
-        self._patch_pw.stop()
-        self._tmp.cleanup()
-
-    def _sync_manifest_with_declared(self) -> None:
-        manifest = {rel: _sha256(data) for rel, (data, _) in self.declared.items()}
-        layers.save_etc_manifest(self.ctx.etc_manifest_path, manifest, sudo=False)
-
-    @rule(
-        rel=sampled_from(MANAGED_POOL),
-        payload=one_of(
-            text(ALNUM + " =\n#_", min_size=1, max_size=24).map(lambda s: s.encode("utf-8")),
-            st_bytes(min_size=1, max_size=24),
-        ),
-        mode=sampled_from((0o644, 0o755, 0o600, 0o440, 0o664, 0o775)),
-    )
-    def mutate_managed_etc(self, rel: str, payload: bytes, mode: int) -> None:
-        """Update a declared repo etc/ file + live /etc file + managed-etc manifest (simulating bloom)."""
-        _write_mode_file(self.spec.host_dir / "etc" / rel, payload, mode)
-        _write_mode_file(self.etc_root / rel, payload, mode)
-        self.declared[rel] = (payload, mode & 0o755)
-        self.hand_edited.pop(rel, None)
-        self._sync_manifest_with_declared()
-
-    @rule(rel=sampled_from(MANAGED_POOL))
-    def drop_managed_etc(self, rel: str) -> None:
-        """Remove a declared file from repo & live /etc if not hand-edited."""
-        if rel not in self.declared:
-            return
-        (self.spec.host_dir / "etc" / rel).unlink(missing_ok=True)
-        self.declared.pop(rel, None)
-        if rel not in self.hand_edited:
-            (self.etc_root / rel).unlink(missing_ok=True)
-        self._sync_manifest_with_declared()
-
-    @rule(
-        rel=sampled_from(UNMANAGED_POOL),
-        payload=text(ALNUM + " =\n#", min_size=1, max_size=24).map(lambda s: s.encode("utf-8")),
-        mode=sampled_from((0o644, 0o600, 0o755)),
-    )
-    def mutate_unmanaged_etc(self, rel: str, payload: bytes, mode: int) -> None:
-        """Create or edit an unmanaged file in live /etc (must NEVER be captured or clobbered)."""
-        _write_mode_file(self.etc_root / rel, payload, mode)
-        self.unmanaged[rel] = (payload, mode)
-
-    @rule(
-        precond=lambda m: m.current_ring is not None and bool(m.rings.get(m.current_ring)),
-        rel=lambda m: sampled_from(sorted(m.rings[m.current_ring])),  # type: ignore[index]
-        suffix=text(ALNUM, min_size=1, max_size=10).map(lambda s: f"\n#hand-edit-{s}\n".encode("utf-8")),
-    )
-    def hand_edit_live_file(self, rel: str, suffix: bytes) -> None:
-        """Hand-edit a live managed file on disk (outside the repo) after the current ring."""
-        assert self.current_ring is not None
-        orig_data, orig_mode = self.rings[self.current_ring][rel]
-        edited = orig_data + suffix
-        assert _sha256(edited) != _sha256(orig_data)
-        _write_mode_file(self.etc_root / rel, edited, orig_mode)
-        self.hand_edited[rel] = edited
-
-    @rule(
-        ssh_port=st_valid_port(),
-        svc=st_systemd_unit(allow_disable=True),
-    )
-    def mutate_host_meta(self, ssh_port: int, svc: str) -> None:
-        (self.spec.host_dir / "host.toml").write_text(f"[network]\nssh_port = {ssh_port}\n", encoding="utf-8")
-        (self.spec.host_dir / "services").write_text(f"{svc}\n", encoding="utf-8")
-
-    @rule(note=optional(text(ALNUM + " -_", min_size=1, max_size=16)))
-    def record_ring(self, note: str | None) -> None:
-        prev_ids = set(self.rings.keys())
-        ring = chrono.record_ring(
-            self.ctx,
-            self.spec,
-            rings_dir=self.rings_dir,
-            etc_root=self.etc_root,
-            note=note,
-            sudo=False,
-        )
-        rid = int(ring["id"])  # type: ignore[arg-type]
-        assert rid not in prev_ids, f"record_ring reused existing ring id {rid}"
-        assert rid > max(prev_ids, default=0), f"record_ring id {rid} not strictly monotonic over {prev_ids}"
-        assert chrono.current_ring_id(self.rings_dir) == rid
-
-        snap_model: dict[str, tuple[bytes, int]] = {}
-        raw_snap = ring["etc_snapshot"]
-        assert isinstance(raw_snap, dict)
-        for rel, meta in raw_snap.items():
-            assert rel not in self.unmanaged, f"unmanaged file {rel!r} leaked into ring #{rid}"
-            blob_data = (self.rings_dir / "blobs" / meta["sha256"]).read_bytes()
-            snap_model[rel] = (blob_data, int(meta["mode"]))
-        self.rings[rid] = snap_model
-        self.current_ring = rid
-        # Files freshly captured in this ring are no longer diverged from the active ring
-        for rel in snap_model:
-            self.hand_edited.pop(rel, None)
-
-    @rule(
-        precond=lambda m: bool(m.rings),
-        id_a=lambda m: sampled_from(sorted(m.rings)),
-        id_b=lambda m: sampled_from(sorted(m.rings)),
-    )
-    def diff_rings_algebra(self, id_a: int, id_b: int) -> None:
-        dab = chrono.diff_rings(id_a, id_b, rings_dir=self.rings_dir)
-        dba = chrono.diff_rings(id_b, id_a, rings_dir=self.rings_dir)
-        if id_a == id_b:
-            assert not dab["has_changes"], f"diff_rings({id_a}, {id_a}) reported changes: {dab}"
-            assert dab["etc"] == {"added": [], "removed": [], "modified": []}
-        assert dab["has_changes"] == dba["has_changes"]
-        assert dab["host_toml_changed"] == dba["host_toml_changed"]
-        assert dab["etc"]["added"] == dba["etc"]["removed"]  # type: ignore[index]
-        assert dab["etc"]["removed"] == dba["etc"]["added"]  # type: ignore[index]
-        assert dab["etc"]["modified"] == dba["etc"]["modified"]  # type: ignore[index]
-        assert dab["services"]["system"]["added"] == dba["services"]["system"]["removed"]  # type: ignore[index]
-        assert dab["services"]["system"]["removed"] == dba["services"]["system"]["added"]  # type: ignore[index]
-
-    @rule(
-        precond=lambda m: bool(m.rings),
-        keep=integers(1, 5),
-    )
-    def prune_rings(self, keep: int) -> None:
-        before_ids = sorted(self.rings)
-        dry = chrono.prune_rings(self.rings_dir, keep=keep, dry_run=True, sudo=False)
-        assert [int(r["id"]) for r in chrono.list_rings(self.rings_dir)] == before_ids, "dry_run prune mutated rings"
-
-        res = chrono.prune_rings(self.rings_dir, keep=keep, dry_run=False, sudo=False)
-        assert res["kept_rings"] == dry["kept_rings"]
-        assert res["removed_rings"] == dry["removed_rings"]
-        assert res["removed_blobs"] == dry["removed_blobs"]
-        kept = set(res["kept_rings"])  # type: ignore[arg-type]
-        if self.current_ring is not None:
-            assert self.current_ring in kept, f"prune(keep={keep}) deleted active ring #{self.current_ring}!"
-        assert len(kept) == min(keep, len(before_ids))
-        for rid in list(self.rings):
-            if rid not in kept:
-                self.rings.pop(rid)
-
-    @rule(
-        precond=lambda m: bool(m.rings),
-        target_id=lambda m: sampled_from(sorted(m.rings)),
-    )
-    def rewind_to_ring(self, target_id: int) -> None:
-        assert self.current_ring is not None
-        cur_snap = self.rings[self.current_ring]
-        tgt_snap = self.rings[target_id]
-
-        # Capture hand-edited files present in current ring but NOT in target ring (must NEVER be clobbered/removed!)
-        must_preserve_edited: dict[str, bytes] = {}
-        for rel, (orig_data, _) in cur_snap.items():
-            if rel not in tgt_snap:
-                dst = self.etc_root / rel
-                if dst.is_file() and not dst.is_symlink() and _sha256(dst.read_bytes()) != _sha256(orig_data):
-                    must_preserve_edited[rel] = dst.read_bytes()
-
-        # Dry-run check: zero mutations on disk or current pointer
-        pre_disk = {p.relative_to(self.etc_root).as_posix(): p.read_bytes() for p in self.etc_root.rglob("*") if p.is_file()}
-        dry = chrono.rewind_to_ring(self.ctx, target_id, rings_dir=self.rings_dir, etc_root=self.etc_root, dry_run=True, run_hooks=False, sudo=False)
-        post_dry_disk = {p.relative_to(self.etc_root).as_posix(): p.read_bytes() for p in self.etc_root.rglob("*") if p.is_file()}
-        assert post_dry_disk == pre_disk, "rewind dry_run mutated /etc!"
-        assert chrono.current_ring_id(self.rings_dir) == self.current_ring, "rewind dry_run mutated current pointer!"
-
-        # Apply rewind
-        res = chrono.rewind_to_ring(self.ctx, target_id, rings_dir=self.rings_dir, etc_root=self.etc_root, dry_run=False, run_hooks=False, sudo=False)
-        assert res["restored"] == dry["restored"]
-        assert res["removed"] == dry["removed"]
-        assert res["kept_modified"] == dry["kept_modified"]
-        self.current_ring = target_id
-        assert chrono.current_ring_id(self.rings_dir) == target_id
-
-        # 1. Exact managed state & mode (& 0o755) restored for every file in target ring
-        for rel, (exp_data, exp_mode) in tgt_snap.items():
-            dst = self.etc_root / rel
-            assert dst.is_file() and not dst.is_symlink(), f"target ring file missing after rewind: {rel}"
-            assert dst.read_bytes() == exp_data, f"content mismatch on {rel} after rewind to #{target_id}"
-            assert stat.S_IMODE(dst.stat().st_mode) == (exp_mode & 0o755), (
-                f"mode mismatch on {rel}: got {stat.S_IMODE(dst.stat().st_mode):o}, expected {exp_mode & 0o755:o}"
-            )
-            self.hand_edited.pop(rel, None)
-
-        # 2. Hand-edited files absent from target ring are NEVER deleted or clobbered
-        for rel, edited_bytes in must_preserve_edited.items():
-            dst = self.etc_root / rel
-            assert rel in res["kept_modified"], f"hand-edited {rel} not reported in kept_modified"  # type: ignore[operator]
-            assert dst.is_file() and dst.read_bytes() == edited_bytes, f"hand-edited {rel} was clobbered by rewind!"
-
-        # 3. Untouched files present only in prior active ring were cleanly removed
-        for rel in cur_snap:
-            if rel not in tgt_snap and rel not in must_preserve_edited:
-                assert not (self.etc_root / rel).exists(), f"untouched orphan {rel} remained after rewind"
-
-        # 4. Managed manifest updated to match target ring exactly
-        man = layers.load_etc_manifest(self.ctx.etc_manifest_path)
-        assert man == {rel: _sha256(data) for rel, (data, _) in tgt_snap.items()}
-
-        # 5. Rewind idempotence
-        res2 = chrono.rewind_to_ring(self.ctx, target_id, rings_dir=self.rings_dir, etc_root=self.etc_root, dry_run=False, run_hooks=False, sudo=False)
-        assert res2["restored"] == [] and res2["removed"] == []
-
-    @invariant()
-    def active_ring_blobs_and_unmanaged_integrity(self) -> None:
-        listed = chrono.list_rings(self.rings_dir)
-        listed_ids = [int(r["id"]) for r in listed]
-        assert listed_ids == sorted(self.rings), f"ring store diverged from model: {listed_ids} vs {sorted(self.rings)}"
-
-        if self.current_ring is not None:
-            assert chrono.current_ring_id(self.rings_dir) == self.current_ring
-            assert self.current_ring in self.rings, f"active ring #{self.current_ring} disappeared!"
-
-        # Every surviving ring's blobs MUST exist and match SHA-256, and normalized modes <= 0o755
-        blobs_dir = self.rings_dir / "blobs"
-        for ring in listed:
-            rid = int(ring["id"])  # type: ignore[arg-type]
-            loaded = chrono.load_ring(rid, rings_dir=self.rings_dir)
-            assert loaded["id"] == rid
-            snap = loaded.get("etc_snapshot", {})
-            assert isinstance(snap, dict)
-            for rel, meta in snap.items():
-                assert rel not in self.unmanaged, f"unmanaged {rel} found in ring #{rid}"
-                sha = meta["sha256"]
-                mode = meta["mode"]
-                assert mode == (mode & 0o755), f"unnormalized mode {mode:o} in ring #{rid}:{rel}"
-                blob = blobs_dir / sha
-                assert blob.is_file() and not blob.is_symlink(), f"missing blob {sha} for surviving ring #{rid}:{rel}"
-                assert _sha256(blob.read_bytes()) == sha, f"SHA-256 mismatch for blob {sha}"
-
-        # Unmanaged files are NEVER touched, modified, or deleted
-        for rel, (exp_data, exp_mode) in self.unmanaged.items():
-            dst = self.etc_root / rel
-            assert dst.is_file() and not dst.is_symlink(), f"unmanaged file {rel} disappeared!"
-            assert dst.read_bytes() == exp_data, f"unmanaged file {rel} was modified!"
-            assert stat.S_IMODE(dst.stat().st_mode) == exp_mode, f"unmanaged file {rel} mode changed!"
-
-
-class TestPropChronoRings(unittest.TestCase):
-    """P6.1–P6.2: Stateful RingsStateMachine & adversarial rewind containment."""
-
-    def test_p6_1_rings_state_machine(self) -> None:
-        run_state_machine(RingsStateMachine, examples=_examples(25), max_steps=18)
-
-    @property_test(
-        examples=_examples(40),
-        bad_rel=one_of(
-            just(""),
-            just("../outside/victim"),
-            just("/tmp/abs-evil"),
-            just("sub/../../outside/victim"),
-            just("escape_link/victim"),
-            st_ident().map(lambda s: f"{s}\x00evil"),
-        ),
-        bad_sha=one_of(
-            just("../../etc/passwd"),
-            just(""),
-            just("zzzz" * 16),
-            text(_HEX_CHARS, min_size=1, max_size=63),
-        ),
-        bad_keep=one_of(just(0), integers(-50, -1), booleans()),
-    )
-    def test_p6_2_chrono_rejects_traversal_bad_sha_and_invalid_keep(
-        self,
-        bad_rel: str,
-        bad_sha: str,
-        bad_keep: int | bool,
-    ) -> None:
-        with tempfile.TemporaryDirectory(prefix="locezos-prop-chrono-sec-") as tmp:
-            base = Path(tmp)
-            ctx = _make_light_host_ctx(base, "mybox")
-            spec = system.resolve_host(ctx, "mybox")
-            etc_root, rings_dir = base / "etc", base / "rings"
-            etc_root.mkdir()
-            outside = base / "outside"
-            outside.mkdir()
-            (outside / "victim").write_bytes(b"sacred\n")
-            os.symlink(outside, etc_root / "escape_link")
-
-            _write_mode_file(spec.host_dir / "etc" / "ok.conf", b"ok\n", 0o644)
-            _write_mode_file(etc_root / "ok.conf", b"ok\n", 0o644)
-            layers.save_etc_manifest(ctx.etc_manifest_path, {"ok.conf": _sha256(b"ok\n")}, sudo=False)
-            with mock.patch.object(portage, "load_profile_and_world", return_value=(None, set(), [])):
-                r1 = chrono.record_ring(ctx, spec, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
-            good_sha = r1["etc_snapshot"]["ok.conf"]["sha256"]  # type: ignore[index]
-
-            # Malicious relative path rejected pre-flight
-            (rings_dir / "ring-0002.json").write_text(
-                json.dumps({**r1, "id": 2, "etc_snapshot": {bad_rel: {"sha256": good_sha, "mode": 0o644}}}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                chrono.rewind_to_ring(ctx, 2, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
-            self.assertEqual((outside / "victim").read_bytes(), b"sacred\n")
-
-            # Malicious sha256 rejected pre-flight
-            (rings_dir / "ring-0003.json").write_text(
-                json.dumps({**r1, "id": 3, "etc_snapshot": {"ok.conf": {"sha256": bad_sha, "mode": 0o644}}}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                chrono.rewind_to_ring(ctx, 3, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
-
-            # Invalid keep rejected (including bool True/False!)
-            with self.assertRaises(ValueError):
-                chrono.prune_rings(rings_dir, keep=bad_keep, sudo=False)  # type: ignore[arg-type]
-
-
-# ---------------------------------------------------------------------------
-# 2. Pillar 2: Declarative Host Realm Property Tests
+# 1. Declarative Host Realm Property Tests
 # ---------------------------------------------------------------------------
 
 class TestPropRealm(unittest.TestCase):
@@ -906,18 +482,15 @@ class TestPropRealm(unittest.TestCase):
 
         # Storage service derivation oracle
         st = cfg.get("storage") or {}
-        expected_svcs: list[tuple[str, bool]] = []
-        if "trim" in st:
-            expected_svcs.append(("fstrim.timer", not st["trim"]))
-        if st.get("btrfs_snapshots") == "snapper":
-            expected_svcs.extend([("snapper-timeline.timer", False), ("snapper-cleanup.timer", False)])
+        expected_svcs: list[tuple[str, bool]] = [("fstrim.timer", not st["trim"])] if "trim" in st else []
         self.assertEqual(realm.realm_services(cfg), expected_svcs)
 
-        # plan_realm verifies 0440 + validate_sudoers and 0700/0600 ssh_keys with marker preservation
+        # plan_etc unifies realm /etc (with 0440 sudoers) & plan_realm verifies 0700/0600 ssh_keys with marker preservation
         with tempfile.TemporaryDirectory(prefix="locezos-prop-realm-") as tmp:
             base = Path(tmp)
             ctx = _make_light_host_ctx(base, "realmbox")
             spec = system.resolve_host(ctx, "realmbox")
+            (spec.host_dir / "host.toml").write_text(grimoire.dump_host_toml(cfg) if cfg else "", encoding="utf-8")
             etc_root, home_root = base / "etc", base / "home"
             etc_root.mkdir()
             manual_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIManualPreserved manual@host"
@@ -928,6 +501,7 @@ class TestPropRealm(unittest.TestCase):
 
             gh_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGitHubFetchedKey gh@octocat"
             with mock.patch.object(system, "load_host_config", return_value=cfg):
+                etc_diffs = layers.plan_etc(ctx, spec, etc_root=etc_root)
                 actions = realm.plan_realm(
                     ctx,
                     spec,
@@ -937,11 +511,14 @@ class TestPropRealm(unittest.TestCase):
                     fetch_github=lambda _h: f"{gh_key}\n",
                 )
 
+            etc_by_rel = {c.dst.relative_to(etc_root).as_posix(): c for c in etc_diffs}
+            for rel_s, (exp_data, exp_mode) in rendered.items():
+                self.assertIn(rel_s, etc_by_rel)
+                self.assertEqual(etc_by_rel[rel_s].mode, exp_mode)
+                self.assertEqual(etc_by_rel[rel_s].content, exp_data)
             for act in actions:
-                if act["kind"] == "etc" and str(act["rel"]).startswith("sudoers.d/"):
-                    self.assertEqual(act["mode"], 0o440)
-                    self.assertTrue(act["validate_sudoers"])
-                elif act["kind"] == "ssh_keys":
+                self.assertNotEqual(act["kind"], "etc")
+                if act["kind"] == "ssh_keys":
                     self.assertEqual(act["dir_mode"], 0o700)
                     self.assertEqual(act["file_mode"], 0o600)
                     txt = bytes(act["content"]).decode("utf-8")  # type: ignore[arg-type]
@@ -1178,32 +755,41 @@ class TestPropVeil(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 4. Pillar 4: Amber Lockfiles & Bouquet Export Property Tests
+# 3. Bouquet Export & Recipe Digest Property Tests
 # ---------------------------------------------------------------------------
 
-def _reverse_dict_order(obj: object) -> object:
-    if isinstance(obj, dict):
-        return {k: _reverse_dict_order(obj[k]) for k in reversed(list(obj.keys()))}
-    return obj
+def st_privacy_leak_payload() -> Strategy[tuple[str, str]]:
+    pem = sampled_from(("PRIVATE KEY", "RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "EC PRIVATE KEY")).map(
+        lambda kind: ("private key", f"-----BEGIN {kind}-----\nMIIFAKEKEYDATA\n-----END {kind}-----\n")
+    )
+    token = one_of(
+        text(ALNUM + "ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=22, max_size=28).map(lambda s: ("secret token", f"TOKEN=ghp_{s}\n")),
+        text(ALNUM + "ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=22, max_size=28).map(lambda s: ("secret token", f"OPENAI=sk-{s}\n")),
+        text("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", min_size=16, max_size=16).map(lambda s: ("secret token", f"AWS=AKIA{s}\n")),
+    )
+    rfc1918 = one_of(
+        tuples(integers(0, 255), integers(0, 255), integers(1, 254)).map(
+            lambda t: ("RFC1918 LAN IP", f"gateway = 10.{t[0]}.{t[1]}.{t[2]}\n")
+        ),
+        tuples(integers(0, 255), integers(1, 254)).map(
+            lambda t: ("RFC1918 LAN IP", f"lan = 192.168.{t[0]}.{t[1]}\n")
+        ),
+        tuples(integers(16, 31), integers(0, 255), integers(1, 254)).map(
+            lambda t: ("RFC1918 LAN IP", f"net = 172.{t[0]}.{t[1]}.{t[2]}\n")
+        ),
+    )
+    uuid_s = tuples(
+        text(_HEX_CHARS, min_size=8, max_size=8),
+        text(_HEX_CHARS, min_size=4, max_size=4),
+        text(_HEX_CHARS, min_size=4, max_size=4),
+        text(_HEX_CHARS, min_size=4, max_size=4),
+        text(_HEX_CHARS, min_size=12, max_size=12),
+    ).map(lambda t: ("UUID", f"UUID={'-'.join(t)}\n"))
+    return one_of(pem, token, rfc1918, uuid_s)
 
 
 class TestPropAmberAndBouquet(unittest.TestCase):
-    """P6.8–P6.10: Amber TOML round-trip/determinism, single-byte tamper detection & bouquet privacy guard."""
-
-    @property_test(
-        examples=_examples(60),
-        lock=st_amber_lock_dict(),
-    )
-    def test_p6_8_amber_lock_toml_roundtrip_and_determinism(self, lock: dict) -> None:
-        toml_1 = amber.serialize_amber_lock(lock)
-        parsed = tomllib.loads(toml_1)
-        self.assertEqual(parsed, lock)
-
-        # Key-order independence & canonical idempotence
-        reversed_lock = _reverse_dict_order(lock)
-        assert isinstance(reversed_lock, dict)
-        self.assertEqual(amber.serialize_amber_lock(reversed_lock), toml_1)
-        self.assertEqual(amber.serialize_amber_lock(parsed), toml_1)
+    """P6.9–P6.10: Recipe digest single-byte tamper sensitivity & bouquet privacy guard."""
 
     @property_test(
         examples=_examples(40),
@@ -1217,7 +803,7 @@ class TestPropAmberAndBouquet(unittest.TestCase):
         mut_kind=sampled_from(("flip", "append", "delete")),
         pos_seed=integers(0, 1000),
     )
-    def test_p6_9_amber_single_byte_mutation_changes_digest_and_triggers_drift(
+    def test_p6_9_recipe_digest_single_byte_mutation_changes_digest(
         self,
         host: str,
         pkgs: list[str],
@@ -1246,15 +832,6 @@ class TestPropAmberAndBouquet(unittest.TestCase):
             etc_fp = spec.host_dir / "etc" / "demo.conf"
             etc_fp.parent.mkdir(parents=True, exist_ok=True)
             etc_fp.write_text(etc_content, encoding="utf-8")
-
-            repos_root = base / "repos"
-            (repos_root / "gentoo" / "metadata").mkdir(parents=True)
-            (repos_root / "gentoo" / "metadata" / "timestamp.chk").write_text("Tue, 22 Dec 2026 12:00:00 +0000\n", encoding="utf-8")
-
-            lock = amber.build_amber_lock(ctx, portage_repos_root=repos_root)
-            lock_path = base / "locezos.lock"
-            lock_path.write_text(amber.serialize_amber_lock(lock), encoding="utf-8")
-            self.assertEqual(amber.check_amber_lock(ctx, lock_path, portage_repos_root=repos_root), [])
 
             digest_before = amber.host_recipe_digest(spec)
             # Determinism across mtime touch
@@ -1286,16 +863,9 @@ class TestPropAmberAndBouquet(unittest.TestCase):
             digest_after = amber.host_recipe_digest(spec)
             self.assertNotEqual(digest_after, digest_before, f"single-byte {mut_kind} on {target_slot} kept identical digest")
 
-            drifts = amber.check_amber_lock(ctx, lock_path, portage_repos_root=repos_root)
-            self.assertTrue(
-                any(d["scope"] == "hosts" and d["key"] == f"{host}.digest" for d in drifts),
-                f"check_amber_lock missed single-byte {mut_kind} on {target_slot}: {drifts!r}",
-            )
-
-            # Restoring the byte restores zero drift
+            # Restoring the byte restores exact digest
             target.write_bytes(orig)
             self.assertEqual(amber.host_recipe_digest(spec), digest_before)
-            self.assertEqual(amber.check_amber_lock(ctx, lock_path, portage_repos_root=repos_root), [])
 
     @property_test(
         examples=_examples(40),
@@ -1318,7 +888,6 @@ class TestPropAmberAndBouquet(unittest.TestCase):
             base = Path(tmp)
             ctx = _make_light_host_ctx(base, "petalbox", arch="amd64", split=True)
             spec = system.resolve_host(ctx, "petalbox")
-            repos_root = base / "no-repos"
 
             # Add sensitive files & raw SSH key that MUST be sanitized cleanly when no leak exists
             (spec.host_dir / "secrets").mkdir()
@@ -1337,7 +906,7 @@ class TestPropAmberAndBouquet(unittest.TestCase):
             out_clean_dir = base / "clean_out"
             out_clean_dir.mkdir()
             clean_dest = out_clean_dir / ("petalbox.tar.gz" if as_tar else "petalbox-dir")
-            res = amber.export_bouquet(ctx, spec, clean_dest, include_lock=True, portage_repos_root=repos_root)
+            res = amber.export_bouquet(ctx, spec, clean_dest)
             self.assertTrue(clean_dest.exists())
             self.assertTrue(all("secrets/" not in f and not f.endswith((".age", ".key")) and "id_ed25519" not in f for f in res["files"]))
             if as_tar:
@@ -1361,7 +930,7 @@ class TestPropAmberAndBouquet(unittest.TestCase):
             out_leak_dir.mkdir()
             leak_dest = out_leak_dir / ("leaked.tar.gz" if as_tar else "leaked-dir")
             with self.assertRaisesRegex(ValueError, "privacy guard refused bouquet export"):
-                amber.export_bouquet(ctx, spec, leak_dest, include_lock=True, portage_repos_root=repos_root)
+                amber.export_bouquet(ctx, spec, leak_dest)
             self.assertFalse(leak_dest.exists(), f"partial bouquet output left after {leak_label} refusal")
             self.assertEqual(list(out_leak_dir.iterdir()), [], f"leftover temp files after {leak_label} refusal")
 
@@ -1756,7 +1325,7 @@ class TestPropGrimoire(unittest.TestCase):
             (hdir / "host.toml").write_text(grimoire.dump_host_toml(d_in), encoding="utf-8")
             self.assertTrue(any(s == "WARN" and "host.toml" in loc for s, loc, _ in mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)))
             with self.assertRaises(ValueError):
-                amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), base / "bq_in", include_lock=False)
+                amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), base / "bq_in")
             self.assertFalse((base / "bq_in").exists())
 
             _write_mode_file(src_fp, leak_text.encode("utf-8"), src_mode)
@@ -1764,7 +1333,7 @@ class TestPropGrimoire(unittest.TestCase):
             (hdir / "host.toml").write_text(grimoire.dump_host_toml(d_src), encoding="utf-8")
             self.assertTrue(any(s == "WARN" and "assets/src.conf" in loc for s, loc, _ in mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)))
             with self.assertRaises(ValueError):
-                amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), base / "bq_src", include_lock=False)
+                amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), base / "bq_src")
             self.assertFalse((base / "bq_src").exists())
 
     @property_test(
@@ -1861,7 +1430,7 @@ class TestPropGrimoire(unittest.TestCase):
                 "system": {"hostname": "uni", "timezone": "UTC", "locale": "en_US.UTF-8", "keymap": "us"},
                 "users": {"alice": {"groups": ["wheel"], "shell": "/usr/bin/fish", "sudo": "wheel", "ssh_keys": ["github:alice"]}},
                 "network": {"ssh_port": 2222, "open_tcp_ports": [443], "forward_policy": "drop"},
-                "storage": {"trim": True, "btrfs_snapshots": "auto"},
+                "storage": {"trim": True},
                 "etc": {"motd": {"content": "hi\n"}, "sub/big.conf": {"source": "assets/big.conf"}},
             }
             (hdir / "host.toml").write_text(grimoire.dump_host_toml(orig), encoding="utf-8")
@@ -1929,6 +1498,308 @@ class TestPropGrimoire(unittest.TestCase):
             self.assertEqual(reloaded.ssh_port, d.ssh_port)
             self.assertEqual(reloaded.open_tcp, d.open_tcp)
             self.assertEqual(reloaded.open_udp, d.open_udp)
+
+
+# ---------------------------------------------------------------------------
+# 6. Shrinking Path-Independence Property: bloom(bloom(S, C1), C2) == bloom(S, C2)
+# ---------------------------------------------------------------------------
+
+def _st_convergence_config() -> Strategy[dict]:
+    return fixed_dicts({
+        "mixins": lists(sampled_from(("tools", "hardening", "tailscale")), min_size=0, max_size=3, unique_by=lambda x: x),
+        "binhost": sampled_from(("none", "official", "ustc")),
+        "overlays": dicts(
+            sampled_from(("guru", "custom")),
+            sampled_from(("https://example.invalid/ov1.git", "https://example.invalid/ov2.git")),
+            min_size=0,
+            max_size=2,
+        ),
+        "keywords": dicts(
+            sampled_from(("*/*::locez", "app-misc/foo")),
+            sampled_from(("~amd64", "**")),
+            min_size=0,
+            max_size=2,
+        ),
+        "use": dicts(
+            sampled_from(("media-video/mpv", "app-misc/jq")),
+            sampled_from((["vaapi"], ["-dvd", "vulkan"])),
+            min_size=0,
+            max_size=2,
+        ),
+        "mask": lists(sampled_from(("app-misc/broken", "app-misc/old")), min_size=0, max_size=2, unique_by=lambda x: x),
+        "features": optional(sampled_from(("candy", "parallel-fetch"))),
+        "env_files": dicts(
+            sampled_from(("no-lto.conf", "o3.conf")),
+            sampled_from(('CFLAGS="-O2"\n', 'CFLAGS="-O3"\n')),
+            min_size=0,
+            max_size=2,
+        ),
+        "keymap": optional(sampled_from(("us", "uk"))),
+        "alice_sudo": sampled_from(("absent", "none", "wheel", "nopasswd")),
+        "bob_sudo": sampled_from(("absent", "none", "wheel")),
+        "inline_etc": dicts(
+            sampled_from(("sysctl.d/99-a.conf", "motd")),
+            sampled_from(("vm.swappiness = 10\n", "hello garden\n")),
+            min_size=0,
+            max_size=2,
+        ),
+        "source_etc": booleans(),
+        "svc_enable": lists(sampled_from(("cronie.service", "sshd.service")), min_size=0, max_size=2, unique_by=lambda x: x),
+        "svc_disable": lists(sampled_from(("bluetooth.service",)), min_size=0, max_size=1, unique_by=lambda x: x),
+        "user_enable": lists(sampled_from(("pipewire.service",)), min_size=0, max_size=1, unique_by=lambda x: x),
+        "storage_trim": optional(booleans()),
+    })
+
+
+def _materialize_convergence_config(hdir: Path, cfg: dict) -> None:
+    data: dict = {
+        "host": {"arch": "amd64", "mixins": ["base", *cfg["mixins"]]},
+        "hardware": {"binhost": cfg["binhost"], "make_jobs": 4, "emerge_jobs": 2},
+    }
+    pt: dict = {"packages": ["app-editors/neovim"]}
+    if cfg["overlays"]:
+        pt["overlays"] = dict(cfg["overlays"])
+    if cfg["keywords"]:
+        pt["keywords"] = dict(cfg["keywords"])
+    if cfg["use"]:
+        pt["use"] = dict(cfg["use"])
+    if cfg["mask"]:
+        pt["mask"] = list(cfg["mask"])
+    if cfg["features"] is not None:
+        pt["make_conf"] = {"FEATURES": cfg["features"]}
+    data["portage"] = pt
+
+    sys_sec: dict = {"hostname": "convbox"}
+    if cfg["keymap"] is not None:
+        sys_sec["keymap"] = cfg["keymap"]
+    data["system"] = sys_sec
+
+    users: dict = {}
+    for uname, key in (("alice", "alice_sudo"), ("bob", "bob_sudo")):
+        if cfg[key] != "absent":
+            users[uname] = {"sudo": cfg[key]}
+    if users:
+        data["users"] = users
+
+    svcs: dict = {}
+    if cfg["svc_enable"]:
+        svcs["enable"] = list(cfg["svc_enable"])
+    if cfg["svc_disable"]:
+        svcs["disable"] = list(cfg["svc_disable"])
+    if cfg["user_enable"]:
+        svcs["user_enable"] = list(cfg["user_enable"])
+    if svcs:
+        data["services"] = svcs
+
+    if cfg["storage_trim"] is not None:
+        data["storage"] = {"trim": cfg["storage_trim"]}
+
+    etc_sec: dict = {k: {"content": v, "mode": "0644"} for k, v in cfg["inline_etc"].items()}
+    src_asset = hdir / "files" / "s.conf"
+    if cfg["source_etc"]:
+        src_asset.parent.mkdir(parents=True, exist_ok=True)
+        src_asset.write_text("sourced = true\n", encoding="utf-8")
+        etc_sec["custom/s.conf"] = {"source": "files/s.conf"}
+    if etc_sec:
+        data["etc"] = etc_sec
+
+    (hdir / "host.toml").write_text(grimoire.dump_host_toml(data), encoding="utf-8")
+
+    env_dir = hdir / "env"
+    if env_dir.exists():
+        shutil.rmtree(env_dir)
+    if cfg["env_files"]:
+        env_dir.mkdir(parents=True)
+        for name, body in cfg["env_files"].items():
+            (env_dir / name).write_text(body, encoding="utf-8")
+
+
+def _build_convergence_world(base: Path) -> tuple[Context, Path, Path, dict[bool, dict[str, tuple[str, bool]]]]:
+    repo = make_temp_repo(base / "locezos")
+    (repo / "metadata").mkdir(parents=True, exist_ok=True)
+    (repo / "metadata" / "layout.conf").write_text("masters = gentoo\nprofile-formats = portage-2 profile-set\n", encoding="utf-8")
+    (repo / "profiles" / "mixins" / "tailscale" / "services").write_text("tailscaled.service\n", encoding="utf-8")
+    (repo / "hosts" / "common" / "repos.conf").mkdir(parents=True, exist_ok=True)
+    (repo / "hosts" / "common" / "repos.conf" / "locezos.conf").write_text(
+        "[locezos]\nlocation = /var/db/repos/locezos\nauto-sync = no\n",
+        encoding="utf-8",
+    )
+    hdir = repo / "hosts" / "convbox"
+    hdir.mkdir(parents=True, exist_ok=True)
+    etc_root = base / "etc_live"
+    etc_root.mkdir(parents=True, exist_ok=True)
+    ctx = Context(
+        repo,
+        repo,
+        portage_dst=base / "etc" / "portage",
+        repo_dst=base / "repos" / "locezos",
+        etc_manifest_path=base / "state" / "managed-etc.json",
+    )
+    # Seed unmanaged Portage & /etc files + pre-initialized gnupg/
+    for rel, body in (
+        ("custom.conf", b"# unmanaged portage\n"),
+        ("repos.conf/manual.conf", b"[manual]\nlocation = /var/db/repos/manual\n"),
+        ("package.accept_keywords/zz-autounmask", b"app-misc/x ~amd64\n"),
+        ("package.use/zz-autounmask", b"app-misc/x foo\n"),
+        ("gnupg/trustdb.gpg", b"trustdb\n"),
+    ):
+        _write_mode_file(ctx.portage_dst / rel, body, 0o644)
+    _write_mode_file(etc_root / "fstab", b"# unmanaged fstab\n", 0o644)
+    _write_mode_file(etc_root / "hosts", b"127.0.0.1 localhost\n", 0o644)
+
+    units: dict[bool, dict[str, tuple[str, bool]]] = {
+        False: {
+            "dbus.service": ("enabled", True),
+            "systemd-journald.service": ("enabled", True),
+            "cronie.service": ("disabled", False),
+            "sshd.service": ("disabled", False),
+            "tailscaled.service": ("disabled", False),
+            "nftables-load.service": ("disabled", False),
+            "fail2ban.service": ("disabled", False),
+            "fstrim.timer": ("disabled", False),
+            "bluetooth.service": ("disabled", False),
+        },
+        True: {"pipewire.service": ("disabled", False)},
+    }
+    return ctx, hdir, etc_root, units
+
+
+def _run_convergence_bloom(
+    ctx: Context,
+    etc_root: Path,
+    units: dict[bool, dict[str, tuple[str, bool]]],
+) -> tuple[bool, bool, bool]:
+    spec = system.resolve_host(ctx, "convbox")
+
+    def _run_cmd(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False, stdin_text: str | None = None):
+        del sudo
+        if cmd[0] == "systemctl":
+            is_user = "--user" in cmd
+            rest = [t for t in cmd[1:] if t != "--user"]
+            action = rest[0]
+            us = rest[rest.index("--") + 1 :] if "--" in rest else []
+            if action == "show":
+                blocks = [
+                    f"LoadState=loaded\nUnitFileState={units[is_user].get(u, ('disabled', False))[0]}\nActiveState={'active' if units[is_user].get(u, ('disabled', False))[1] else 'inactive'}"
+                    for u in us
+                ]
+                return subprocess.CompletedProcess(cmd, 0, "\n\n".join(blocks) + "\n", "")
+            has_now = "--now" in rest
+            for u in us:
+                _, cur_a = units[is_user].get(u, ("disabled", False))
+                if action == "enable":
+                    units[is_user][u] = ("enabled", True if has_now else cur_a)
+                elif action == "disable":
+                    units[is_user][u] = ("disabled", False if has_now else cur_a)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if Path(cmd[0]).name == "visudo":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        clean = [a for a in cmd if not a.startswith("--chown=")]
+        if clean[0] == "ln":
+            Path(clean[-1]).parent.mkdir(parents=True, exist_ok=True)
+        return subprocess.run(clean, check=check, text=True, capture_output=True, input=stdin_text)
+
+    with (
+        mock.patch.object(system, "run", side_effect=_run_cmd),
+        mock.patch.object(layers.shutil, "which", return_value="/usr/sbin/visudo"),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        p_chg = portage.apply_portage(ctx, spec, dry_run=False)
+        e_chg = layers._reconcile_etc(ctx, spec, dry_run=False, etc_root=etc_root, run_hooks=False)
+        s_chg = layers._reconcile_services(ctx, spec, dry_run=False)
+    return p_chg, e_chg, s_chg
+
+
+def _capture_world_state(
+    ctx: Context,
+    etc_root: Path,
+    units: dict[bool, dict[str, tuple[str, bool]]],
+) -> dict:
+    def _tree(root: Path, *, with_mode: bool = False, skip: frozenset[str] = frozenset()) -> dict[str, tuple]:
+        out: dict[str, tuple] = {}
+        if not root.is_dir():
+            return out
+        for cur, dirs, files in os.walk(root, followlinks=False):
+            dirs.sort()
+            cur_p = Path(cur)
+            for name in sorted(files):
+                fp = cur_p / name
+                rel = fp.relative_to(root).as_posix()
+                if rel in skip:
+                    continue
+                if fp.is_symlink():
+                    out[rel] = ("symlink", os.readlink(fp))
+                else:
+                    out[rel] = ("file", fp.read_bytes(), stat.S_IMODE(fp.stat().st_mode)) if with_mode else ("file", fp.read_bytes())
+        return out
+
+    def _dirs(root: Path) -> list[str]:
+        return sorted(
+            Path(cur).relative_to(root).as_posix()
+            for cur, _, _ in os.walk(root, followlinks=False)
+            if Path(cur) != root
+        )
+
+    return {
+        "portage_files": _tree(ctx.portage_dst, skip=frozenset({"make.profile"})),
+        "portage_dirs": _dirs(ctx.portage_dst),
+        "profile_files": _tree(ctx.repo_dst / "profiles" / "hosts" / "convbox"),
+        "portage_manifest": portage.load_portage_manifest(portage.resolve_portage_manifest_path(ctx)),
+        "etc_files": _tree(etc_root, with_mode=True),
+        "etc_manifest": layers.load_etc_manifest(ctx.etc_manifest_path),
+        "service_unit_states": {
+            scope: {u: ufs for u, (ufs, _) in sorted(umap.items())}
+            for scope, umap in units.items()
+        },
+        "services_manifest": layers.load_services_manifest(layers.resolve_services_manifest_path(ctx)),
+    }
+
+
+class TestPropDeletionConvergence(unittest.TestCase):
+    """P8.1: Shrinking path-independence property `bloom(bloom(S, C1), C2) == bloom(S, C2)`."""
+
+    @property_test(
+        examples=_examples(25),
+        c1=_st_convergence_config(),
+        c2=_st_convergence_config(),
+    )
+    def test_p8_1_bloom_path_independence_across_portage_etc_realm_and_services(
+        self,
+        c1: dict,
+        c2: dict,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="locezos-prop-conv-") as tmp:
+            base = Path(tmp)
+            ctx_a, hdir_a, etc_a, units_a = _build_convergence_world(base / "path_a")
+            ctx_b, hdir_b, etc_b, units_b = _build_convergence_world(base / "path_b")
+
+            # Path A: bloom(bloom(S, C1), C2)
+            _materialize_convergence_config(hdir_a, c1)
+            _run_convergence_bloom(ctx_a, etc_a, units_a)
+            _materialize_convergence_config(hdir_a, c2)
+            _run_convergence_bloom(ctx_a, etc_a, units_a)
+
+            # Path B: bloom(S, C2)
+            _materialize_convergence_config(hdir_b, c2)
+            _run_convergence_bloom(ctx_b, etc_b, units_b)
+
+            state_a = _capture_world_state(ctx_a, etc_a, units_a)
+            state_b = _capture_world_state(ctx_b, etc_b, units_b)
+            self.assertEqual(state_a, state_b)
+
+            # Unmanaged files, zz-autounmask & unmanaged OS units preserved untouched in both paths
+            for ctx_x, etc_x, units_x in ((ctx_a, etc_a, units_a), (ctx_b, etc_b, units_b)):
+                self.assertEqual((ctx_x.portage_dst / "custom.conf").read_bytes(), b"# unmanaged portage\n")
+                self.assertEqual((ctx_x.portage_dst / "repos.conf" / "manual.conf").read_bytes(), b"[manual]\nlocation = /var/db/repos/manual\n")
+                self.assertEqual((ctx_x.portage_dst / "package.accept_keywords" / "zz-autounmask").read_bytes(), b"app-misc/x ~amd64\n")
+                self.assertEqual((ctx_x.portage_dst / "package.use" / "zz-autounmask").read_bytes(), b"app-misc/x foo\n")
+                self.assertEqual((etc_x / "fstab").read_bytes(), b"# unmanaged fstab\n")
+                self.assertEqual((etc_x / "hosts").read_bytes(), b"127.0.0.1 localhost\n")
+                self.assertEqual(units_x[False]["dbus.service"], ("enabled", True))
+                self.assertEqual(units_x[False]["systemd-journald.service"], ("enabled", True))
+
+            # Idempotence: a follow-up bloom with C2 on Path A is a strict no-op
+            self.assertEqual(_run_convergence_bloom(ctx_a, etc_a, units_a), (False, False, False))
 
 
 if __name__ == "__main__":

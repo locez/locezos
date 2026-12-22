@@ -101,7 +101,6 @@ class WishDraft:
     with_overlays: bool = False
     classic: bool = False
     trim: bool = True
-    btrfs_snapshots: str = "auto"
     hw: hardware.HardwareProfile | None = None
     native_arch: str = "amd64"
     presets: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -180,7 +179,7 @@ def _wish_realm_sections(draft: WishDraft, eff_mixins: list[str]) -> tuple[dict[
     if draft.username:
         ucfg: dict[str, object] = {**({"groups": ["wheel"]} if draft.sudo_mode != "none" else {}), "shell": draft.user_shell, "sudo": draft.sudo_mode, **({"ssh_keys": [draft.ssh_pubkey]} if draft.ssh_pubkey else {})}
         users_sec = {draft.username: ucfg}
-    return sys_sec, users_sec, {"ssh_port": draft.ssh_port}, {"trim": draft.trim, "btrfs_snapshots": draft.btrfs_snapshots}
+    return sys_sec, users_sec, {"ssh_port": draft.ssh_port}, {"trim": draft.trim}
 
 def render_host_toml(draft: WishDraft, ctx: Context | None = None, *, overlay_uris: dict[str, str] | None = None) -> str:
     """Render single-file unified `host.toml` (default) or classic realm-only `host.toml` (`draft.classic=True`)."""

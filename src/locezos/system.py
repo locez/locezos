@@ -8,6 +8,7 @@ import stat
 from string import Template
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import config, grimoire, ui
@@ -39,6 +40,39 @@ def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool
     if not capture:
         sys.stdout.flush()
     return subprocess.run(["sudo", *cmd] if sudo and os.geteuid() != 0 else cmd, input=stdin_text, check=check, text=True, capture_output=capture)
+def needs_sudo(path: Path) -> bool:
+    if os.geteuid() == 0:
+        return False
+    cur = path.parent
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    return not os.access(cur, os.W_OK | os.X_OK)
+def is_canonical_rel(raw: object) -> bool:
+    if not isinstance(raw, str) or not raw or "\\" in raw or "\x00" in raw or raw.startswith("/") or raw.endswith("/"):
+        return False
+    rp = Path(raw)
+    return bool(rp.parts) and not rp.is_absolute() and ".." not in rp.parts and "." not in rp.parts and rp.as_posix() == raw
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644, *, sudo: bool | None = None) -> None:
+    elev = needs_sudo(path) if sudo is None else (bool(sudo) and os.geteuid() != 0)
+    if not elev:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=None if elev else str(path.parent), prefix=f".{path.name}.tmp.")
+    dst_tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if not elev:
+            os.chmod(tmp, mode)
+            os.replace(tmp, path)
+        else:
+            run(["install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp, str(dst_tmp)], sudo=True)
+            run(["mv", "-f", str(dst_tmp), str(path)], sudo=True)
+    except BaseException:
+        if elev:
+            run(["rm", "-f", str(dst_tmp)], sudo=True, check=False)
+        raise
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 def render_template(rel_path: str, **values: object) -> str:
     return Template((config.TEMPLATES_DIR / rel_path).read_text(encoding="utf-8")).substitute({k: str(v) for k, v in values.items()})
 def load_script(name: str) -> str:

@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import shutil
 import subprocess
 
-from . import chrono, layers, portage, system, ui
+from . import layers, portage, system, ui
 from .context import Context
 
 def _portage_prep(ctx: Context, spec, *, dry_run: bool) -> None:
@@ -69,10 +68,8 @@ def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
     target = getattr(args, "target", "all") or "all"
     dry_run, show_diff = bool(getattr(args, "dry_run", False)), bool(getattr(args, "diff", False))
-    no_ring, note = bool(getattr(args, "no_ring", False)), getattr(args, "note", None)
     want_weave, yes = bool(getattr(args, "weave", False)), bool(getattr(args, "yes", False))
-    rings_dir, etc_root = getattr(args, "rings_dir", None), Path(getattr(args, "etc_root", None) or "/etc")
-    chrono.bloom_and_record(ctx, spec, target, dry_run=dry_run, show_diff=show_diff, no_ring=no_ring, note=note, rings_dir=rings_dir, etc_root=etc_root)
+    layers.bloom_layers(ctx, spec, target, dry_run=dry_run, show_diff=show_diff)
     if want_weave:
         if dry_run:
             ui.info(f"[WEAVE] Would run '{ctx.prog} weave'")
@@ -83,8 +80,7 @@ def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
 
 def cmd_weave(ctx: Context, args: argparse.Namespace) -> None:
     if getattr(args, "bloom", False):
-        rings_dir, etc_root = getattr(args, "rings_dir", None), Path(getattr(args, "etc_root", None) or "/etc")
-        chrono.bloom_and_record(ctx, system.resolve_host(ctx, args.host), "all", dry_run=args.dry_run, show_diff=False, no_ring=False, note=None, rings_dir=rings_dir, etc_root=etc_root)
+        layers.bloom_layers(ctx, system.resolve_host(ctx, args.host), "all", dry_run=args.dry_run, show_diff=False)
     if args.scope == "crossdev":
         cmd_crossdev(ctx, args)
         return

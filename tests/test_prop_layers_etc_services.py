@@ -362,7 +362,7 @@ class TestPropLayersEtcAndServices(unittest.TestCase):
             (mdir / fname).write_text("\n".join(mixin_svcs) + "\n", encoding="utf-8")
             (hdir / fname).write_text("\n".join(host_svcs) + "\n", encoding="utf-8")
 
-            ctx = Context(repo, repo)
+            ctx = Context(repo, repo, etc_manifest_path=base / "managed-etc.json")
             spec = system.resolve_host(ctx, "box")
 
             # Oracle: last entry across mixin -> host wins
@@ -373,7 +373,7 @@ class TestPropLayersEtcAndServices(unittest.TestCase):
             self.assertEqual(dict(system.collect_service_entries(spec, fname)), oracle)
 
             # Reconcile semantics: not-found enabled = PENDING (never enabled); failed = is_failed;
-            # user enable uses --now while system enable does not; disable always uses --now
+            # user enable uses --now while system enable does not; disable uses --now except for remote-transport units
             qmap: dict[str, tuple[str, bool, bool]] = {}
             for idx, (u, dis) in enumerate(oracle.items()):
                 if idx % 3 == 0:
@@ -389,7 +389,7 @@ class TestPropLayersEtcAndServices(unittest.TestCase):
                 mock.patch.object(system, "run", side_effect=lambda cmd, **_kw: calls.append(cmd)),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                rows = layers.inspect_services(spec)
+                rows = layers.inspect_services(spec, ctx=ctx)
                 for r in rows:
                     if not r.want_disable and qmap[r.unit][0] == "enabled" and qmap[r.unit][2]:
                         self.assertTrue(r.is_failed)
@@ -408,7 +408,13 @@ class TestPropLayersEtcAndServices(unittest.TestCase):
                         self.assertNotIn("--user", cmd)
                         self.assertNotIn("--now", cmd)
                 if "disable" in cmd:
-                    self.assertIn("--now", cmd)
+                    dis_units = cmd[cmd.index("--") + 1 :] if "--" in cmd else []
+                    self.assertTrue(dis_units)
+                    if any(layers._is_remote_transport(u) for u in dis_units):
+                        self.assertTrue(all(layers._is_remote_transport(u) for u in dis_units))
+                        self.assertNotIn("--now", cmd)
+                    else:
+                        self.assertIn("--now", cmd)
 
     @property_test(
         examples=_examples(40),
