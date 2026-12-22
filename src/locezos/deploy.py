@@ -304,5 +304,19 @@ def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
                 ui.die(f"remote weave failed (exit {chk_cp.returncode}; inspect /tmp/locezos-weave.log on {target})", chk_cp.returncode)
 
     ssh_run_script(target, args.ssh_port, "activate.sh", [alias, host_name], accept_new=accept_new)
+
+    if not local_host_exists and not getattr(args, "no_pull_back", False):
+        ui.heading(f"Pulling newly scaffolded host '{host_name}' back into local garden")
+        ssh_rsh = f"ssh {' '.join(ssh_opts(args.ssh_port, accept_new=accept_new))}"
+        (ctx.garden_root / "hosts").mkdir(parents=True, exist_ok=True)
+        (ctx.garden_root / "profiles" / "hosts").mkdir(parents=True, exist_ok=True)
+        for remote_src, local_dst in (
+            (f"{remote_garden_dir}/hosts/{host_name}", ctx.garden_root / "hosts"),
+            (f"{remote_garden_dir}/profiles/hosts/{host_name}", ctx.garden_root / "profiles" / "hosts"),
+            (f"{remote_garden_dir}/profiles/profiles.desc", ctx.garden_root / "profiles" / "profiles.desc"),
+        ):
+            system.run(["rsync", "-az", "-e", ssh_rsh, f"{target}:{remote_src}", str(local_dst)], check=False)
+        ui.ok(f"Synced '{host_name}' back into {ctx.garden_root} — review & commit with git")
+
     print()
     print(ui.paint("sakura", f"🌸 ✦ Deployment complete! {host_name} ({target}) has bloomed! ✦"))

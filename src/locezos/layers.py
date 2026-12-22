@@ -318,6 +318,8 @@ class ServicesLayer:
             return False
 
         changed = False
+        to_enable: dict[bool, list[str]] = {False: [], True: []}
+        to_disable: dict[bool, list[str]] = {False: [], True: []}
         for row in rows:
             scope = "user" if row.is_user else "system"
             if row.is_failed:
@@ -331,19 +333,29 @@ class ServicesLayer:
                 continue
             changed = True
             if row.want_disable:
-                if not dry_run:
-                    ui.info(f"Disabling ({scope}) {row.unit}")
-                    cmd = ["systemctl", "--user", "disable", "--now", row.unit] if row.is_user else ["systemctl", "disable", "--now", row.unit]
-                    system.run(cmd, sudo=not row.is_user)
-                else:
+                if dry_run:
                     ui.warn(f"[DISABLE] ({scope}) {row.unit:<36} ({row.state})")
-            else:
-                if not dry_run:
-                    ui.info(f"Enabling ({scope}) {row.unit}")
-                    cmd = ["systemctl", "--user", "enable", "--now", row.unit] if row.is_user else ["systemctl", "enable", row.unit]
-                    system.run(cmd, sudo=not row.is_user)
                 else:
+                    to_disable[row.is_user].append(row.unit)
+            else:
+                if dry_run:
                     ui.warn(f"[ENABLE]  ({scope}) {row.unit:<36} ({row.state})")
+                else:
+                    to_enable[row.is_user].append(row.unit)
+
+        for is_user in (False, True):
+            scope = "user" if is_user else "system"
+            base_cmd = ["systemctl", "--user"] if is_user else ["systemctl"]
+            if to_disable[is_user]:
+                ui.info(f"Disabling ({scope}): {', '.join(to_disable[is_user])}")
+                system.run([*base_cmd, "disable", "--now", *to_disable[is_user]], sudo=not is_user)
+            if to_enable[is_user]:
+                if is_user:
+                    ui.info(f"Enabling (user): {', '.join(to_enable[is_user])}")
+                    system.run([*base_cmd, "enable", "--now", *to_enable[is_user]], sudo=False)
+                else:
+                    ui.info(f"Enabling (system): {', '.join(to_enable[is_user])}")
+                    system.run([*base_cmd, "enable", *to_enable[is_user]], sudo=True)
         return changed
 
 

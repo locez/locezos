@@ -12,6 +12,7 @@ DYNAMIC_OPTS: dict[tuple[str | None, str], str] = {
     (None, "--garden"): "-r",
     ("deploy", "--host-name"): '-x -a "(__locezos_hosts)"',
     ("deploy", "--ssh-key"): "-r",
+    ("garden", "--hosts"): '-x -a "(__locezos_hosts)"',
 }
 
 FISH_HELPERS = r"""function __locezos_framework_dir
@@ -369,6 +370,63 @@ function __locezos_mix_overlay_rm
             end
         end
     end
+end
+
+function __locezos_mix_use
+    set -l uargs (__locezos_mix_subargs use)
+    if test (count $uargs) -gt 0
+        return
+    end
+    set -l tok (commandline -ct)
+    if string match -q -- '*/*' "$tok"
+        set -l parts (string split -m 1 '/' -- "$tok")
+        set -l cat $parts[1]
+        set -l pkg $parts[2]
+        if type -q eix; and test -r /var/cache/eix/portage.eix
+            if test -n "$pkg"
+                set -l re (string escape --style=regex -- "$pkg")
+                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" -- "^$re" 2>/dev/null
+            else
+                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" 2>/dev/null
+            end
+        end
+        return
+    end
+    set -l cat_files /var/db/repos/*/profiles/categories
+    if set -q cat_files[1]
+        cat $cat_files 2>/dev/null | string match -v -r '^\s*(#|$)' | sort -u | string replace -r '$' "/\tCategory"
+    end
+    if test (string length -- "$tok") -ge 2; and type -q eix; and test -r /var/cache/eix/portage.eix
+        set -l re (string escape --style=regex -- "$tok")
+        EIX_LIMIT=80 eix --pure-packages --format '<category>/<name>\t<description>\n' -- "^$re" 2>/dev/null
+    end
+end
+
+function __locezos_mix_service
+    set -l sargs (__locezos_mix_subargs service)
+    if test (count $sargs) -eq 0
+        printf 'enable\tEnable systemd unit on host\n'
+        printf 'disable\tDisable systemd unit (-unit) on host\n'
+        printf 'rm\tRemove host service override\n'
+        return
+    end
+    set -l used $sargs[2..-1]
+    set -l dirs /usr/lib/systemd/system /etc/systemd/system
+    if contains -- --user (commandline -opc)
+        set dirs /usr/lib/systemd/user /etc/systemd/user
+    end
+    set -l units
+    for d in $dirs
+        set -l files "$d"/*.service "$d"/*.socket "$d"/*.timer "$d"/*.target
+        if set -q files[1]
+            set -a units (path basename $files)
+        end
+    end
+    for u in (printf '%s\n' $units | sort -u)
+        if not contains -- "$u" $used
+            printf '%s\tSystemd unit\n' "$u"
+        end
+    end
 end"""
 
 
@@ -451,12 +509,38 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
                         choices = " ".join(str(c) for c in action.choices)
                         sub_lines.append(f"set -l {var} {choices}")
                         nested_helps = {ca.dest: (ca.help or "") for ca in action._choices_actions}
-                        for c in action.choices:
+                        for c, nested_p in action.choices.items():
                             desc = f" -d {_fish_quote(nested_helps[c])}" if nested_helps.get(c) else ""
                             sub_lines.append(
                                 f'complete -c {cmd_name} -n "__fish_seen_subcommand_from {name}; '
                                 f'and not __fish_seen_subcommand_from ${var}" -a {c}{desc}'
                             )
+                            # Auto-emit options for nested subparsers (excluding overlay collisions on add/rm)
+                            guard = f"__fish_seen_subcommand_from {name}; and __fish_seen_subcommand_from {c}"
+                            if name == "mix" and c in ("add", "rm"):
+                                guard += "; and not __fish_seen_subcommand_from overlay"
+                            for na in nested_p._actions:
+                                if not na.option_strings:
+                                    if isinstance(na, argparse._SubParsersAction):
+                                        sub2_choices = " ".join(str(k) for k in na.choices)
+                                        sub_lines.append(
+                                            f'complete -c {cmd_name} -n "{guard}; '
+                                            f'and not __fish_seen_subcommand_from {sub2_choices}" -a "{sub2_choices}"'
+                                        )
+                                        for c2, nested_p2 in na.choices.items():
+                                            g2 = f"{guard}; and __fish_seen_subcommand_from {c2}"
+                                            for na2 in nested_p2._actions:
+                                                if not na2.option_strings or "-h" in na2.option_strings or "--help" in na2.option_strings:
+                                                    continue
+                                                sub_lines.append(
+                                                    f'complete -c {cmd_name} -n "{g2}" {_option_flags(na2, f"{name}.{c}.{c2}")}'
+                                                )
+                                    continue
+                                if "-h" in na.option_strings or "--help" in na.option_strings:
+                                    continue
+                                sub_lines.append(
+                                    f'complete -c {cmd_name} -n "{guard}" {_option_flags(na, f"{name}.{c}")}'
+                                )
                     elif action.choices:
                         var = f"{name}_args"
                         choices = " ".join(str(c) for c in action.choices)
@@ -493,8 +577,15 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
                     )
                     lines.append(
                         f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
-                        'and __fish_seen_subcommand_from overlay; '
-                        'and not __fish_seen_subcommand_from add rm" -a "add rm" -d "Overlay action"'
+                        'and __fish_seen_subcommand_from inspect" -a "(__locezos_mixins)" -d "Mixin"'
+                    )
+                    lines.append(
+                        f'complete -c {cmd_name} -k -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from use" -a "(__locezos_mix_use)"'
+                    )
+                    lines.append(
+                        f'complete -c {cmd_name} -k -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from service" -a "(__locezos_mix_service)"'
                     )
                     lines.append(
                         f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
@@ -505,18 +596,6 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
                         f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
                         'and __fish_seen_subcommand_from overlay; '
                         'and __fish_seen_subcommand_from rm" -a "(__locezos_mix_overlay_rm)"'
-                    )
-                    lines.append(
-                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
-                        'and __fish_seen_subcommand_from overlay; '
-                        'and __fish_seen_subcommand_from add" -l all-keywords '
-                        '-d "Unlock */*::<name> ~arch in 00-overlays"'
-                    )
-                    lines.append(
-                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
-                        'and __fish_seen_subcommand_from overlay; '
-                        'and __fish_seen_subcommand_from add" -l sync-type -x '
-                        '-d "Portage sync-type (default: git)"'
                     )
 
     return "\n".join(lines) + "\n"

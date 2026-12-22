@@ -7,7 +7,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `mix`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
+- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `mix`, `mix_ui`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
 - **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
   - Mixins may ship `etc/` files and `services` / `user-services` alongside Portage files; `locezos bloom` merges `/etc` across `framework common -> active mixins -> garden common -> host` and excludes non-Portage files when syncing `/var/db/repos/`.
   - Keep `packages` alphabetically sorted, avoid global `USE` flags in core mixins (maximize `binpkg` hits), and document every `package.accept_keywords` entry with a `#` comment.
@@ -31,26 +31,34 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
    - Local on Gentoo: `locezos init [host] --preset server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
    - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset server] [--reinstall] [--name <alias>]`.
    - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` for `binpkg`, `sshd`/`nftables`/`fail2ban` for `hardening`, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).
-1. **Compose mixins, packages, overlays, or USE flags**:
-   - Interactive/declarative host composition via `locezos mix`:
-     - `locezos mix` (`show`): inspect active mixins, `+added`/`-excluded` host packages, and extra overlays.
-     - `locezos mix add <mixin | cat/pkg | cat/pkg::overlay ...>`: add whole mixin(s) (arch-validated), add single package(s), or add overlay package(s) with single-package keyword (`cat/pkg::<overlay> ~<arch>` in `00-overlays`, never `*/*::<overlay>` by default).
-     - `locezos mix pick <mixin> <pkg...>`: cherry-pick package(s) (atom or unambiguous short name) plus matching `package.use` / `package.accept_keywords` rules from a mixin chain.
-     - `locezos mix overlay add <name> [git-uri] [--all-keywords]` / `rm <name>`: declare or remove custom overlays in `hosts/<host>/repos.conf/` (auto-resolves Gentoo's `repositories.xml` when URI is omitted).
+1. **Compose mixins, packages, overlays, USE flags, or services**:
+   - Interactive/declarative host composition via `locezos mix` (pass `-a/--apply` to immediately bloom + weave/prune/sync):
+     - `locezos mix` (`show`) / `mix inspect <mixin>`: inspect host composition or any mixin's packages, USE rules, services & `/etc` files.
+     - `locezos mix ui` / `mix search <query> [--pick]`: zero-dep `fzf` interactive mixin workshop & fast `eix` search with mixin badges.
+     - `locezos mix add <mixin | cat/pkg | cat/pkg::overlay ...> [--with-overlays] [-a]`: add whole mixin(s) (arch-validated), single package(s), or overlay package(s) with single-package keyword (`cat/pkg::<overlay> ~<arch>` in `00-overlays`).
+     - `locezos mix pick <mixin> <pkg...> [--with-overlays] [-a]`: cherry-pick package(s) plus matching `package.use` / `package.accept_keywords` rules.
+     - `locezos mix use <cat/pkg> <flag...> [--rm] [-a]` & `locezos mix service <enable|disable|rm> <unit...> [--user] [-a]`: declaratively manage host USE flags and systemd units.
+     - `locezos mix adopt [pkg...] [--all] [-a]`: promote ad-hoc `/var/lib/portage/world` trial packages into `profiles/hosts/<host>/packages` and deselect from `@world`.
+     - `locezos mix overlay add <name> [git-uri] [--all-keywords] [-a]` / `rm <name> [-a]`: manage custom overlays in `hosts/<host>/repos.conf/` (auto-resolves Gentoo's `repositories.xml` when URI omitted).
    - Or edit shared `profiles/mixins/<domain>/packages` directly for fleet-wide changes.
    - Preview without root changes: `locezos bloom portage --dry-run` and `locezos weave --dry-run`.
-   - Apply config & build only new/changed `@profile` packages (fast, avoids full `@world` upgrade): `locezos weave` (Portage `--autounmask-write` + `locezos gather portage` handles any transitive masked dependencies).
-2. **Remove a package or mixin**:
-   - Run `locezos mix rm <mixin | cat/pkg ...>` (deletes host packages or automatically writes `-cat/pkg` to exclude inherited mixin packages, and cleans single-package `00-overlays` keywords).
+   - Apply config & build only new/changed `@profile` packages: `locezos weave` (catches autounmask `._cfg0000_*` updates and checks `@preserved-rebuild` automatically).
+2. **Health checks, self-update & multi-host fleet**:
+   - `locezos doctor [--json] [--strict]`: checks `/etc` `._cfg0000_*`, unread `eselect news`, `@preserved-rebuild`, `binpkg` GPG trust, `zz-autounmask` drift, failed systemd units, strict lint, and git sync state.
+   - `locezos update [--no-bloom] [--dry-run]`: pulls `locezos` + `garden` (`--ff-only`) and blooms configs.
+   - `locezos garden [status|bloom|update] [--hosts h1,h2] [--json]`: parallel SSH fleet orchestration using optional `<garden>/garden.toml` (falls back to `<garden>/hosts/*`).
+   - `locezos card --json` & `locezos status --json`: machine-readable host snapshots.
+3. **Remove a package or mixin**:
+   - Run `locezos mix rm <mixin | cat/pkg ...> [-a]` (deletes host packages or automatically writes `-cat/pkg` to exclude inherited mixin packages, and cleans single-package `00-overlays` keywords).
    - Run `locezos prune --dry-run`, then `locezos prune` (deselects any redundant `/var/lib/portage/world` overlap and runs interactive `emerge -a --depclean`).
-3. **Full system upgrade**:
+4. **Full system upgrade**:
    - `locezos weave world --sync` (or `locezos weave world`).
-4. **Ad-hoc trial packages**:
-   - Direct `sudo emerge -av <pkg>` lands in `/var/lib/portage/world` (the temporary sandbox) and shows up in `locezos status`. Either fold it into a mixin + `locezos prune`, or `emerge --deselect <pkg> && locezos prune`.
-5. **Config-only changes (`/etc`, systemd units, `eselect`, kernel `.config`)**:
-   - Fast (<1s) reconciliation: `locezos bloom` (or scoped: `locezos bloom etc|services|eselect|portage|kernel`).
+5. **Ad-hoc trial packages**:
+   - Direct `sudo emerge -av <pkg>` lands in `/var/lib/portage/world` (the temporary sandbox) and shows up in `locezos status`. Either promote it with `locezos mix adopt <pkg> --apply`, or `emerge --deselect <pkg> && locezos prune`.
+6. **Config-only changes (`/etc`, systemd units, `eselect`, kernel `.config`)**:
+   - Fast (<1s) reconciliation: `locezos bloom` (only syncs changed Portage items, batches `systemctl` calls, and runs safe validated `/etc` reload hooks).
    - Capture live updates back into the repo: `locezos gather [all|portage|kernel]` (`--running` reads `/proc/config.gz`).
    - `locezos bloom` never overwrites an existing modified `/usr/src/linux/.config` (only auto-seeds when missing); explicit `locezos bloom kernel` deploys it.
-6. **Before committing**:
+7. **Before committing**:
    - If you changed CLI commands/flags in `src/locezos/cli.py`, regenerate completions (`make completions`).
-   - Run unit tests (`make test`, includes completion drift check and `sh -n` on all `src/locezos/scripts/*.sh`), strict profile lint (`make lint`), and syntax-check Fish scripts (`fish -n hosts/common/etc/fish/completions/locezos.fish`), check `locezos status`, and review `git diff --stat`.
+   - Run unit tests (`make test`, includes completion drift check, `fish -n`, and `sh -n` on all `src/locezos/scripts/*.sh`), strict profile lint (`make lint`), `locezos doctor`, and review `git diff --stat`.

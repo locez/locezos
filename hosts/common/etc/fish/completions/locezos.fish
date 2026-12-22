@@ -361,7 +361,64 @@ function __locezos_mix_overlay_rm
     end
 end
 
-set -l commands bloom weave prune card status diff gather seal crossdev seed init deploy mix mixins lint completions check
+function __locezos_mix_use
+    set -l uargs (__locezos_mix_subargs use)
+    if test (count $uargs) -gt 0
+        return
+    end
+    set -l tok (commandline -ct)
+    if string match -q -- '*/*' "$tok"
+        set -l parts (string split -m 1 '/' -- "$tok")
+        set -l cat $parts[1]
+        set -l pkg $parts[2]
+        if type -q eix; and test -r /var/cache/eix/portage.eix
+            if test -n "$pkg"
+                set -l re (string escape --style=regex -- "$pkg")
+                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" -- "^$re" 2>/dev/null
+            else
+                EIX_LIMIT=0 eix --pure-packages --format '<category>/<name>\t<description>\n' -C "$cat" 2>/dev/null
+            end
+        end
+        return
+    end
+    set -l cat_files /var/db/repos/*/profiles/categories
+    if set -q cat_files[1]
+        cat $cat_files 2>/dev/null | string match -v -r '^\s*(#|$)' | sort -u | string replace -r '$' "/\tCategory"
+    end
+    if test (string length -- "$tok") -ge 2; and type -q eix; and test -r /var/cache/eix/portage.eix
+        set -l re (string escape --style=regex -- "$tok")
+        EIX_LIMIT=80 eix --pure-packages --format '<category>/<name>\t<description>\n' -- "^$re" 2>/dev/null
+    end
+end
+
+function __locezos_mix_service
+    set -l sargs (__locezos_mix_subargs service)
+    if test (count $sargs) -eq 0
+        printf 'enable\tEnable systemd unit on host\n'
+        printf 'disable\tDisable systemd unit (-unit) on host\n'
+        printf 'rm\tRemove host service override\n'
+        return
+    end
+    set -l used $sargs[2..-1]
+    set -l dirs /usr/lib/systemd/system /etc/systemd/system
+    if contains -- --user (commandline -opc)
+        set dirs /usr/lib/systemd/user /etc/systemd/user
+    end
+    set -l units
+    for d in $dirs
+        set -l files "$d"/*.service "$d"/*.socket "$d"/*.timer "$d"/*.target
+        if set -q files[1]
+            set -a units (path basename $files)
+        end
+    end
+    for u in (printf '%s\n' $units | sort -u)
+        if not contains -- "$u" $used
+            printf '%s\tSystemd unit\n' "$u"
+        end
+    end
+end
+
+set -l commands bloom weave prune card status doctor update garden diff gather seal crossdev seed init deploy mix mixins lint completions check
 complete -c locezos -f
 
 # Global options
@@ -375,6 +432,9 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a weave -d "
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a prune -d "✦ Deselect redundant world entries & run emerge --depclean"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a card -d "✿ Display LocezOS host card & active mixins"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a status -d "✧ Inspect drift across Portage, /etc, services, eselect, kernel & @world"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a doctor -d "✦ Run holistic Gentoo & LocezOS health checks with fix hints"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a update -d "✦ Git-pull LocezOS & garden repos, then bloom configs"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a garden -d "✿ Parallel multi-host fleet orchestration across your garden"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a diff -d "Show unified diff against /etc/portage, /etc, and/or kernel .config"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a gather -d "✦ Gather zz-autounmask fragments and/or kernel .config into repo"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seal -d "✦ Seal /etc/portage and world into a backup archive under /root/"
@@ -382,7 +442,7 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a crossdev -
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seed -d "✦ Seed a standalone personal garden repository (with custom mixins support)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init -d "✦ Scaffold a new LocezOS host profile & config (server/desktop/minimal)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a deploy -d "✦ Deploy LocezOS to a remote VPS/host over SSH (optional Gentoo reinstall)"
-complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mix -d "✿ Compose host mixins, individual packages, exclusions & overlays"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mix -d "✿ Compose host mixins, packages, USE flags, services & overlays"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mixins -d "✿ List available mixins (upstream + custom garden) with arches & overlays"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a lint -d "✦ Validate Portage profile syntax, mixins.toml & hygiene rules"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a completions -d "✦ Generate shell completions automatically from CLI schema"
@@ -403,6 +463,27 @@ complete -c locezos -n "__fish_seen_subcommand_from weave" -s n -l dry-run -d "P
 
 # prune
 complete -c locezos -n "__fish_seen_subcommand_from prune" -s n -l dry-run -d "Preview world deselections & depclean without modifying the system"
+
+# card
+complete -c locezos -n "__fish_seen_subcommand_from card" -l json -d "Output structured JSON instead of terminal card"
+
+# status
+complete -c locezos -n "__fish_seen_subcommand_from status" -l json -d "Output structured JSON drift report"
+
+# doctor
+complete -c locezos -n "__fish_seen_subcommand_from doctor" -l json -d "Output structured JSON health report"
+complete -c locezos -n "__fish_seen_subcommand_from doctor" -l strict -d "Exit non-zero if any check warns or fails"
+
+# update
+complete -c locezos -n "__fish_seen_subcommand_from update" -l no-bloom -d "Only pull git repositories without running bloom"
+complete -c locezos -n "__fish_seen_subcommand_from update" -s n -l dry-run -d "Preview available git updates and bloom changes"
+
+# garden
+set -l garden_args status bloom update
+complete -c locezos -n "__fish_seen_subcommand_from garden; and not __fish_seen_subcommand_from $garden_args" -a "status bloom update"
+complete -c locezos -n "__fish_seen_subcommand_from garden" -l hosts -x -a "(__locezos_hosts)" -d "Comma-separated subset of fleet hosts (default: all hosts in garden)"
+complete -c locezos -n "__fish_seen_subcommand_from garden" -l json -d "Output JSON fleet status (for 'garden status')"
+complete -c locezos -n "__fish_seen_subcommand_from garden" -s n -l dry-run -d "Preview changes across fleet hosts"
 
 # diff
 set -l diff_args all portage etc kernel
@@ -445,24 +526,56 @@ complete -c locezos -n "__fish_seen_subcommand_from deploy" -l reinstall -d "For
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l repo-url -x -d "Git HTTPS URL for LocezOS framework on remote (default: origin HTTPS URL)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l garden-url -x -d "Git HTTPS URL for garden host config repo on remote (default: active garden origin)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l skip-weave -d "Stop after blooming configs without running weave"
+complete -c locezos -n "__fish_seen_subcommand_from deploy" -l no-pull-back -d "Do not pull newly initialized remote host config back to local garden"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -s y -l yes -d "Non-interactive (skip reinstall & emerge prompts)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -s n -l dry-run -d "Probe remote and print deployment plan without making changes"
 
 # mix
-set -l mix_args show add rm pick overlay
+set -l mix_args show add rm pick use service adopt inspect ui search overlay
 complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a show -d "Show host's active mixins, package overrides & overlays"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a add -d "Add mixin(s), package(s) (cat/pkg), or overlay package(s) (cat/pkg::overlay)"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from add; and not __fish_seen_subcommand_from overlay" -l with-overlays -d "Auto-declare missing required overlays from Gentoo registry"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from add; and not __fish_seen_subcommand_from overlay" -s a -l apply -d "Immediately bloom portage, sync new overlays & weave @profile"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from add; and not __fish_seen_subcommand_from overlay" -s y -l yes -d "Non-interactive emerge when combined with --apply"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a rm -d "Remove mixin(s)/host package(s) or exclude inherited mixin package(s)"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from rm; and not __fish_seen_subcommand_from overlay" -s a -l apply -d "Immediately bloom portage & run prune"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a pick -d "Cherry-pick individual package(s) (+ USE/keywords) from a mixin"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from pick" -l with-overlays -d "Auto-declare missing required overlays from Gentoo registry"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from pick" -s a -l apply -d "Immediately bloom portage, sync new overlays & weave @profile"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from pick" -s y -l yes -d "Non-interactive emerge when combined with --apply"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a use -d "Declaratively set or remove per-package USE flags in host profile"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from use" -l rm -d "Remove existing package.use entry for this atom"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from use" -s a -l apply -d "Immediately bloom portage & weave @profile"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from use" -s y -l yes -d "Non-interactive emerge when combined with --apply"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a service -d "Declaratively enable, disable, or clear systemd service overrides"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from service" -l user -d "Target hosts/<host>/user-services instead of system services"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from service" -s a -l apply -d "Immediately run 'bloom services'"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a adopt -d "Adopt ad-hoc /var/lib/portage/world packages into host @profile"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from adopt" -l all -d "Adopt all ad-hoc @world packages"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from adopt" -s a -l apply -d "Bloom portage & deselect adopted packages from @world"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a inspect -d "Inspect a mixin's packages, USE flags, services & managed /etc files"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a ui -d "Interactive fzf workshop to preview & toggle host mixins"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from ui" -l with-overlays -d "Auto-declare missing overlays for added mixins"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from ui" -s a -l apply -d "Immediately bloom & weave/prune after toggling"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from ui" -s y -l yes -d "Skip confirmation prompts"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a search -d "Fast Portage package search with LocezOS mixin badges"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from search" -l pick -d "Select packages interactively via fzf and add to host"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from search" -s a -l apply -d "Immediately bloom portage & weave @profile after --pick"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from search" -s y -l yes -d "Non-interactive emerge when combined with --apply"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a overlay -d "Manage custom third-party Portage overlays for this host"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and not __fish_seen_subcommand_from add rm" -a "add rm"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -l sync-type -x -d "Portage sync-type when URI is provided (default: git)"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -l all-keywords -d "Unlock */*::<name> ~arch in 00-overlays (default: per-package only)"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -s a -l apply -d "Immediately bloom portage & sync the new overlay"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from rm" -s a -l apply -d "Immediately bloom portage"
 complete -c locezos -k -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from add; and not __fish_seen_subcommand_from overlay" -a "(__locezos_mix_add)"
 complete -c locezos -k -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from rm; and not __fish_seen_subcommand_from overlay" -a "(__locezos_mix_rm)"
 complete -c locezos -k -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from pick; and not __fish_seen_subcommand_from overlay" -a "(__locezos_mix_pick)"
-complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and not __fish_seen_subcommand_from add rm" -a "add rm" -d "Overlay action"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from inspect" -a "(__locezos_mixins)" -d "Mixin"
+complete -c locezos -k -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from use" -a "(__locezos_mix_use)"
+complete -c locezos -k -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from service" -a "(__locezos_mix_service)"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -a "(__locezos_mix_overlay_add)"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from rm" -a "(__locezos_mix_overlay_rm)"
-complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -l all-keywords -d "Unlock */*::<name> ~arch in 00-overlays"
-complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -l sync-type -x -d "Portage sync-type (default: git)"
 
 # mixins
 complete -c locezos -n "__fish_seen_subcommand_from mixins" -l arch -x -a "amd64 arm64" -d "Filter by supported architecture"

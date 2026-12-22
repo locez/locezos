@@ -250,11 +250,17 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     elif gentoo_repo_conf.is_file():
         gentoo_repo_conf.unlink()
 
+    required_overlays = sorted({ov for m in selected for ov in available[m].overlays})
+
     kw_dir = host_dir / "package.accept_keywords"
     use_dir = host_dir / "package.use"
     kw_dir.mkdir(parents=True, exist_ok=True)
     use_dir.mkdir(parents=True, exist_ok=True)
-    (kw_dir / "00-overlays").write_text(system.render_template("host/overlays.keywords.tmpl", arch=arch), encoding="utf-8")
+    ov_kw = kw_dir / "00-overlays"
+    if "locez" in required_overlays:
+        ov_kw.write_text(system.render_template("host/overlays.keywords.tmpl", arch=arch), encoding="utf-8")
+    elif ov_kw.is_file():
+        ov_kw.unlink()
     (kw_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
     (use_dir / "zz-autounmask").write_text("# Temporary emerge --autounmask-write inbox\n", encoding="utf-8")
 
@@ -269,7 +275,6 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     motd_path.parent.mkdir(parents=True, exist_ok=True)
     motd_path.write_text(render_motd(ctx, name, arch_label, args.preset), encoding="utf-8")
 
-    required_overlays = sorted({ov for m in selected for ov in available[m].overlays})
     ui.ok(f"Created profile: {ctx.rel_display(prof_dir)} ({base_profile})")
     ui.ok(f"Selected mixins: {', '.join(selected)}")
     ui.ok(f"Created host dir: {ctx.rel_display(host_dir)}")

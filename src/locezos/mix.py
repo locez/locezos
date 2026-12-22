@@ -7,14 +7,18 @@ import configparser
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 import urllib.request
 import xml.etree.ElementTree as ET
 
-from . import mixins as mixin_lib, portage, system, ui
+from . import layers, mixins as mixin_lib, packages, portage, system, ui
 from .context import Context, HostSpec
 
 GENTOO_OVERLAYS_XML_URL = "https://api.gentoo.org/overlays/repositories.xml"
 OVERLAY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+USE_FLAG_RE = re.compile(r"^-?[A-Za-z0-9][A-Za-z0-9_@+.-]*$")
 
 
 def detect_host_arch(ctx: Context, spec: HostSpec) -> str:
@@ -192,7 +196,33 @@ def _cmd_show(ctx: Context, spec: HostSpec) -> None:
             print(f"  {ui.paint('gold', f'{name:<16}')} {uri}  {ui.paint('mist', f'({ctx.rel_display(conf)})')}")
 
 
-def _add_mixin(ctx: Context, spec: HostSpec, host_arch: str, name: str) -> None:
+def _ensure_overlays(ctx: Context, spec: HostSpec, overlay_names: tuple[str, ...], *, auto_add: bool, source_label: str) -> list[str]:
+    if not overlay_names:
+        return []
+    known_ov = declared_overlays(spec)
+    missing_ov = [ov for ov in overlay_names if ov not in known_ov]
+    added: list[str] = []
+    for ov in missing_ov:
+        if auto_add:
+            found = lookup_gentoo_overlay(ov)
+            if not found:
+                ui.warn(f"Could not auto-resolve overlay '{ov}' — run '{ctx.prog} --host {spec.host} mix overlay add {ov} <git-uri>'")
+                continue
+            sync_type, sync_uri = found
+            conf_path = spec.host_dir / "repos.conf" / f"{ov}.conf"
+            conf_path.parent.mkdir(parents=True, exist_ok=True)
+            conf_path.write_text(
+                system.render_template("host/overlay-repo.conf.tmpl", name=ov, sync_type=sync_type, sync_uri=sync_uri),
+                encoding="utf-8",
+            )
+            ui.ok(f"Auto-declared overlay '{ov}' ({sync_uri}) -> {ctx.rel_display(conf_path)}")
+            added.append(ov)
+        else:
+            ui.warn(f"{source_label} requires overlay '{ov}' — pass --with-overlays or run '{ctx.prog} --host {spec.host} mix overlay add {ov}'")
+    return added
+
+
+def _add_mixin(ctx: Context, spec: HostSpec, host_arch: str, name: str, *, with_overlays: bool = False) -> list[str]:
     available = mixin_lib.discover_mixins(ctx)
     info = available.get(name)
     if info is None:
@@ -205,19 +235,14 @@ def _add_mixin(ctx: Context, spec: HostSpec, host_arch: str, name: str) -> None:
     active_names = {l.strip().split("mixins/", 1)[1] for l in lines if "mixins/" in l and not l.strip().startswith("#")}
     if name in active_names:
         ui.ok(f"Mixin '{name}' is already active on {spec.host}")
-        return
+    else:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines.append(info.parent_ref)
+        parent_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ui.ok(f"Added mixin '{name}' ({info.parent_ref}) -> {ctx.rel_display(parent_path)}")
 
-    while lines and not lines[-1].strip():
-        lines.pop()
-    lines.append(info.parent_ref)
-    parent_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    ui.ok(f"Added mixin '{name}' ({info.parent_ref}) -> {ctx.rel_display(parent_path)}")
-
-    if info.overlays:
-        known_ov = declared_overlays(spec)
-        missing_ov = [ov for ov in info.overlays if ov not in known_ov]
-        for ov in missing_ov:
-            ui.warn(f"Mixin '{name}' requires overlay '{ov}' — run '{ctx.prog} --host {spec.host} mix overlay add {ov}'")
+    return _ensure_overlays(ctx, spec, info.overlays, auto_add=with_overlays, source_label=f"Mixin '{name}'")
 
 
 def _add_package(ctx: Context, spec: HostSpec, host_arch: str, raw_target: str) -> None:
@@ -352,7 +377,9 @@ def _collect_mixin_chain_dirs(ctx: Context, mdir: Path) -> list[Path]:
     return chain
 
 
-def _cmd_pick(ctx: Context, spec: HostSpec, mixin_name: str, queries: list[str]) -> None:
+def _cmd_pick(
+    ctx: Context, spec: HostSpec, mixin_name: str, queries: list[str], *, with_overlays: bool = False,
+) -> list[str]:
     available = mixin_lib.discover_mixins(ctx)
     info = available.get(mixin_name)
     if info is None:
@@ -409,11 +436,7 @@ def _cmd_pick(ctx: Context, spec: HostSpec, mixin_name: str, queries: list[str])
             if n:
                 ui.ok(f"Copied {n} {fname} rule(s) -> {ctx.rel_display(dst)}")
 
-    if info.overlays:
-        known_ov = declared_overlays(spec)
-        missing_ov = [ov for ov in info.overlays if ov not in known_ov]
-        if missing_ov:
-            ui.warn(f"Mixin '{mixin_name}' uses overlay(s): {', '.join(missing_ov)} — run '{ctx.prog} --host {spec.host} mix overlay add <name>' if needed")
+    return _ensure_overlays(ctx, spec, info.overlays, auto_add=with_overlays, source_label=f"Mixin '{mixin_name}'")
 
 
 def _cmd_overlay_add(ctx: Context, spec: HostSpec, args: argparse.Namespace) -> None:
@@ -472,23 +495,208 @@ def _cmd_overlay_rm(ctx: Context, spec: HostSpec, name: str) -> None:
     )
 
 
+def _cmd_use(ctx: Context, spec: HostSpec, atom: str, flags: list[str], *, remove: bool = False) -> None:
+    atom = atom.strip()
+    if atom.startswith("*/*") or atom.startswith("-") or not mixin_lib.ATOM_RE.match(atom):
+        ui.die(f"invalid package atom '{atom}' (Portage profile package.use expects 'cat/pkg', no '*/*' wildcards)")
+
+    dst = spec.prof_dir / "package.use"
+    if dst.is_dir():
+        dst = dst / "90-host-mix"
+    lines = dst.read_text(encoding="utf-8", errors="replace").splitlines() if dst.is_file() else []
+
+    if remove:
+        new_lines = [l for l in lines if not (l.strip() and not l.strip().startswith("#") and l.strip().split()[0] == atom)]
+        if len(new_lines) == len(lines):
+            ui.warn(f"No package.use entry found for '{atom}' in {ctx.rel_display(dst)}")
+            return
+        dst.write_text(("\n".join(new_lines).rstrip("\n") + "\n") if new_lines else "", encoding="utf-8")
+        ui.ok(f"Removed package.use entry for '{atom}' from {ctx.rel_display(dst)}")
+        return
+
+    if not flags:
+        ui.die("specify at least one USE flag (e.g. 'vaapi -dvd'), or pass --rm to delete")
+    for fl in flags:
+        if ":" in fl or not USE_FLAG_RE.match(fl):
+            ui.die(f"invalid USE flag '{fl}' (profile package.use forbids USE_EXPAND ':' syntax; set in make.defaults)")
+
+    def _merge_flags(existing: list[str], incoming: list[str]) -> list[str]:
+        by_base: dict[str, str] = {}
+        for f in [*existing, *incoming]:
+            by_base[f.lstrip("-")] = f
+        return [by_base[k] for k in sorted(by_base)]
+
+    updated = False
+    out_lines: list[str] = []
+    for raw in lines:
+        s = raw.strip()
+        if s and not s.startswith("#") and s.split()[0] == atom:
+            merged = _merge_flags(s.split()[1:], flags)
+            out_lines.append(f"{atom} {' '.join(merged)}")
+            updated = True
+        else:
+            out_lines.append(raw)
+    if not updated:
+        if not out_lines:
+            out_lines.append(f"# Host-specific USE flags for {spec.host}")
+        merged = _merge_flags([], flags)
+        out_lines.append(f"{atom} {' '.join(merged)}")
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text("\n".join(out_lines).rstrip("\n") + "\n", encoding="utf-8")
+    final_line = next(l for l in reversed(out_lines) if l.startswith(f"{atom} "))
+    ui.ok(f"Set USE flags: {final_line} -> {ctx.rel_display(dst)}")
+
+
+def _normalize_unit(name: str) -> str:
+    u = name.strip().lstrip("-")
+    if not u or any(ch.isspace() for ch in u):
+        ui.die(f"invalid systemd unit name '{name}'")
+    return u if "." in u else f"{u}.service"
+
+
+def _cmd_service(ctx: Context, spec: HostSpec, svc_action: str, units: list[str], *, user: bool = False) -> None:
+    fname = "user-services" if user else "services"
+    path = spec.host_dir / fname
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
+    if not lines:
+        lines = [f"# Host-specific {'user ' if user else ''}systemd services for {spec.host} (prefix with '-' to disable)"]
+
+    for raw_u in units:
+        unit = _normalize_unit(raw_u)
+        lines = [
+            l for l in lines
+            if not (l.strip() and not l.strip().startswith("#") and l.strip().lstrip("-") == unit)
+        ]
+        if svc_action == "enable":
+            lines.append(unit)
+            ui.ok(f"Declared {fname}: enable {unit} -> {ctx.rel_display(path)}")
+        elif svc_action == "disable":
+            lines.append(f"-{unit}")
+            ui.ok(f"Declared {fname}: disable -{unit} -> {ctx.rel_display(path)}")
+        elif svc_action == "rm":
+            ui.ok(f"Removed {unit} override from {ctx.rel_display(path)}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+
+
+def _cmd_adopt(ctx: Context, spec: HostSpec, requested: list[str], *, adopt_all: bool = False, apply: bool = False) -> None:
+    prof, world, _ = portage.load_profile_and_world(ctx)
+    if prof is None:
+        ui.die("Portage API unavailable — cannot inspect @world vs @profile")
+    adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
+
+    chosen: list[str]
+    if requested:
+        chosen = []
+        for atom in requested:
+            if not mixin_lib.ATOM_RE.match(atom) or atom.startswith("-"):
+                ui.die(f"invalid package atom '{atom}'")
+            chosen.append(atom)
+    elif not adhoc:
+        ui.ok("No ad-hoc packages in /var/lib/portage/world — everything is already declarative!")
+        return
+    elif adopt_all:
+        chosen = adhoc
+    elif sys.stdin.isatty() and sys.stdout.isatty() and shutil.which("fzf"):
+        proc = subprocess.run(
+            ["fzf", "--multi", "--prompt", f"Adopt into {spec.host} > ", "--header", "Tab: select ad-hoc @world packages to adopt · Enter: confirm"],
+            input="\n".join(adhoc) + "\n",
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            ui.info("No packages selected.")
+            return
+        chosen = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+    else:
+        ui.heading(f"Ad-hoc @world packages not yet in @profile ({len(adhoc)})")
+        for a in adhoc:
+            print(f"  {ui.paint('gold', '+')} {a}")
+        print()
+        ui.info(f"Run '{ctx.prog} mix adopt <cat/pkg> ...' or '{ctx.prog} mix adopt --all' (add --apply to bloom & deselect)")
+        return
+
+    pkgs_path = spec.prof_dir / "packages"
+    header, atoms = _read_packages_file(pkgs_path)
+    added = 0
+    for atom in chosen:
+        atoms = [a for a in atoms if a != f"-{atom}"]
+        if atom not in atoms:
+            atoms.append(atom)
+            added += 1
+    _write_packages_file(pkgs_path, header, atoms, spec.host)
+    ui.ok(f"Adopted {added} package(s) into {ctx.rel_display(pkgs_path)}: {', '.join(chosen)}")
+
+    if apply:
+        portage.apply_portage(ctx, spec, dry_run=False)
+        to_deselect = [a for a in chosen if a in world]
+        if to_deselect:
+            ui.info(f"Deselecting {len(to_deselect)} adopted package(s) from /var/lib/portage/world")
+            system.run(["emerge", "--deselect=y", *to_deselect], sudo=True)
+            ui.ok("Deselected adopted packages from @world (now owned by @profile)")
+
+
+def _sync_overlays(overlay_names: list[str]) -> None:
+    for ov in dict.fromkeys(overlay_names):
+        ui.heading(f"Syncing newly declared overlay '{ov}'")
+        if shutil.which("emaint"):
+            system.run(["emaint", "sync", "-r", ov], sudo=True)
+        else:
+            system.run(["emerge", "--sync", ov], sudo=True)
+
+
+def apply_after_mix(ctx: Context, spec: HostSpec, action: str, *, new_overlays: list[str], yes: bool = False) -> None:
+    """Apply Portage/service changes immediately when --apply is passed to 'mix'."""
+    spec = system.resolve_host(ctx, spec.host)
+    if action == "service":
+        layers.ServicesLayer().reconcile(ctx, spec, dry_run=False, explicit=True)
+        return
+    if action == "overlay":
+        portage.apply_portage(ctx, spec, dry_run=False)
+        if new_overlays:
+            _sync_overlays(new_overlays)
+        return
+    if action == "rm":
+        packages.run_prune(ctx, spec, dry_run=False)
+        return
+    portage.apply_portage(ctx, spec, dry_run=False)
+    if new_overlays:
+        _sync_overlays(new_overlays)
+    packages.run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
+
+
 def cmd_mix(ctx: Context, args: argparse.Namespace) -> None:
+    from . import mix_ui
+
     spec = system.resolve_host(ctx, args.host)
     action = args.mix_action or "show"
 
     if action == "show":
         _cmd_show(ctx, spec)
         return
+    if action == "inspect":
+        mix_ui.cmd_mix_inspect(ctx, spec, args.mixin)
+        return
+    if action == "ui":
+        mix_ui.cmd_mix_ui(ctx, spec, with_overlays=args.with_overlays, apply=args.apply, yes=args.yes)
+        return
+    if action == "search":
+        mix_ui.cmd_mix_search(ctx, spec, args.query, pick=args.pick, apply=args.apply, yes=args.yes)
+        return
 
     host_arch = detect_host_arch(ctx, spec)
     ui.banner(f"✿ {ctx.brand} · Mix ✦ host: {spec.host} [{action}]")
 
+    new_overlays: list[str] = []
     if action == "add":
+        with_ov = getattr(args, "with_overlays", False)
         for tgt in args.targets:
             if "/" in tgt:
                 _add_package(ctx, spec, host_arch, tgt)
             else:
-                _add_mixin(ctx, spec, host_arch, tgt)
+                new_overlays.extend(_add_mixin(ctx, spec, host_arch, tgt, with_overlays=with_ov))
                 spec = system.resolve_host(ctx, spec.host)
     elif action == "rm":
         for tgt in args.targets:
@@ -498,12 +706,29 @@ def cmd_mix(ctx: Context, args: argparse.Namespace) -> None:
                 _rm_mixin(ctx, spec, tgt)
                 spec = system.resolve_host(ctx, spec.host)
     elif action == "pick":
-        _cmd_pick(ctx, spec, args.mixin, args.packages)
+        new_overlays.extend(_cmd_pick(ctx, spec, args.mixin, args.packages, with_overlays=getattr(args, "with_overlays", False)))
+    elif action == "use":
+        _cmd_use(ctx, spec, args.atom, args.flags, remove=args.rm)
+    elif action == "service":
+        _cmd_service(ctx, spec, args.svc_action, args.units, user=args.user)
+    elif action == "adopt":
+        _cmd_adopt(ctx, spec, args.packages, adopt_all=args.all, apply=args.apply)
+        return
     elif action == "overlay":
         if args.overlay_action == "add":
             _cmd_overlay_add(ctx, spec, args)
+            new_overlays.append(args.name)
         elif args.overlay_action == "rm":
             _cmd_overlay_rm(ctx, spec, args.name)
 
-    print()
-    ui.info(f"Next: run '{ctx.prog} bloom portage && {ctx.prog} weave' (or 'prune' after removals)")
+    if getattr(args, "apply", False):
+        print()
+        apply_after_mix(ctx, spec, action, new_overlays=new_overlays, yes=getattr(args, "yes", False))
+    else:
+        print()
+        if action == "service":
+            ui.info(f"Next: run '{ctx.prog} bloom services' (or pass --apply next time)")
+        elif action == "rm":
+            ui.info(f"Next: run '{ctx.prog} bloom portage && {ctx.prog} prune' (or pass --apply)")
+        else:
+            ui.info(f"Next: run '{ctx.prog} bloom portage && {ctx.prog} weave' (or pass --apply)")

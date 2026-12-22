@@ -90,12 +90,17 @@ locezos bloom && locezos weave --sync && locezos bloom services
 Start from any preset (or `--preset minimal`) and compose freely—no manual profile editing needed:
 
 ```bash
-locezos mix                                  # Inspect active mixins, +added/-excluded pkgs & overlays
-locezos mix add containers app-misc/fastfetch # Add whole mixin(s) and/or individual package(s)
-locezos mix pick gaming gamescope            # Cherry-pick 1 package (+ its USE & keywords) from a mixin
-locezos mix rm net-misc/telnet-bsd           # Remove host pkg or write -cat/pkg exclusion for a mixin pkg
-locezos mix overlay add guru                 # Auto-resolve Gentoo overlay registry (or pass any Git URI)
-locezos mix add app-misc/foo::guru           # Unlock single-package keyword only (never */*::guru)
+locezos mix                                    # Inspect active mixins, +added/-excluded pkgs & overlays
+locezos mix ui                                 # Interactive fzf workshop: live preview & toggle mixins
+locezos mix search fastfetch --pick -a         # Fast eix search with mixin badges -> pick & weave
+locezos mix add containers --with-overlays -a  # Add mixin(s) + auto-declare overlays + bloom & weave
+locezos mix pick gaming gamescope -a           # Cherry-pick 1 package (+ USE & keywords) & weave
+locezos mix use media-video/mpv vaapi -dvd -a  # Declaratively set per-package USE flags & weave
+locezos mix service enable docker -a           # Declaratively manage systemd services & bloom
+locezos mix rm net-misc/telnet-bsd -a          # Remove/exclude (-cat/pkg) & prune cleanly
+locezos mix adopt --all -a                     # Promote ad-hoc @world trial packages into @profile
+locezos mix overlay add guru                   # Auto-resolve Gentoo overlay registry (or pass Git URI)
+locezos mix add app-misc/foo::guru             # Unlock single-package keyword only (never */*::guru)
 ```
 
 ---
@@ -103,10 +108,14 @@ locezos mix add app-misc/foo::guru           # Unlock single-package keyword onl
 ## 📖 Grimoire of Spells
 
 ```bash
-locezos card                               # ✿ Host card & active mixins
+locezos card [--json]                      # ✿ Host card & active mixins (or JSON)
 locezos mixins [--arch amd64] [--pure]     # ✿ Browse presets, upstream & garden mixins
-locezos mix [show|add|rm|pick|overlay]     # ✿ Compose mixins, packages, exclusions & overlays
-locezos status                             # ✧ Inspect drift across every layer
+locezos mix [show|ui|search|add|rm|pick|use|service|adopt|inspect|overlay]
+                                           # ✿ Compose mixins, pkgs, USE, services & overlays (-a to apply)
+locezos status [--json]                    # ✧ Inspect drift across every layer (or JSON)
+locezos doctor [--json] [--strict]         # ✦ Health check (dispatch-conf, news, preserved-rebuild, git, lint)
+locezos update [--no-bloom] [--dry-run]    # ✦ Git-pull LocezOS & garden repos, then bloom configs
+locezos garden [status|bloom|update]       # ✿ Parallel multi-host fleet orchestration across your garden
 locezos bloom [portage|etc|services|eselect|kernel] [--dry-run]
                                            # ✦ Reconcile configs (<1s)
 locezos weave [profile|world] [--sync] [--dry-run]

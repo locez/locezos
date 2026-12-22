@@ -169,36 +169,53 @@ def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool) -> bool:
         return True
 
     repo_excl = _exclude_args(PROFILE_REPO_EXCLUDES)
-    for _, repo_src, repo_dst in managed_repos(ctx):
-        system.run(["mkdir", "-p", str(repo_dst)], sudo=True)
-        system.run([
-            "rsync", "-rpci", "--delete", *repo_excl, "--chown=root:root", "--chmod=D755,F644",
-            str(repo_src / "metadata"), str(repo_src / "profiles"), f"{repo_dst}/",
-        ], sudo=True)
+    for label, repo_src, repo_dst in managed_repos(ctx):
+        need_repo = (
+            not repo_dst.is_dir()
+            or bool(_plan_dir_sync(
+                label,
+                [repo_src / "metadata", repo_src / "profiles"],
+                repo_dst,
+                excludes=PROFILE_REPO_EXCLUDES,
+                prefix_name=True,
+            ))
+        )
+        if need_repo:
+            system.run(["mkdir", "-p", str(repo_dst)], sudo=True)
+            system.run([
+                "rsync", "-rpci", "--delete", *repo_excl, "--chown=root:root", "--chmod=D755,F644",
+                str(repo_src / "metadata"), str(repo_src / "profiles"), f"{repo_dst}/",
+            ], sudo=True)
 
-    system.run(["mkdir", "-p", str(ctx.portage_dst / "repos.conf")], sudo=True)
-    system.run([
-        "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
-        *repos_conf_srcs(spec), f"{ctx.portage_dst / 'repos.conf'}/",
-    ], sudo=True)
+    repos_dst = ctx.portage_dst / "repos.conf"
+    if _plan_dir_sync("repos", repos_conf_dirs(spec), repos_dst):
+        system.run(["mkdir", "-p", str(repos_dst)], sudo=True)
+        system.run([
+            "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
+            *repos_conf_srcs(spec), f"{repos_dst}/",
+        ], sudo=True)
 
     prof_repo_dst = ctx.garden_repo_dst
     want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{spec.host}"
-    system.run(["ln", "-sfn", want_profile, str(ctx.portage_dst / "make.profile")], sudo=True)
+    profile_link = ctx.portage_dst / "make.profile"
+    cur_profile = os.readlink(profile_link) if profile_link.is_symlink() else "none"
+    if cur_profile != want_profile:
+        system.run(["ln", "-sfn", want_profile, str(profile_link)], sudo=True)
 
     for fn in config.PORTAGE_FILES:
         src = spec.host_dir / fn
-        if src.is_file():
+        dst = ctx.portage_dst / fn
+        if src.is_file() and _plan_file_sync("portage", src, dst):
             system.run([
                 "rsync", "-rpci", "--chown=root:root", "--chmod=F644",
-                str(src), str(ctx.portage_dst / fn),
+                str(src), str(dst),
             ], sudo=True)
 
     dir_excl = _exclude_args(config.PORTAGE_EXCLUDES)
     for d in config.PORTAGE_DIRS:
         src_dir = spec.host_dir / d
-        if src_dir.is_dir():
-            dst_dir = ctx.portage_dst / d
+        dst_dir = ctx.portage_dst / d
+        if src_dir.is_dir() and _plan_dir_sync(d, [src_dir], dst_dir, excludes=config.PORTAGE_EXCLUDES):
             system.run(["mkdir", "-p", str(dst_dir)], sudo=True)
             system.run([
                 "rsync", "-rpci", "--delete", *dir_excl,

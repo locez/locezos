@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, completions, config, deploy, init_host, layers, mix, mixins, plugins, portage, system
+from locezos import cli, completions, config, deploy, doctor, fleet, init_host, layers, mix, mix_ui, mixins, packages, plugins, portage, system
 from locezos.context import Context
 
 
@@ -161,6 +161,7 @@ class TestInitAndSeed(unittest.TestCase):
             self.assertIn("port = 2222", (host_dir / "etc" / "fail2ban" / "jail.d" / "10-sshd.local").read_text())
             self.assertIn("udp dport 61001-61999 accept", (host_dir / "etc" / "nftables.conf").read_text())
             self.assertFalse((host_dir / "etc" / "systemd").exists())
+            self.assertTrue((host_dir / "package.accept_keywords" / "00-overlays").is_file())
 
             # Mixin services are inherited dynamically via resolve_host + collect_service_entries
             spec = system.resolve_host(ctx, "testvps")
@@ -175,6 +176,8 @@ class TestInitAndSeed(unittest.TestCase):
             ctx = Context(repo, repo)
             self._run_init(ctx, ["armbox", "--preset", "minimal", "--arch", "arm64"])
             self.assertTrue((repo / "hosts" / "armbox" / "binrepos.conf").is_dir())
+            # Pure ::gentoo minimal preset does not write unnecessary */*::locez keyword wildcard
+            self.assertFalse((repo / "hosts" / "armbox" / "package.accept_keywords" / "00-overlays").exists())
 
             with self.assertRaises(SystemExit) as ctx_err:
                 self._run_init(ctx, ["armbox", "--preset", "minimal", "--arch", "arm64"])
@@ -499,29 +502,43 @@ class TestKernelAndLayers(unittest.TestCase):
             (["weave", "world", "--sync", "--yes"], "weave"),
             (["prune", "--dry-run"], "prune"),
             (["card"], "card"),
+            (["card", "--json"], "card"),
             (["status"], "status"),
+            (["status", "--json"], "status"),
+            (["doctor", "--json", "--strict"], "doctor"),
+            (["update", "--no-bloom", "--dry-run"], "update"),
+            (["garden", "status", "--hosts", "gentoo,mortis", "--json"], "garden"),
+            (["garden", "update", "--dry-run"], "garden"),
             (["diff", "etc"], "diff"),
             (["gather", "kernel", "--running"], "gather"),
             (["seal"], "seal"),
             (["crossdev", "--dry-run"], "crossdev"),
             (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
             (["init", "myvps", "--preset", "server", "--no-binpkg"], "init"),
-            (["deploy", "root@example.com", "--reinstall", "--dry-run"], "deploy"),
+            (["deploy", "root@example.com", "--reinstall", "--no-pull-back", "--dry-run"], "deploy"),
             (["mix"], "mix"),
             (["mix", "show"], "mix"),
-            (["mix", "add", "tools", "app-misc/mc"], "mix"),
-            (["mix", "rm", "tools", "net-misc/telnet-bsd"], "mix"),
-            (["mix", "pick", "gaming", "gamescope"], "mix"),
-            (["mix", "overlay", "add", "guru"], "mix"),
+            (["mix", "add", "tools", "app-misc/mc", "--with-overlays", "-a", "-y"], "mix"),
+            (["mix", "rm", "tools", "net-misc/telnet-bsd", "-a"], "mix"),
+            (["mix", "pick", "gaming", "gamescope", "--with-overlays", "-a"], "mix"),
+            (["mix", "use", "media-video/mpv", "vaapi", "-dvd", "-a"], "mix"),
+            (["mix", "use", "media-video/mpv", "--rm"], "mix"),
+            (["mix", "service", "enable", "docker", "-a"], "mix"),
+            (["mix", "service", "disable", "sshd", "--user"], "mix"),
+            (["mix", "adopt", "--all", "-a"], "mix"),
+            (["mix", "inspect", "gaming"], "mix"),
+            (["mix", "ui", "--with-overlays", "-a", "-y"], "mix"),
+            (["mix", "search", "fastfetch", "--pick", "-a"], "mix"),
+            (["mix", "overlay", "add", "guru", "-a"], "mix"),
             (["mix", "overlay", "add", "custom", "https://example.com/ov.git", "--all-keywords"], "mix"),
-            (["mix", "overlay", "rm", "guru"], "mix"),
+            (["mix", "overlay", "rm", "guru", "-a"], "mix"),
             (["mixins", "--tier", "core", "--pure"], "mixins"),
             (["lint", "--strict"], "lint"),
             (["completions", "fish", "--name", "myos"], "completions"),
             (["check"], "check"),
         ]
         for argv, expected_cmd in cases:
-            ns = parser.parse_args(argv)
+            ns = cli.parse_cli_args(parser, argv)
             self.assertEqual(ns.command, expected_cmd)
             self.assertTrue(callable(ns.func))
 
@@ -565,7 +582,7 @@ class TestMixCommand(unittest.TestCase):
 
     def _run_mix(self, ctx: Context, host: str, argv: list[str]) -> str:
         parser = cli.build_parser()
-        args = parser.parse_args(["--host", host, "mix", *argv])
+        args = cli.parse_cli_args(parser, ["--host", host, "mix", *argv])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             mix.cmd_mix(ctx, args)
@@ -700,6 +717,189 @@ class TestMixCommand(unittest.TestCase):
             kw_after = ov_kw.read_text(encoding="utf-8")
             self.assertNotIn("::custom ~amd64", kw_after)
             self.assertIn("app-misc/bar::custom2 ~amd64", kw_after)
+
+    def test_mix_use_service_adopt_with_overlays_and_inspect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._make_host_ctx(Path(tmp), "mybox", arch="amd64")
+
+            # mix use: add, merge opposing flag, reject invalid profile syntax, remove
+            self._run_mix(ctx, "mybox", ["use", "media-video/mpv", "vaapi", "dvd"])
+            self._run_mix(ctx, "mybox", ["use", "media-video/mpv", "-dvd", "pipewire"])
+            puse = ctx.garden_root / "profiles" / "hosts" / "mybox" / "package.use"
+            self.assertIn("media-video/mpv -dvd pipewire vaapi", puse.read_text(encoding="utf-8"))
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
+
+            for bad_argv in (["use", "*/*", "foo"], ["use", "media-video/mpv", "VIDEO_CARDS:"]):
+                with self.assertRaises(SystemExit) as err:
+                    self._run_mix(ctx, "mybox", bad_argv)
+                self.assertEqual(err.exception.code, 1)
+
+            self._run_mix(ctx, "mybox", ["use", "media-video/mpv", "--rm"])
+            self.assertNotIn("media-video/mpv", puse.read_text(encoding="utf-8"))
+
+            # mix service: auto-.service suffix, disable override, user-services, rm
+            self._run_mix(ctx, "mybox", ["service", "enable", "docker"])
+            self._run_mix(ctx, "mybox", ["service", "disable", "docker"])
+            self._run_mix(ctx, "mybox", ["service", "enable", "gpg-agent.socket", "--user"])
+            svc_text = (ctx.garden_root / "hosts" / "mybox" / "services").read_text(encoding="utf-8")
+            self.assertIn("-docker.service", svc_text)
+            self.assertNotIn("\ndocker.service\n", svc_text)
+            self.assertIn("gpg-agent.socket", (ctx.garden_root / "hosts" / "mybox" / "user-services").read_text(encoding="utf-8"))
+            self._run_mix(ctx, "mybox", ["service", "rm", "docker"])
+            self.assertNotIn("docker.service", (ctx.garden_root / "hosts" / "mybox" / "services").read_text(encoding="utf-8"))
+
+            # mix add --with-overlays auto-declares missing overlays
+            with mock.patch.object(mix, "lookup_gentoo_overlay", side_effect=lambda n: ("git", f"https://example.com/{n}.git")):
+                self._run_mix(ctx, "mybox", ["add", "gaming", "--with-overlays"])
+            self.assertTrue((ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "steam-overlay.conf").is_file())
+            self.assertTrue((ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "locez.conf").is_file())
+
+            # mix adopt --all --apply adopts only ad-hoc (skips cross-* & @profile) and deselects
+            calls: list[list[str]] = []
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, {"app-misc/mc", "app-misc/neofetch", "cross-aarch64-unknown-linux-gnu/gcc"}, [])),
+                mock.patch.object(portage, "apply_portage", return_value=True),
+                mock.patch.object(system, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+            ):
+                self._run_mix(ctx, "mybox", ["adopt", "--all", "--apply"])
+            pkgs = (ctx.garden_root / "profiles" / "hosts" / "mybox" / "packages").read_text(encoding="utf-8")
+            self.assertIn("app-misc/neofetch", pkgs)
+            self.assertNotIn("cross-aarch64", pkgs)
+            self.assertIn(["emerge", "--deselect=y", "app-misc/neofetch"], calls)
+
+            # mix inspect & mix search
+            insp_out = self._run_mix(ctx, "mybox", ["inspect", "gaming"])
+            self.assertIn("gui-wm/gamescope", insp_out)
+            self.assertIn("package.use", insp_out)
+            with mock.patch.object(mix_ui, "search_packages", return_value=[("gui-wm/gamescope", "Micro-compositor")]):
+                srch_out = self._run_mix(ctx, "mybox", ["search", "gamescope"])
+            self.assertIn("[mixin: gaming]", srch_out)
+
+
+class TestDoctorFleetAndErgonomics(unittest.TestCase):
+    def test_doctor_checks_cfg_protect_binpkg_gpg_and_git_parser(self) -> None:
+        self.assertEqual(
+            doctor._parse_git_porcelain_v2("# branch.oid abc\n# branch.ab +2 -3\n1 .M N... foo\n? untracked\n"),
+            (2, 2, 3),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = _make_temp_repo(base / "locezos")
+            etc_dir = base / "etc"
+            portage_dir = etc_dir / "portage"
+            portage_dir.mkdir(parents=True)
+            (etc_dir / "._cfg0000_fstab").write_text("# pending\n", encoding="utf-8")
+
+            host_dir = repo / "hosts" / "box"
+            prof_dir = repo / "profiles" / "hosts" / "box"
+            (host_dir / "binrepos.conf").mkdir(parents=True)
+            prof_dir.mkdir(parents=True)
+            (prof_dir / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n../../mixins/base\n", encoding="utf-8")
+
+            ctx = Context(repo, repo, portage_dst=portage_dir)
+            spec = system.resolve_host(ctx, "box")
+            with (
+                mock.patch.object(packages, "preserved_rebuild_atoms", return_value=["app-misc/broken"]),
+                mock.patch("shutil.which", return_value=None),
+            ):
+                checks = {c.name: c for c in doctor.run_doctor_checks(ctx, spec, etc_root=etc_dir)}
+            self.assertEqual(checks["config-protect"].status, "warn")
+            self.assertEqual(checks["config-protect"].fix, "sudo dispatch-conf")
+            self.assertEqual(checks["binpkg-gpg"].status, "fail")
+            self.assertEqual(checks["binpkg-gpg"].fix, "sudo getuto")
+            self.assertEqual(checks["preserved-rebuild"].status, "warn")
+            self.assertEqual(checks["profile-lint"].status, "ok")
+
+    def test_fleet_load_hosts_toml_and_discovery_and_json_card_status(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = _make_temp_repo(base / "locezos")
+            garden = _make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False)
+            for h in ("alpha", "beta"):
+                (garden / "hosts" / h).mkdir(parents=True)
+                (garden / "profiles" / "hosts" / h).mkdir(parents=True)
+                (garden / "profiles" / "hosts" / h / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\nlocezos:mixins/base\n", encoding="utf-8")
+            (garden / "garden.toml").write_text(
+                '[hosts.alpha]\nlocal = true\n\n[hosts.beta]\nssh = "root@beta.example.com"\nport = 2222\nalias = "myos"\n',
+                encoding="utf-8",
+            )
+
+            ctx = Context(fw, garden, portage_dst=base / "etc_portage")
+            hosts = {h.name: h for h in fleet.load_fleet_hosts(ctx)}
+            self.assertTrue(hosts["alpha"].local)
+            self.assertEqual(hosts["beta"].ssh, "root@beta.example.com")
+            self.assertEqual(hosts["beta"].port, 2222)
+            self.assertEqual(hosts["beta"].alias, "myos")
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(buf),
+            ):
+                cli.cmd_card(ctx, cli.build_parser().parse_args(["--host", "alpha", "card", "--json"]))
+            card_data = json.loads(buf.getvalue())
+            self.assertEqual(card_data["host"], "alpha")
+            self.assertEqual(card_data["profile_count"], 1)
+
+            buf2 = io.StringIO()
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(buf2),
+            ):
+                cli.cmd_status(ctx, cli.build_parser().parse_args(["--host", "alpha", "status", "--json"]))
+            status_data = json.loads(buf2.getvalue())
+            self.assertEqual(status_data["host"], "alpha")
+            self.assertIn("portage_changes", status_data)
+
+    def test_services_layer_batches_systemctl_and_weave_autounmask_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = _make_temp_repo(base / "locezos")
+            host_dir = repo / "hosts" / "box"
+            prof_dir = repo / "profiles" / "hosts" / "box"
+            host_dir.mkdir(parents=True)
+            prof_dir.mkdir(parents=True)
+            (prof_dir / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n../../mixins/base\n", encoding="utf-8")
+            (host_dir / "services").write_text("a.service\nb.service\n-c.service\n", encoding="utf-8")
+
+            portage_dst = base / "etc_portage"
+            (portage_dst / "package.accept_keywords").mkdir(parents=True)
+            (portage_dst / "package.accept_keywords" / "._cfg0000_zz-autounmask").write_text("app-misc/x ~amd64\n", encoding="utf-8")
+
+            ctx = Context(repo, repo, portage_dst=portage_dst)
+            spec = system.resolve_host(ctx, "box")
+
+            calls: list[list[str]] = []
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    layers,
+                    "batch_systemd_query",
+                    return_value={
+                        "a.service": ("disabled", False, False),
+                        "b.service": ("disabled", False, False),
+                        "c.service": ("enabled", True, False),
+                    },
+                ),
+                mock.patch.object(system, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+                contextlib.redirect_stdout(buf),
+            ):
+                layers.ServicesLayer().reconcile(ctx, spec, dry_run=False)
+            self.assertIn(["systemctl", "disable", "--now", "c.service"], calls)
+            self.assertIn(["systemctl", "enable", "a.service", "b.service"], calls)
+
+            # weave catches emerge failure and surfaces dispatch-conf hint when ._cfg0000_* exists
+            wbuf = io.StringIO()
+            with (
+                mock.patch.object(portage, "apply_portage", return_value=False),
+                mock.patch.object(system, "run", return_value=subprocess.CompletedProcess(["emerge"], 1, "", "")),
+                contextlib.redirect_stdout(wbuf),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                packages.run_weave(ctx, spec, scope="profile", dry_run=False)
+            self.assertIn("sudo dispatch-conf", wbuf.getvalue())
 
 
 if __name__ == "__main__":
