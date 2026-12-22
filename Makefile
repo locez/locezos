@@ -54,6 +54,7 @@ _install-skills-auto:
 			"$(HOME)/.codex:$(HOME)/.codex/skills" \
 			"$(HOME)/.cursor:$(HOME)/.cursor/skills" \
 			"$(HOME)/.config/opencode:$(HOME)/.config/opencode/skills" \
+			"$(HOME)/.config/merry:$(HOME)/.config/merry/skills" \
 			"$(HOME)/.gemini:$(HOME)/.gemini/config/skills"; do \
 			root=$${pair%%:*}; dest=$${pair#*:}; \
 			if [ -d "$$root" ]; then \
@@ -65,7 +66,7 @@ _install-skills-auto:
 			fi; \
 		done; \
 		if [ "$$linked" -eq 0 ]; then \
-			echo "No local AI agent dir detected (~/.agents, ~/.claude, ~/.codex, ~/.cursor, ~/.config/opencode, ~/.gemini); run 'make install-skills' to install into ~/.agents/skills"; \
+			echo "No local AI agent dir detected (~/.agents, ~/.claude, ~/.codex, ~/.cursor, ~/.config/opencode, ~/.config/merry, ~/.gemini); run 'make install-skills' to install into ~/.agents/skills"; \
 		fi; \
 	fi
 
