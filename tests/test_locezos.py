@@ -6,6 +6,7 @@ import contextlib
 import gzip
 import io
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -334,8 +335,13 @@ class TestMixinsAndLint(unittest.TestCase):
     def test_fish_completions_in_sync_with_cli(self) -> None:
         with mock.patch.object(config, "PROG", "locezos"), mock.patch.object(config, "BRAND", "LocezOS"):
             expected = completions.render_fish_completions(cli.build_parser(), "locezos")
-        actual = (config.REPO_ROOT / "hosts" / "common" / "etc" / "fish" / "completions" / "locezos.fish").read_text(encoding="utf-8")
+        actual_path = config.REPO_ROOT / "hosts" / "common" / "etc" / "fish" / "completions" / "locezos.fish"
+        actual = actual_path.read_text(encoding="utf-8")
         self.assertEqual(actual, expected, "Fish completions are out of sync with cli.py — run 'make completions'")
+        for helper in ("__locezos_mix_add", "__locezos_mix_rm", "__locezos_mix_pick", "__locezos_mix_overlay_add"):
+            self.assertIn(f"function {helper}", actual)
+        if shutil.which("fish"):
+            subprocess.run(["fish", "-n", str(actual_path)], check=True)
 
 
 class TestKernelAndLayers(unittest.TestCase):
