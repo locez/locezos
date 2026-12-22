@@ -1,763 +1,328 @@
-"""Pure domain operations for host composition: profiles, packages, USE flags, services, overlays & search.
-
-Both `mix.py` (CLI) and `draft.py` / `mix_tui.py` (TUI) depend strictly one-way on this module,
-with zero `argparse` objects and zero cross-module private calls.
-"""
+"""Pure domain operations for host composition: profiles, packages, USE flags, services, overlays & search."""
 
 from __future__ import annotations
 
-import configparser
+import contextlib
 import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
-import urllib.request
-import xml.etree.ElementTree as ET
 
 from . import config, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 
 GENTOO_OVERLAYS_XML_URL = "https://api.gentoo.org/overlays/repositories.xml"
+validate_port_spec, list_installed_units = config.validate_port_spec, system.list_systemd_units
+_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
+_TOML_ESC = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+_TSV_TRANS = str.maketrans("\t\n\r", "   ")
 
+def _read_lines(path: Path) -> list[str]:
+    return path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
+def _write_lines(path: Path, lines: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(("\n".join(lines).rstrip("\n") + "\n") if lines else "", encoding="utf-8")
+def _filter_file(path: Path, drop_fn) -> bool:
+    old = _read_lines(path)
+    if len(new := [ln for ln in old if not drop_fn(ln)]) == len(old):
+        return False
+    _write_lines(path, new)
+    return True
+def _require_mixin(ctx: Context, name: str) -> mixin_lib.MixinInfo:
+    if (info := mixin_lib.discover_mixins(ctx).get(name)) is None:
+        ui.die(f"unknown mixin '{name}' (run '{ctx.prog} mixins' to list available)")
+    return info
+def merge_use_flags(existing: list[str], incoming: list[str], *, replace: bool = False) -> list[str]:
+    by_base = {fl.lstrip("-"): fl for fl in [*([] if replace else existing), *incoming]}
+    return [by_base[k] for k in sorted(by_base)]
 
 def detect_host_arch(ctx: Context, spec: HostSpec) -> str:
-    """Detect target host architecture from profiles.desc, parent base profile, or local machine."""
-    desc = ctx.garden_root / "profiles" / "profiles.desc"
-    if desc.is_file():
-        want = f"hosts/{spec.host}"
-        for line in system.read_entries(desc):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == want and parts[0] in mixin_lib.VALID_ARCHES:
-                return parts[0]
-    for line in system.read_entries(spec.prof_dir / "parent"):
-        if "/arm64/" in line:
-            return "arm64"
-        if "/amd64/" in line:
-            return "amd64"
-    return system.detect_arch("auto")[0]
-
+    want = f"hosts/{spec.host}"
+    return next((p[0] for ln in config.read_entries(ctx.garden_root / "profiles" / "profiles.desc") if len(p := ln.split()) >= 2 and p[1] == want and p[0] in config.VALID_ARCHES), None) or next((a for ln in config.read_entries(spec.prof_dir / "parent") for a in config.VALID_ARCHES if f"/{a}/" in ln), None) or system.detect_arch("auto")[0]
 
 def declared_overlays(spec: HostSpec) -> dict[str, tuple[str, str, Path]]:
-    """Return {repo_name: (sync_type, sync_uri, conf_file)} across host and common repos.conf dirs."""
     found: dict[str, tuple[str, str, Path]] = {}
     for rc_dir in portage.repos_conf_dirs(spec):
         for conf in sorted(rc_dir.glob("*.conf")):
-            cp = configparser.ConfigParser(interpolation=None)
-            try:
-                cp.read(conf, encoding="utf-8")
-            except configparser.Error:
-                continue
-            for sec in cp.sections():
-                if sec not in found:
-                    stype = cp.get(sec, "sync-type", fallback="git")
-                    suri = cp.get(sec, "sync-uri", fallback="(local)")
-                    found[sec] = (stype, suri, conf)
+            sec, kv = None, {}
+            for s in config.read_entries(conf):
+                if s.startswith("[") and s.endswith("]"):
+                    kv.setdefault(sec := s[1:-1].strip(), {})
+                elif sec and "=" in s and not s.startswith(";"):
+                    kv[sec][s.split("=", 1)[0].strip().lower()] = s.split("=", 1)[1].strip()
+            for name, m in kv.items():
+                found.setdefault(name, (m.get("sync-type", "git"), m.get("sync-uri", "(local)"), conf))
     return found
 
-
-def inherited_mixin_packages(spec: HostSpec) -> dict[str, str]:
-    """Return {atom: mixin_name} for all packages inherited from active mixins."""
+def _stack_pkgs(dirs: list[Path] | tuple[Path, ...]) -> dict[str, str]:
     pkgs: dict[str, str] = {}
-    for mdir in spec.active_mixins:
-        for line in system.read_entries(mdir / "packages"):
-            if line.startswith("-"):
-                pkgs.pop(line[1:], None)
-            else:
-                pkgs[line] = mdir.name
+    for d in dirs:
+        for ln in config.read_entries(d / "packages"):
+            pkgs.pop(ln[1:], None) if ln.startswith("-") else pkgs.__setitem__(ln, d.name)
     return pkgs
-
+def inherited_mixin_packages(spec: HostSpec) -> dict[str, str]:
+    return _stack_pkgs(spec.active_mixins)
+def collect_mixin_chain_dirs(ctx: Context, mdir: Path) -> list[Path]:
+    return [*(c := system.resolve_mixin_chain(ctx, mdir)), *(() if mdir in c or mdir.resolve() in c else (mdir,))]
+def mixin_packages(ctx: Context, info: mixin_lib.MixinInfo) -> list[str]:
+    return sorted(_stack_pkgs(collect_mixin_chain_dirs(ctx, info.path)))
+def search_packages(ctx: Context, query: str, *, limit: int = 80) -> list[tuple[str, str]]:
+    return portage.eix_search(query, limit=limit)
 
 def read_packages_file(path: Path) -> tuple[list[str], list[str]]:
-    """Split packages file into leading comment header lines and atom entries."""
-    if not path.is_file():
-        return [], []
-    header: list[str] = []
-    atoms: list[str] = []
-    in_header = True
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        s = raw.strip()
-        if in_header and (not s or s.startswith("#")):
-            header.append(raw)
-        else:
-            in_header = False
-            if s and not s.startswith("#"):
-                atoms.append(s)
-    return header, atoms
-
-
+    raw = _read_lines(path)
+    first = next((i for i, ln in enumerate(raw) if ln.strip() and not ln.strip().startswith("#")), len(raw))
+    return [ln for i, ln in enumerate(raw) if ln.strip().startswith("#") or (not ln.strip() and i < first)], [ln.strip() for ln in raw if ln.strip() and not ln.strip().startswith("#")]
 def write_packages_file(path: Path, header: list[str], atoms: list[str], host: str) -> None:
-    if not header:
-        header = [f"# Host-only packages for {host} (prefix with '-' to exclude an inherited mixin package)"]
-    lines = [*header, *sorted(set(atoms))]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
-
-
+    _write_lines(path, [*(header or [f"# Host-only packages for {host} (prefix with '-' to exclude an inherited mixin package)"]), *sorted(set(atoms))])
 def host_package_state(spec: HostSpec) -> tuple[set[str], set[str]]:
     _, atoms = read_packages_file(spec.prof_dir / "packages")
-    return (
-        {a for a in atoms if not a.startswith("-")},
-        {a[1:] for a in atoms if a.startswith("-")},
-    )
-
-
+    return ({a for a in atoms if not a.startswith("-")}, {a[1:] for a in atoms if a.startswith("-")})
 def _append_unique_lines(path: Path, new_lines: list[str], *, section_comment: str | None = None) -> int:
-    existing_text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-    existing_set = {line.strip() for line in existing_text.splitlines() if line.strip() and not line.strip().startswith("#")}
-    to_add = [line for line in new_lines if line.strip() not in existing_set]
-    if not to_add:
+    raw = _read_lines(path)
+    existing = {ln.strip() for ln in raw if ln.strip() and not ln.strip().startswith("#")}
+    if not (to_add := [ln for ln in new_lines if ln.strip() not in existing]):
         return 0
-    path.parent.mkdir(parents=True, exist_ok=True)
-    parts: list[str] = []
-    if existing_text:
-        parts.append(existing_text.rstrip("\n"))
-        if section_comment:
-            parts.append("")
-    if section_comment:
-        parts.append(section_comment)
-    parts.extend(to_add)
-    path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+    _write_lines(path, [*raw, *([""] if raw and section_comment else []), *([section_comment] if section_comment else []), *to_add])
     return len(to_add)
 
-
-def collect_mixin_chain_dirs(ctx: Context, mdir: Path) -> list[Path]:
-    """Return [ancestor..., mdir] so inspecting/picking a garden override inherits upstream rules."""
-    chain = list(system.resolve_mixin_chain(ctx, mdir))
-    if mdir not in chain:
-        chain.append(mdir)
-    return chain
-
-
 def collect_mixin_details(ctx: Context, info: mixin_lib.MixinInfo) -> dict[str, list[str]]:
-    """Aggregate effective packages, USE flags, keywords, services, and target /etc paths across a mixin chain."""
-    dirs = collect_mixin_chain_dirs(ctx, info.path)
-    pkgs: list[str] = []
-    use_rules: list[str] = []
-    kw_rules: list[str] = []
-    svcs: list[str] = []
-    etc_files: list[str] = []
-
+    dirs, use_r, kw_r, etc_f, sys_s, usr_s = collect_mixin_chain_dirs(ctx, info.path), [], [], [], {}, {}
     for d in dirs:
-        for line in system.read_entries(d / "packages"):
-            if line.startswith("-"):
-                pkgs = [p for p in pkgs if p != line[1:]]
-            elif line not in pkgs:
-                pkgs.append(line)
-        use_rules.extend(system.read_entries(d / "package.use"))
-        kw_rules.extend(system.read_entries(d / "package.accept_keywords"))
-        for sf, tag in (("services", ""), ("user-services", " (user)")):
-            for s in system.read_entries(d / sf):
-                svcs.append(f"{s}{tag}")
-        etc_dir = d / "etc"
-        if etc_dir.is_dir():
-            for f in sorted(etc_dir.rglob("*")):
-                if f.is_file():
-                    etc_files.append("/etc/" + system.etc_rel_path(etc_dir, f).as_posix())
-
-    return {
-        "packages": sorted(pkgs),
-        "package.use": use_rules,
-        "package.accept_keywords": kw_rules,
-        "services": list(dict.fromkeys(svcs)),
-        "etc": sorted(set(etc_files)),
-    }
-
-
+        use_r.extend(config.read_entries(d / "package.use"))
+        kw_r.extend(config.read_entries(d / "package.accept_keywords"))
+        sys_s.update(system.read_service_map(d / "services"))
+        usr_s.update(system.read_service_map(d / "user-services"))
+        if (ed := d / "etc").is_dir():
+            etc_f.extend("/etc/" + system.etc_rel_path(ed, f).as_posix() for f in sorted(ed.rglob("*")) if f.is_file())
+    svcs = [f"{'-' if dis else ''}{u}" for u, dis in sys_s.items()] + [f"{'-' if dis else ''}{u} (user)" for u, dis in usr_s.items()]
+    return {"packages": sorted(_stack_pkgs(dirs)), "package.use": use_r, "package.accept_keywords": kw_r, "services": svcs, "etc": sorted(set(etc_f))}
 def package_to_mixins_map(ctx: Context) -> dict[str, list[str]]:
     mapping: dict[str, list[str]] = {}
     for name, info in mixin_lib.discover_mixins(ctx).items():
-        for atom in collect_mixin_details(ctx, info)["packages"]:
+        for atom in mixin_packages(ctx, info):
             mapping.setdefault(atom, []).append(name)
     return mapping
 
-
-def list_installed_units(*, user: bool = False) -> list[str]:
-    bases = (
-        (Path("/usr/lib/systemd/user"), Path("/etc/systemd/user"))
-        if user
-        else (Path("/usr/lib/systemd/system"), Path("/etc/systemd/system"))
-    )
-    units: set[str] = set()
-    for base in bases:
-        if not base.is_dir():
-            continue
-        for pat in ("*.service", "*.socket", "*.timer"):
-            for p in base.glob(pat):
-                if "@" not in p.name:
-                    units.add(p.name)
-    return sorted(units)
-
-
-def validate_port_spec(token: str) -> bool:
-    """Validate a single port ('443') or range ('61001-61999') for nftables/host.toml."""
-    return config.validate_port_spec(token)
-
-
-def _format_toml_value(val: object) -> str:
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, int):
-        return str(val)
-    if isinstance(val, str):
-        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
-    if isinstance(val, list):
-        return "[" + ", ".join(_format_toml_value(v) for v in val) + "]"
-    return f'"{val}"'
-
-
-def write_host_network_config(
-    ctx: Context,
-    spec: HostSpec,
-    *,
-    ssh_port: int,
-    open_tcp_ports: list[str],
-    open_udp_ports: list[str],
-    forward_policy: str,
-) -> None:
-    """Persist declarative `[network]` settings into `hosts/<host>/host.toml` (removes file if all defaults)."""
-    cfg_path = spec.host_dir / "host.toml"
-    existing = system.load_host_config(spec)
-    other_sections = {k: v for k, v in existing.items() if k != "network"}
-
-    net: dict[str, object] = {}
-    if ssh_port != 22:
-        net["ssh_port"] = ssh_port
-    if open_tcp_ports:
-        net["open_tcp_ports"] = [int(p) if p.isdigit() else p for p in open_tcp_ports]
-    if open_udp_ports:
-        net["open_udp_ports"] = [int(p) if p.isdigit() else p for p in open_udp_ports]
-    if forward_policy != "drop":
-        net["forward_policy"] = forward_policy
-
-    if not net and not other_sections:
-        if cfg_path.is_file():
-            cfg_path.unlink()
-            ui.ok(f"Reset network defaults and removed {ctx.rel_display(cfg_path)}")
-        return
-
+def _toml_str(s: str) -> str:
+    return '"' + "".join(_TOML_ESC.get(c, f"\\u{ord(c):04x}" if ord(c) < 0x20 or ord(c) == 0x7F else c) for c in s) + '"'
+def _toml_key(k: object) -> str:
+    return sk if _TOML_KEY_RE.match(sk := str(k)) else _toml_str(sk)
+def _toml_val(v: object) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
+    return ("{ " + ", ".join(f"{_toml_key(k)} = {_toml_val(x)}" for k, x in v.items()) + " }") if isinstance(v, dict) else (v.isoformat() if hasattr(v, "isoformat") else _toml_str(str(v)))
+def _emit_toml(lines: list[str], prefix: str, tbl: dict) -> None:
+    scalars, subs = [(k, v) for k, v in tbl.items() if not isinstance(v, dict)], [(k, v) for k, v in tbl.items() if isinstance(v, dict)]
+    if prefix and (scalars or not subs):
+        lines.extend([*([""] if lines and lines[-1] else []), f"[{prefix}]"])
+    lines.extend(f"{_toml_key(k)} = {_toml_val(v)}" for k, v in scalars)
+    for k, v in subs:
+        _emit_toml(lines, f"{prefix}.{_toml_key(k)}" if prefix else _toml_key(k), v)
+def write_host_network_config(ctx: Context, spec: HostSpec, *, ssh_port: int, open_tcp_ports: list[str], open_udp_ports: list[str], forward_policy: str, explicit_forward_policy: bool = False) -> None:
+    cfg, other = spec.host_dir / "host.toml", {k: v for k, v in system.load_host_config(spec).items() if k != "network"}
+    ports = lambda xs: [int(p) if p.isascii() and p.isdigit() else p for p in xs]
+    net = {k: v for k, v in (("ssh_port", ssh_port if ssh_port != 22 else None), ("open_tcp_ports", ports(open_tcp_ports) or None), ("open_udp_ports", ports(open_udp_ports) or None), ("forward_policy", forward_policy if (forward_policy != "drop" or explicit_forward_policy) else None)) if v is not None}
+    if not net and not other:
+        return (cfg.unlink(), ui.ok(f"Reset network defaults and removed {ctx.rel_display(cfg)}"))[1] if cfg.is_file() else None
     lines = ["# Declarative host parameters (cross-module wiring for hardening/nftables/fail2ban/sshd)"]
-    if net:
-        lines.append("[network]")
-        for k, v in net.items():
-            lines.append(f"{k} = {_format_toml_value(v)}")
-    for sec, tbl in other_sections.items():
-        if isinstance(tbl, dict):
-            lines.append("")
-            lines.append(f"[{sec}]")
-            for k, v in tbl.items():
-                lines.append(f"{k} = {_format_toml_value(v)}")
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    ui.ok(f"Updated host network config -> {ctx.rel_display(cfg_path)}")
+    _emit_toml(lines, "", {**{k: v for k, v in other.items() if not isinstance(v, dict)}, **({"network": net} if net else {}), **{k: v for k, v in other.items() if isinstance(v, dict)}})
+    _write_lines(cfg, lines)
+    ui.ok(f"Updated host network config -> {ctx.rel_display(cfg)}")
 
-
-# ---------------------------------------------------------------------------
-# Gentoo overlay XML registry (single parser shared by CLI & TUI)
-# ---------------------------------------------------------------------------
-
-def overlay_cache_path() -> Path:
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    return cache_home / "eselect-repo" / "repositories.xml"
-
-
+def _ov_paths(cache_path: Path | None) -> tuple[Path, Path]:
+    chome = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return (cache_path or (chome / "eselect-repo" / "repositories.xml")), (chome / "locezos" / "overlays.tsv")
 def parse_overlay_entries(xml_text: str) -> list[tuple[str, str, str, str]]:
-    """Return sorted [(name, description, sync_type, sync_uri)] from Gentoo repositories.xml."""
-    root = ET.fromstring(xml_text)
-    rows: list[tuple[str, str, str, str]] = []
-    for repo in root.findall("repo"):
-        name = (repo.findtext("name") or "").strip()
-        if not name:
-            continue
-        desc = (repo.findtext("description") or "").strip().replace("\n", " ")
-        sources = [(s.attrib.get("type", "").strip(), (s.text or "").strip()) for s in repo.findall("source")]
-        chosen = next(
-            ((t, u) for pref in ("git", "mercurial", "rsync", "svn") for t, u in sources if t == pref and u),
-            None,
-        ) or next(((t, u) for t, u in sources if t and u), None)
-        if chosen:
-            rows.append((name, desc, chosen[0], chosen[1]))
+    import xml.etree.ElementTree as ET
+    rows = []
+    for repo in ET.fromstring(xml_text).findall("repo"):
+        if name := (repo.findtext("name") or "").strip():
+            srcs = [(s.attrib.get("type", "").strip(), (s.text or "").strip()) for s in repo.findall("source")]
+            if ch := next(((t, u) for pf in ("git", "mercurial", "rsync", "svn") for t, u in srcs if t == pf and u), None) or next(((t, u) for t, u in srcs if t and u), None):
+                rows.append((name, " ".join((repo.findtext("description") or "").split()), ch[0], ch[1]))
     return sorted(rows)
-
-
 def parse_overlay_xml(xml_text: str, name: str) -> tuple[str, str] | None:
-    """Return (sync_type, sync_uri) for a single named overlay from repositories.xml."""
-    for rname, _desc, stype, suri in parse_overlay_entries(xml_text):
-        if rname == name:
-            return stype, suri
-    return None
-
-
+    return next(((st, su) for rn, _, st, su in parse_overlay_entries(xml_text) if rn == name), None)
 def load_overlay_registry(*, cache_path: Path | None = None) -> list[tuple[str, str, str, str]]:
-    cache = cache_path or overlay_cache_path()
-    if not cache.is_file():
-        return []
-    try:
-        return parse_overlay_entries(cache.read_text(encoding="utf-8", errors="replace"))
-    except ET.ParseError:
-        return []
-
+    cache, tsv = _ov_paths(cache_path)
+    with contextlib.suppress(Exception):
+        st = cache.stat()
+        hdr = f"# {cache.resolve()}:{st.st_mtime_ns}:{st.st_size}"
+        if cache_path is None and tsv.is_file():
+            with contextlib.suppress(OSError), tsv.open("r", encoding="utf-8", errors="replace") as fh:
+                if fh.readline().rstrip("\n") == hdr:
+                    return [tuple(p) for ln in fh if len(p := ln.rstrip("\n").split("\t", 3)) == 4]  # type: ignore[misc]
+        rows = parse_overlay_entries(cache.read_text(encoding="utf-8", errors="replace"))
+        if cache_path is None:
+            with contextlib.suppress(OSError):
+                tsv.parent.mkdir(parents=True, exist_ok=True)
+                (tmp := tsv.with_suffix(f".tmp.{os.getpid()}")).write_text(hdr + "\n" + "".join("\t".join(x.translate(_TSV_TRANS) for x in r) + "\n" for r in rows), encoding="utf-8")
+                os.replace(tmp, tsv)
+        return rows
+    return []
 
 def lookup_gentoo_overlay(name: str, *, cache_path: Path | None = None) -> tuple[str, str] | None:
-    cache = cache_path or overlay_cache_path()
-    if cache.is_file():
-        try:
-            found = parse_overlay_xml(cache.read_text(encoding="utf-8", errors="replace"), name)
-            if found:
-                return found
-        except ET.ParseError:
-            pass
-    try:
+    if hit := next(((st, su) for rn, _, st, su in load_overlay_registry(cache_path=cache_path) if rn == name), None):
+        return hit
+    with contextlib.suppress(Exception):
+        import urllib.request
         ui.info(f"Fetching Gentoo overlay registry ({GENTOO_OVERLAYS_XML_URL})...")
         with urllib.request.urlopen(GENTOO_OVERLAYS_XML_URL, timeout=15) as resp:
             xml_text = resp.read().decode("utf-8", errors="replace")
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(xml_text, encoding="utf-8")
+        _write_lines(_ov_paths(cache_path)[0], xml_text.splitlines())
         return parse_overlay_xml(xml_text, name)
-    except Exception:
-        return None
+    return None
 
-
-def search_packages(ctx: Context, query: str, *, limit: int = 80) -> list[tuple[str, str]]:
-    """Search Portage packages quickly via eix -A (fallback: direct /var/db/repos scan)."""
-    if shutil.which("eix") and Path("/var/cache/eix/portage.eix").is_file():
-        env = {**os.environ, "EIX_LIMIT": str(limit)}
-        cp = subprocess.run(
-            ["eix", "--pure-packages", "--format", "<category>/<name>\t<description>\n", "-A", "--", query],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        if cp.returncode == 0:
-            results: list[tuple[str, str]] = []
-            for line in cp.stdout.splitlines():
-                if "\t" in line:
-                    atom, desc = line.split("\t", 1)
-                    results.append((atom.strip(), desc.strip()))
-            return results
-
-    q_low = query.lower()
-    found: dict[str, str] = {}
-    repos_root = Path("/var/db/repos")
-    if repos_root.is_dir():
-        for repo in sorted(repos_root.iterdir()):
-            if not repo.is_dir():
-                continue
-            for cat in sorted(repo.iterdir()):
-                if not cat.is_dir() or cat.name in ("eclass", "licenses", "metadata", "profiles", "scripts") or cat.name.startswith("."):
-                    continue
-                for pkg in sorted(cat.iterdir()):
-                    if pkg.is_dir():
-                        atom = f"{cat.name}/{pkg.name}"
-                        if q_low in atom.lower() and atom not in found:
-                            found[atom] = f"({repo.name})"
-                            if len(found) >= limit:
-                                return sorted(found.items())
-    return sorted(found.items())
-
-
-# ---------------------------------------------------------------------------
-# Declarative mutators (shared by CLI & HostDraft.commit)
-# ---------------------------------------------------------------------------
-
-def ensure_overlays(
-    ctx: Context,
-    spec: HostSpec,
-    overlay_names: tuple[str, ...],
-    *,
-    auto_add: bool,
-    source_label: str,
-) -> list[str]:
-    if not overlay_names:
-        return []
-    known_ov = declared_overlays(spec)
-    added: list[str] = []
-    for ov in overlay_names:
-        if ov in known_ov:
-            continue
-        if auto_add:
-            found = lookup_gentoo_overlay(ov)
-            if not found:
-                ui.warn(f"Could not auto-resolve overlay '{ov}' — run '{ctx.prog} --host {spec.host} mix overlay add {ov} <git-uri>'")
-                continue
-            sync_type, sync_uri = found
-            conf_path = spec.host_dir / "repos.conf" / f"{ov}.conf"
-            conf_path.parent.mkdir(parents=True, exist_ok=True)
-            conf_path.write_text(
-                system.render_template("host/overlay-repo.conf.tmpl", name=ov, sync_type=sync_type, sync_uri=sync_uri),
-                encoding="utf-8",
-            )
-            ui.ok(f"Auto-declared overlay '{ov}' ({sync_uri}) -> {ctx.rel_display(conf_path)}")
+def _write_overlay_conf(spec: HostSpec, name: str, sync_type: str, sync_uri: str) -> Path:
+    conf = spec.host_dir / "repos.conf" / f"{name}.conf"
+    _write_lines(conf, system.render_template("host/overlay-repo.conf.tmpl", name=name, sync_type=sync_type, sync_uri=sync_uri).splitlines())
+    return conf
+def ensure_overlays(ctx: Context, spec: HostSpec, overlay_names: tuple[str, ...], *, auto_add: bool, source_label: str) -> list[str]:
+    known, added = declared_overlays(spec) if overlay_names else {}, []
+    for ov in (o for o in overlay_names if o not in known):
+        if not auto_add:
+            ui.warn(f"{source_label} requires overlay '{ov}' — pass --with-overlays or run '{ctx.prog} --host {spec.host} mix overlay add {ov}'")
+        elif found := lookup_gentoo_overlay(ov):
+            ui.ok(f"Auto-declared overlay '{ov}' ({found[1]}) -> {ctx.rel_display(_write_overlay_conf(spec, ov, found[0], found[1]))}")
             added.append(ov)
         else:
-            ui.warn(f"{source_label} requires overlay '{ov}' — pass --with-overlays or run '{ctx.prog} --host {spec.host} mix overlay add {ov}'")
+            ui.warn(f"Could not auto-resolve overlay '{ov}' — run '{ctx.prog} --host {spec.host} mix overlay add {ov} <git-uri>'")
     return added
 
-
 def add_mixin(ctx: Context, spec: HostSpec, host_arch: str, name: str, *, with_overlays: bool = False) -> list[str]:
-    available = mixin_lib.discover_mixins(ctx)
-    info = available.get(name)
-    if info is None:
-        ui.die(f"unknown mixin '{name}' (run '{ctx.prog} mixins' to list available)")
+    info, p = _require_mixin(ctx, name), spec.prof_dir / "parent"
     if host_arch not in info.arches:
         ui.die(f"mixin '{name}' does not support host '{spec.host}' arch '{host_arch}' (supported: {', '.join(info.arches)})")
-
-    parent_path = spec.prof_dir / "parent"
-    lines = parent_path.read_text(encoding="utf-8", errors="replace").splitlines() if parent_path.is_file() else []
-    active_names = set(system.active_mixin_names(spec))
-    if name in active_names:
+    if name in set(system.active_mixin_names(spec)):
         ui.ok(f"Mixin '{name}' is already active on {spec.host}")
     else:
-        while lines and not lines[-1].strip():
-            lines.pop()
-        lines.append(info.parent_ref)
-        parent_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        ui.ok(f"Added mixin '{name}' ({info.parent_ref}) -> {ctx.rel_display(parent_path)}")
-
+        _write_lines(p, [*"\n".join(_read_lines(p)).rstrip().splitlines(), info.parent_ref])
+        ui.ok(f"Added mixin '{name}' ({info.parent_ref}) -> {ctx.rel_display(p)}")
     return ensure_overlays(ctx, spec, info.overlays, auto_add=with_overlays, source_label=f"Mixin '{name}'")
-
-
 def rm_mixin(ctx: Context, spec: HostSpec, name: str) -> None:
-    parent_path = spec.prof_dir / "parent"
-    if not parent_path.is_file():
-        ui.warn(f"Mixin '{name}' is not active on {spec.host}")
-        return
-    old_lines = parent_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    new_lines = [
-        line for line in old_lines
-        if not ("mixins/" in line and not line.strip().startswith("#") and line.strip().split("mixins/", 1)[1] == name)
-    ]
-    if len(new_lines) == len(old_lines):
-        ui.warn(f"Mixin '{name}' is not active on {spec.host}")
-        return
-    parent_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    ui.ok(f"Removed mixin '{name}' from {ctx.rel_display(parent_path)}")
+    p = spec.prof_dir / "parent"
+    ok = _filter_file(p, lambda ln: "mixins/" in ln and not ln.strip().startswith("#") and ln.strip().split("mixins/", 1)[1] == name)
+    ui.ok(f"Removed mixin '{name}' from {ctx.rel_display(p)}") if ok else ui.warn(f"Mixin '{name}' is not active on {spec.host}")
 
-
-def _prune_overlay_keywords(ctx: Context, spec: HostSpec, match_fn, label: str) -> None:
-    ov_kw_path = spec.host_dir / "package.accept_keywords" / "00-overlays"
-    if not ov_kw_path.is_file():
+def prune_overlay_keywords(ctx: Context, spec: HostSpec, match_fn, label: str) -> None:
+    ov_kw = spec.host_dir / "package.accept_keywords" / "00-overlays"
+    if not (old := _read_lines(ov_kw)) or len(kept := [ln for ln in old if not match_fn(ln)]) == len(old):
         return
-    old_lines = ov_kw_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    new_lines = [l for l in old_lines if not match_fn(l)]
-    if len(new_lines) == len(old_lines):
-        return
-    has_active = any(l.strip() and not l.strip().startswith("#") for l in new_lines)
-    if not has_active:
-        ov_kw_path.unlink()
-        ui.ok(f"Cleaned {label} entries and removed empty {ctx.rel_display(ov_kw_path)}")
-    else:
-        ov_kw_path.write_text("\n".join(new_lines).rstrip("\n") + "\n", encoding="utf-8")
-        ui.ok(f"Cleaned {label} keyword entries from {ctx.rel_display(ov_kw_path)}")
-
+    cleaned = [ln for i, ln in enumerate(kept) if not (ln.strip().startswith(("# Single-package keyword for ", "# Allow packages from ")) and (not (nxt := next((x.strip() for x in kept[i + 1 :] if x.strip()), "")) or nxt.startswith("#")))]
+    cleaned = [ln for i, ln in enumerate(cleaned) if ln.strip() or (i > 0 and cleaned[i - 1].strip())]
+    (ov_kw.unlink(), ui.ok(f"Cleaned {label} entries and removed empty {ctx.rel_display(ov_kw)}")) if not any(ln.strip() and not ln.strip().startswith("#") for ln in cleaned) else (_write_lines(ov_kw, cleaned), ui.ok(f"Cleaned {label} keyword entries from {ctx.rel_display(ov_kw)}"))
+def unlock_overlay_keyword(ctx: Context, spec: HostSpec, host_arch: str, atom: str, overlay: str) -> None:
+    if not config.REPO_NAME_RE.match(overlay):
+        ui.die(f"invalid overlay name '{overlay}'")
+    ov_kw = spec.host_dir / "package.accept_keywords" / "00-overlays"
+    if not any(ln.startswith(f"*/*::{overlay}") for ln in config.read_entries(ov_kw)) and _append_unique_lines(ov_kw, [f"{atom}::{overlay} ~{host_arch}"], section_comment=f"# Single-package keyword for {overlay} overlay"):
+        ui.ok(f"Unlocked keyword '{atom}::{overlay} ~{host_arch}' -> {ctx.rel_display(ov_kw)}")
+    if overlay not in declared_overlays(spec):
+        ui.warn(f"Overlay '{overlay}' is not declared in repos.conf yet — run '{ctx.prog} --host {spec.host} mix overlay add {overlay} [git-uri]'")
+    ui.info("Tip: if extra ~arch dependencies are needed, 'weave' will write them to zz-autounmask -> run 'gather portage'")
 
 def add_package(ctx: Context, spec: HostSpec, host_arch: str, raw_target: str) -> None:
-    overlay: str | None = None
-    atom = raw_target.strip()
-    if "::" in atom:
-        atom, overlay = atom.split("::", 1)
+    atom, _, overlay = raw_target.strip().partition("::")
     if atom.startswith("-") or not config.ATOM_RE.match(atom):
         ui.die(f"invalid package atom '{raw_target}' (expected 'cat/pkg' or 'cat/pkg::overlay')")
-
-    pkgs_path = spec.prof_dir / "packages"
-    header, atoms = read_packages_file(pkgs_path)
-    inherited = inherited_mixin_packages(spec)
-
-    restored = False
-    if f"-{atom}" in atoms:
-        atoms = [a for a in atoms if a != f"-{atom}"]
-        restored = True
-
-    if restored and atom in inherited:
-        write_packages_file(pkgs_path, header, atoms, spec.host)
-        ui.ok(f"Restored inherited package '{atom}' (removed exclusion '-{atom}' from {ctx.rel_display(pkgs_path)})")
-    elif atom in atoms:
-        ui.ok(f"Package '{atom}' is already in {ctx.rel_display(pkgs_path)}")
-    elif atom in inherited:
-        ui.ok(f"Package '{atom}' is already inherited from mixin '{inherited[atom]}'")
+    p, inh, (hdr, atoms) = spec.prof_dir / "packages", inherited_mixin_packages(spec), read_packages_file(spec.prof_dir / "packages")
+    restored, atoms = (f"-{atom}" in atoms), [a for a in atoms if a != f"-{atom}"]
+    if (restored and atom in inh) or (atom not in atoms and atom not in inh):
+        write_packages_file(p, hdr, atoms if (restored and atom in inh) else [*atoms, atom], spec.host)
+        ui.ok(f"Restored inherited package '{atom}' (removed exclusion '-{atom}' from {ctx.rel_display(p)})" if (restored and atom in inh) else f"Added package '{atom}' -> {ctx.rel_display(p)}")
     else:
-        atoms.append(atom)
-        write_packages_file(pkgs_path, header, atoms, spec.host)
-        ui.ok(f"Added package '{atom}' -> {ctx.rel_display(pkgs_path)}")
-
+        ui.ok(f"Package '{atom}' is already {'in ' + ctx.rel_display(p) if atom in atoms else 'inherited from mixin ' + repr(inh[atom])}")
     if overlay and overlay != "gentoo":
-        if not config.REPO_NAME_RE.match(overlay):
-            ui.die(f"invalid overlay name '{overlay}'")
-        ov_kw_path = spec.host_dir / "package.accept_keywords" / "00-overlays"
-        existing = ov_kw_path.read_text(encoding="utf-8", errors="replace") if ov_kw_path.is_file() else ""
-        wildcard_present = any(
-            line.strip().startswith(f"*/*::{overlay}")
-            for line in existing.splitlines()
-            if not line.strip().startswith("#")
-        )
-        if not wildcard_present:
-            added_n = _append_unique_lines(
-                ov_kw_path,
-                [f"{atom}::{overlay} ~{host_arch}"],
-                section_comment=f"# Single-package keyword for {overlay} overlay",
-            )
-            if added_n:
-                ui.ok(f"Unlocked keyword '{atom}::{overlay} ~{host_arch}' -> {ctx.rel_display(ov_kw_path)}")
-        if overlay not in declared_overlays(spec):
-            ui.warn(f"Overlay '{overlay}' is not declared in repos.conf yet — run '{ctx.prog} --host {spec.host} mix overlay add {overlay} [git-uri]'")
-        ui.info("Tip: if extra ~arch dependencies are needed, 'weave' will write them to zz-autounmask -> run 'gather portage'")
-
-
+        unlock_overlay_keyword(ctx, spec, host_arch, atom, overlay)
 def rm_package(ctx: Context, spec: HostSpec, raw_target: str) -> None:
-    atom = raw_target.split("::", 1)[0].strip().lstrip("-")
-    if not config.ATOM_RE.match(atom):
+    if not config.ATOM_RE.match(atom := raw_target.split("::", 1)[0].strip().lstrip("-")):
         ui.die(f"invalid package atom '{raw_target}' (expected 'cat/pkg')")
-
-    pkgs_path = spec.prof_dir / "packages"
-    header, atoms = read_packages_file(pkgs_path)
-    inherited = inherited_mixin_packages(spec)
-
-    changed = False
-    if atom in atoms:
-        atoms = [a for a in atoms if a != atom]
-        changed = True
-        ui.ok(f"Removed host package '{atom}' from {ctx.rel_display(pkgs_path)}")
-
-    if atom in inherited:
-        excl = f"-{atom}"
-        if excl in atoms:
-            ui.ok(f"Inherited package '{atom}' (from mixin '{inherited[atom]}') is already excluded")
-        else:
-            atoms.append(excl)
-            changed = True
-            ui.ok(f"Excluded inherited package '{excl}' (from mixin '{inherited[atom]}') -> {ctx.rel_display(pkgs_path)}")
-    elif not changed:
-        ui.warn(f"Package '{atom}' is not in host packages or any active mixin on {spec.host}")
-
+    p, inh, (hdr, atoms) = spec.prof_dir / "packages", inherited_mixin_packages(spec), read_packages_file(spec.prof_dir / "packages")
+    changed, atoms = (atom in atoms), [a for a in atoms if a != atom]
     if changed:
-        write_packages_file(pkgs_path, header, atoms, spec.host)
+        ui.ok(f"Removed host package '{atom}' from {ctx.rel_display(p)}")
+    if atom in inh and f"-{atom}" not in atoms:
+        atoms, changed = [*atoms, f"-{atom}"], True
+        ui.ok(f"Excluded inherited package '-{atom}' (from mixin '{inh[atom]}') -> {ctx.rel_display(p)}")
+    elif atom in inh or not changed:
+        ui.ok(f"Inherited package '{atom}' (from mixin '{inh[atom]}') is already excluded") if atom in inh else ui.warn(f"Package '{atom}' is not in host packages or any active mixin on {spec.host}")
+    if changed:
+        write_packages_file(p, hdr, atoms, spec.host)
+    prune_overlay_keywords(ctx, spec, lambda l: not l.strip().startswith("#") and l.strip().startswith(f"{atom}::"), f"'{atom}::*'")
 
-    _prune_overlay_keywords(
-        ctx,
-        spec,
-        lambda l: not l.strip().startswith("#") and l.strip().startswith(f"{atom}::"),
-        f"'{atom}::*'",
-    )
-
-
-def pick_from_mixin(
-    ctx: Context,
-    spec: HostSpec,
-    mixin_name: str,
-    queries: list[str],
-    *,
-    with_overlays: bool = False,
-) -> list[str]:
-    available = mixin_lib.discover_mixins(ctx)
-    info = available.get(mixin_name)
-    if info is None:
-        ui.die(f"unknown mixin '{mixin_name}' (run '{ctx.prog} mixins' to list available)")
-
-    dirs = collect_mixin_chain_dirs(ctx, info.path)
-    mixin_atoms = collect_mixin_details(ctx, info)["packages"]
-    if not mixin_atoms:
+def pick_from_mixin(ctx: Context, spec: HostSpec, mixin_name: str, queries: list[str], *, with_overlays: bool = False) -> list[str]:
+    info = _require_mixin(ctx, mixin_name)
+    dirs, m_atoms, picked = collect_mixin_chain_dirs(ctx, info.path), mixin_packages(ctx, info), []
+    if not m_atoms:
         ui.die(f"mixin '{mixin_name}' declares no packages")
-
-    picked_atoms: list[str] = []
     for q in queries:
-        if q in mixin_atoms:
-            picked_atoms.append(q)
-            continue
-        suffix_hits = [a for a in mixin_atoms if a.split("/", 1)[-1] == q]
-        if len(suffix_hits) == 1:
-            picked_atoms.append(suffix_hits[0])
-        elif len(suffix_hits) > 1:
-            ui.die(f"ambiguous package name '{q}' in mixin '{mixin_name}': {', '.join(suffix_hits)}")
-        else:
-            ui.die(f"package '{q}' not found in mixin '{mixin_name}' (available: {', '.join(mixin_atoms)})")
-
-    pkgs_path = spec.prof_dir / "packages"
-    header, atoms = read_packages_file(pkgs_path)
-    for atom in picked_atoms:
-        atoms = [a for a in atoms if a != f"-{atom}"]
-        if atom not in atoms:
-            atoms.append(atom)
-    write_packages_file(pkgs_path, header, atoms, spec.host)
-    ui.ok(f"Picked {len(picked_atoms)} package(s) from '{mixin_name}': {', '.join(picked_atoms)}")
-
-    for fname in ("package.use", "package.accept_keywords"):
-        matched_rules: list[str] = []
-        for d in dirs:
-            for line in system.read_entries(d / fname):
-                tok = line.split()[0]
-                base_tok = re.sub(r"^[<>=~]+", "", tok).split(":", 1)[0]
-                if any(base_tok == atom or re.match(rf"^{re.escape(atom)}-\d", base_tok) for atom in picked_atoms):
-                    matched_rules.append(line)
-        if matched_rules:
-            dst = spec.prof_dir / fname
-            if dst.is_dir():
-                dst = dst / f"90-picked-{mixin_name}"
-            n = _append_unique_lines(dst, matched_rules, section_comment=f"# Picked from mixin '{mixin_name}'")
-            if n:
-                ui.ok(f"Copied {n} {fname} rule(s) -> {ctx.rel_display(dst)}")
-
+        if len(hits := [q] if q in m_atoms else [a for a in m_atoms if a.split("/", 1)[-1] == q]) != 1:
+            ui.die(f"{'ambiguous' if hits else 'not found'} package '{q}' in mixin '{mixin_name}' ({', '.join(hits or m_atoms)})")
+        picked.append(hits[0])
+    hdr, atoms = read_packages_file(p := spec.prof_dir / "packages")
+    write_packages_file(p, hdr, [a for a in atoms if a not in {f"-{x}" for x in picked}] + picked, spec.host)
+    ui.ok(f"Picked {len(picked)} package(s) from '{mixin_name}': {', '.join(picked)}")
+    for fn in ("package.use", "package.accept_keywords"):
+        if matched := [ln for d in dirs for ln in config.read_entries(d / fn) if any((bt := re.sub(r"^[<>=~]+", "", ln.split()[0]).split(":", 1)[0]) == a or re.match(rf"^{re.escape(a)}-\d", bt) for a in picked)]:
+            dst = (spec.prof_dir / fn / f"90-picked-{mixin_name}") if (spec.prof_dir / fn).is_dir() else (spec.prof_dir / fn)
+            if n := _append_unique_lines(dst, matched, section_comment=f"# Picked from mixin '{mixin_name}'"):
+                ui.ok(f"Copied {n} {fn} rule(s) -> {ctx.rel_display(dst)}")
     return ensure_overlays(ctx, spec, info.overlays, auto_add=with_overlays, source_label=f"Mixin '{mixin_name}'")
 
-
-def add_overlay(
-    ctx: Context,
-    spec: HostSpec,
-    name: str,
-    *,
-    uri: str | None = None,
-    sync_type: str = "git",
-    all_keywords: bool = False,
-) -> None:
+def add_overlay(ctx: Context, spec: HostSpec, name: str, *, uri: str | None = None, sync_type: str = "git", all_keywords: bool = False) -> None:
     if name in ctx.reserved_repos or not config.REPO_NAME_RE.match(name):
         ui.die(f"invalid overlay name '{name}'")
-
-    sync_uri = uri
-    if not sync_uri:
-        found = lookup_gentoo_overlay(name)
-        if not found:
+    if not uri:
+        if not (found := lookup_gentoo_overlay(name)):
             ui.die(f"overlay '{name}' not found in Gentoo registry — pass its Git URL explicitly: {ctx.prog} mix overlay add {name} <git-uri>")
-        sync_type, sync_uri = found
-        ui.ok(f"Resolved overlay '{name}' from Gentoo registry ({sync_type}: {sync_uri})")
-
-    conf_path = spec.host_dir / "repos.conf" / f"{name}.conf"
-    conf_path.parent.mkdir(parents=True, exist_ok=True)
-    conf_path.write_text(
-        system.render_template("host/overlay-repo.conf.tmpl", name=name, sync_type=sync_type, sync_uri=sync_uri),
-        encoding="utf-8",
-    )
-    ui.ok(f"Declared overlay '{name}' -> {ctx.rel_display(conf_path)}")
-
-    if all_keywords:
-        host_arch = detect_host_arch(ctx, spec)
-        ov_kw_path = spec.host_dir / "package.accept_keywords" / "00-overlays"
-        n = _append_unique_lines(
-            ov_kw_path,
-            [f"*/*::{name} ~{host_arch}"],
-            section_comment=f"# Allow packages from {name} overlay",
-        )
-        if n:
-            ui.ok(f"Unlocked all keywords '*/*::{name} ~{host_arch}' -> {ctx.rel_display(ov_kw_path)}")
-
-
+        sync_type, uri = found
+        ui.ok(f"Resolved overlay '{name}' from Gentoo registry ({sync_type}: {uri})")
+    ui.ok(f"Declared overlay '{name}' -> {ctx.rel_display(_write_overlay_conf(spec, name, sync_type, uri))}")
+    if all_keywords and _append_unique_lines(ov_kw := spec.host_dir / "package.accept_keywords" / "00-overlays", [f"*/*::{name} ~{(arch := detect_host_arch(ctx, spec))}"], section_comment=f"# Allow packages from {name} overlay"):
+        ui.ok(f"Unlocked all keywords '*/*::{name} ~{arch}' -> {ctx.rel_display(ov_kw)}")
 def rm_overlay(ctx: Context, spec: HostSpec, name: str) -> None:
-    if name in ctx.reserved_repos:
-        ui.die(f"cannot remove built-in repository '{name}'")
+    if name in ctx.reserved_repos or not config.REPO_NAME_RE.match(name):
+        ui.die(f"invalid or built-in overlay name '{name}'")
+    conf, pat = spec.host_dir / "repos.conf" / f"{name}.conf", re.compile(rf"::{re.escape(name)}(?:\s|$)")
+    (conf.unlink(), ui.ok(f"Removed {ctx.rel_display(conf)}")) if conf.is_file() else ui.warn(f"No host overlay config found at {ctx.rel_display(conf)}")
+    prune_overlay_keywords(ctx, spec, lambda l: bool(pat.search(l)) and not l.strip().startswith("#"), f"'::{name}'")
 
-    conf_path = spec.host_dir / "repos.conf" / f"{name}.conf"
-    if conf_path.is_file():
-        conf_path.unlink()
-        ui.ok(f"Removed {ctx.rel_display(conf_path)}")
-    else:
-        ui.warn(f"No host overlay config found at {ctx.rel_display(conf_path)}")
-
-    ov_pat = re.compile(rf"::{re.escape(name)}(?:\s|$)")
-    _prune_overlay_keywords(
-        ctx,
-        spec,
-        lambda l: bool(ov_pat.search(l)) and not l.strip().startswith("#"),
-        f"'::{name}'",
-    )
-
-
-def set_use_flags(
-    ctx: Context,
-    spec: HostSpec,
-    atom: str,
-    flags: list[str],
-    *,
-    remove: bool = False,
-    replace: bool = False,
-) -> None:
-    atom = atom.strip()
-    if atom.startswith("*/*") or atom.startswith("-") or not config.ATOM_RE.match(atom):
+def set_use_flags(ctx: Context, spec: HostSpec, atom: str, flags: list[str], *, remove: bool = False, replace: bool = False) -> None:
+    if (atom := atom.strip()).startswith(("*/*", "-")) or not config.ATOM_RE.match(atom):
         ui.die(f"invalid package atom '{atom}' (Portage profile package.use expects 'cat/pkg', no '*/*' wildcards)")
-
-    dst = spec.prof_dir / "package.use"
-    if dst.is_dir():
-        dst = dst / "90-host-mix"
-    lines = dst.read_text(encoding="utf-8", errors="replace").splitlines() if dst.is_file() else []
-
+    use_root, is_m = spec.prof_dir / "package.use", lambda ln: bool((s := ln.strip()) and not s.startswith("#") and s.split()[0] == atom)
+    is_dir, dst = use_root.is_dir(), (use_root / "90-host-mix") if use_root.is_dir() else use_root
+    all_files = sorted(p for p in use_root.rglob("*") if p.is_file()) if is_dir else ([dst] if dst.is_file() else [])
     if remove:
-        new_lines = [l for l in lines if not (l.strip() and not l.strip().startswith("#") and l.strip().split()[0] == atom)]
-        if len(new_lines) == len(lines):
-            ui.warn(f"No package.use entry found for '{atom}' in {ctx.rel_display(dst)}")
-            return
-        dst.write_text(("\n".join(new_lines).rstrip("\n") + "\n") if new_lines else "", encoding="utf-8")
-        ui.ok(f"Removed package.use entry for '{atom}' from {ctx.rel_display(dst)}")
-        return
-
+        return ui.ok(f"Removed package.use entry for '{atom}' from {ctx.rel_display(use_root)}") if any(_filter_file(f, is_m) for f in all_files) else ui.warn(f"No package.use entry found for '{atom}' in {ctx.rel_display(dst)}")
     if not flags:
         ui.die("specify at least one USE flag (e.g. 'vaapi -dvd'), or pass --rm to delete")
-    for fl in flags:
-        if ":" in fl or not config.USE_FLAG_RE.match(fl):
-            ui.die(f"invalid USE flag '{fl}' (profile package.use forbids USE_EXPAND ':' syntax; set in make.defaults)")
-
-    def _merge_flags(existing: list[str], incoming: list[str]) -> list[str]:
-        by_base: dict[str, str] = {}
-        for f in [*([] if replace else existing), *incoming]:
-            by_base[f.lstrip("-")] = f
-        return [by_base[k] for k in sorted(by_base)]
-
-    updated = False
-    out_lines: list[str] = []
-    for raw in lines:
-        s = raw.strip()
-        if s and not s.startswith("#") and s.split()[0] == atom:
-            merged = _merge_flags(s.split()[1:], flags)
-            out_lines.append(f"{atom} {' '.join(merged)}")
-            updated = True
-        else:
-            out_lines.append(raw)
-    if not updated:
-        if not out_lines:
-            out_lines.append(f"# Host-specific USE flags for {spec.host}")
-        merged = _merge_flags([], flags)
-        out_lines.append(f"{atom} {' '.join(merged)}")
-
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text("\n".join(out_lines).rstrip("\n") + "\n", encoding="utf-8")
-    final_line = next(l for l in reversed(out_lines) if l.startswith(f"{atom} "))
-    ui.ok(f"Set USE flags: {final_line} -> {ctx.rel_display(dst)}")
-
-
-def _normalize_unit(name: str) -> str:
-    u = name.strip().lstrip("-")
-    if not u or any(ch.isspace() for ch in u):
-        ui.die(f"invalid systemd unit name '{name}'")
-    return u if "." in u else f"{u}.service"
-
+    if (bad := next((fl for fl in flags if ":" in fl or not config.USE_FLAG_RE.match(fl)), None)) is not None:
+        ui.die(f"invalid USE flag '{bad}' (profile package.use forbids USE_EXPAND ':' syntax; set in make.defaults)")
+    new_line = f"{atom} {' '.join(merge_use_flags(system.read_use_rules(use_root).get(atom, []), flags, replace=replace))}"
+    [_filter_file(f, is_m) for f in all_files if is_dir and f != dst]
+    out, ins = [], False
+    for raw in _read_lines(dst):
+        out, ins = ([*out, new_line], True) if (is_m(raw) and not ins) else (out if is_m(raw) else [*out, raw], ins)
+    _write_lines(dst, out if ins else [*(out or [f"# Host-specific USE flags for {spec.host}"]), new_line])
+    ui.ok(f"Set USE flags: {new_line} -> {ctx.rel_display(dst)}")
 
 def set_service(ctx: Context, spec: HostSpec, svc_action: str, units: list[str], *, user: bool = False) -> None:
-    fname = "user-services" if user else "services"
-    path = spec.host_dir / fname
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.is_file() else []
-    if not lines:
-        lines = [f"# Host-specific {'user ' if user else ''}systemd services for {spec.host} (prefix with '-' to disable)"]
-
+    fname, path = ("user-services" if user else "services"), spec.host_dir / ("user-services" if user else "services")
+    lines = _read_lines(path) or [f"# Host-specific {'user ' if user else ''}systemd services for {spec.host} (prefix with '-' to disable)"]
     for raw_u in units:
-        unit = _normalize_unit(raw_u)
-        lines = [
-            l for l in lines
-            if not (l.strip() and not l.strip().startswith("#") and l.strip().lstrip("-") == unit)
-        ]
-        if svc_action == "enable":
-            lines.append(unit)
-            ui.ok(f"Declared {fname}: enable {unit} -> {ctx.rel_display(path)}")
-        elif svc_action == "disable":
-            lines.append(f"-{unit}")
-            ui.ok(f"Declared {fname}: disable -{unit} -> {ctx.rel_display(path)}")
-        elif svc_action == "rm":
-            ui.ok(f"Removed {unit} override from {ctx.rel_display(path)}")
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
-
-
+        unit, _ = system.normalize_service_unit(raw_u.strip().lstrip("-"))
+        lines = [ln for ln in lines if not ((s := ln.strip()) and not s.startswith("#") and system.normalize_service_unit(s)[0] == unit)]
+        if svc_action in ("enable", "disable"):
+            lines.append(f"-{unit}" if svc_action == "disable" else unit)
+        ui.ok(f"{'Removed ' + unit + ' override from' if svc_action == 'rm' else f'Declared {fname}: {svc_action} ' + ('-' if svc_action == 'disable' else '') + unit + ' ->'} {ctx.rel_display(path)}")
+    _write_lines(path, lines)
 def sync_overlays(overlay_names: list[str]) -> None:
     for ov in dict.fromkeys(overlay_names):
         ui.heading(f"Syncing newly declared overlay '{ov}'")
-        if shutil.which("emaint"):
-            system.run(["emaint", "sync", "-r", ov], sudo=True)
-        else:
-            system.run(["emerge", "--sync", ov], sudo=True)
+        system.run(["emaint", "sync", "-r", ov] if shutil.which("emaint") else ["emerge", "--sync", ov], sudo=True)

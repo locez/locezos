@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, draft as draft_lib, mix, mix_ops, mix_tui_modals, mixins, portage, system
+from locezos import cli, draft as draft_lib, mix, mix_ops, mix_tui, mixins, portage, system
 
 from helpers import make_host_ctx
 
@@ -219,16 +219,16 @@ class TestMixAndStudio(unittest.TestCase):
                 draft2.commit(ctx, spec)
             self.assertFalse((spec.host_dir / "host.toml").exists())
 
-            self.assertEqual(mix_tui_modals.clip("你好世界", 5), "你好…")
-            self.assertEqual(mix_tui_modals.clip("abc", 10), "abc")
+            self.assertEqual(mix_tui.clip("你好世界", 5), "你好…")
+            self.assertEqual(mix_tui.clip("abc", 10), "abc")
 
             # Smart 3-state USE picker cycle always flips away from ebuild default on first Space
-            self.assertEqual(mix_tui_modals.cycle_use_override(None, default_on=True), False)
-            self.assertEqual(mix_tui_modals.cycle_use_override(False, default_on=True), True)
-            self.assertEqual(mix_tui_modals.cycle_use_override(True, default_on=True), None)
-            self.assertEqual(mix_tui_modals.cycle_use_override(None, default_on=False), True)
-            self.assertEqual(mix_tui_modals.cycle_use_override(True, default_on=False), False)
-            self.assertEqual(mix_tui_modals.cycle_use_override(False, default_on=False), None)
+            self.assertEqual(mix_tui.cycle_use_override(None, default_on=True), False)
+            self.assertEqual(mix_tui.cycle_use_override(False, default_on=True), True)
+            self.assertEqual(mix_tui.cycle_use_override(True, default_on=True), None)
+            self.assertEqual(mix_tui.cycle_use_override(None, default_on=False), True)
+            self.assertEqual(mix_tui.cycle_use_override(True, default_on=False), False)
+            self.assertEqual(mix_tui.cycle_use_override(False, default_on=False), None)
 
             # metadata.xml parser preserves inline <pkg> text cleanly
             meta = Path(tmp) / "metadata.xml"

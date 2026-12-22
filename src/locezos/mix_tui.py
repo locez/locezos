@@ -1,799 +1,410 @@
-"""Zero-dependency full-screen curses TUI (`locezos mix ui`) with transactional draft & save/discard."""
+"""Zero-dependency full-screen curses Mix Studio TUI (`locezos mix ui`) with transactional draft & modals."""
 
 from __future__ import annotations
 
+import contextlib
 import curses
+import importlib
 import locale
 import os
 import re
+import unicodedata
 
-from . import layers, mix_ops, mix_tui_modals as modals, mixins as mixin_lib, packages, portage, system, ui
+from . import mix_ops, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 from .draft import HostDraft
 
 TABS = ("Mixins", "Packages", "USE Flags", "Services", "Network", "Overlays")
+_CTRL_TRANS, _EAW = str.maketrans("\n\r\t", "   "), unicodedata.east_asian_width
+_WIDE_RE = re.compile(r"[^\x00-\u10ff\u2000-\u2319\u2500-\u25fc\u2710-\u2727\u2729-\u274b]")
+_ENTER, _BS = ("\n", "\r", curses.KEY_ENTER), ("\x7f", "\b", curses.KEY_BACKSPACE)
+_SEC_MAP = {"find": 1, "search": 1, "packages": 1, "pkgs": 1, "use": 2, "services": 3, "service": 3, "network": 4, "net": 4, "ports": 4, "firewall": 4, "overlays": 5, "overlay": 5}
+_FOOTERS = (
+    " ↑↓ Move · Space Toggle · Enter Open pkgs · ←→/Tab Tabs · / Filter · s Save · q Quit",
+    " ↑↓ Move · a Add/Search pkg · Enter Edit USE · Space Keep/Remove · ←→/Tab Tabs · s Save · q Quit",
+    " ↑↓ Move · a Add rule · Enter Edit flags · Space/d Delete/Undo · ←→/Tab Tabs · s Save · q Quit",
+    " ↑↓ Move · Space Toggle · u System/User · x Force-disable · d Clear · ←→/Tab Tabs · s Save · q Quit",
+    " ↑↓ Move · Enter Edit · Space Toggle forward · d Reset default · ←→/Tab Tabs · s Save · q Quit",
+    " ↑↓ Move · Space Toggle overlay · a Custom Git URL · ←→/Tab Tabs · / Filter · s Save · q Quit",
+)
 
-
+def char_width(ch: str) -> int:
+    return 1 if ch.isascii() else (2 if _EAW(ch) in ("W", "F") else 1)
+def _fit(text: str, max_cols: int) -> tuple[str, int]:
+    if max_cols <= 0:
+        return "", 0
+    text = text.translate(_CTRL_TRANS) if ("\n" in text or "\r" in text or "\t" in text) else text
+    if text.isascii() or not _WIDE_RE.search(text):
+        return (text, len(text)) if len(text) <= max_cols else ((f"{text[:max_cols - 1]}…", max_cols) if max_cols >= 2 else (text[:1], 1))
+    out, w, eaw = [], 0, _EAW
+    for ch in text:
+        if w + (cw := 2 if eaw(ch) in ("W", "F") else 1) > max_cols:
+            while max_cols >= 2 and out and w + 1 > max_cols:
+                w -= 2 if eaw(out.pop()) in ("W", "F") else 1
+            return ("".join(out) + "…", w + 1) if (max_cols >= 2 and out) else ("".join(out), w)
+        out.append(ch)
+        w += cw
+    return "".join(out), w
+def clip(text: str, max_cols: int) -> str:
+    return _fit(text, max_cols)[0]
+def pad(text: str, cols: int) -> str:
+    s, w = _fit(text, cols)
+    return s + (" " * (cols - w)) if cols > w else s
+def safe_add(win, y: int, x: int, text: str, attr: int = 0, *, fitted: bool = False, max_yx: tuple[int, int] | None = None) -> None:
+    my, mx = max_yx or win.getmaxyx()
+    if 0 <= y < my and 0 <= x < mx and (avail := mx - x - (1 if y == my - 1 else 0)) > 0:
+        try:
+            win.addstr(y, x, text if (fitted and len(text) <= avail) else clip(text, avail), attr)
+        except curses.error:
+            pass
+def cycle_use_override(cur: bool | None, default_on: bool) -> bool | None:
+    return (False if cur is None else (True if cur is False else None)) if default_on else (True if cur is None else (False if cur is True else None))
+def _modal_box(stdscr, max_w: int, max_h: int):
+    rows, cols = stdscr.getmaxyx()
+    bw, bh = max(24, min(cols - 4, max_w)), max(6, min(rows - 4, max_h))
+    (win := curses.newwin(bh, bw, max(1, (rows - bh) // 2), max(1, (cols - bw) // 2))).keypad(True)
+    return win, bw, bh
+def _modal_frame(win, bw: int, bh: int, title: str, sub: str, foot: str, *, title_cp: int = 1, sub_cp: int = 5, foot_cp: int = 3) -> None:
+    win.erase()
+    win.box()
+    yx = (bh, bw)
+    safe_add(win, 1, 2, title, curses.color_pair(title_cp) | curses.A_BOLD, max_yx=yx)
+    if sub:
+        safe_add(win, 2, 2, sub, curses.color_pair(sub_cp) | (curses.A_BOLD if sub_cp == 5 else 0), max_yx=yx)
+    if bh > 6:
+        safe_add(win, 3 if sub else 2, 1, "─" * (bw - 2), curses.color_pair(1), fitted=True, max_yx=yx)
+    safe_add(win, bh - 2 if bh > 6 or sub else 3, 2, clip(foot, bw - 4), curses.color_pair(foot_cp) | (curses.A_BOLD if foot_cp == 5 and bh > 6 else 0), fitted=True, max_yx=yx)
+def _step_nav(ch: object, cur: int, n: int) -> int | None:
+    hi = max(0, n - 1)
+    return {curses.KEY_UP: max(0, cur - 1), "k": max(0, cur - 1), curses.KEY_DOWN: min(hi, cur + 1), "j": min(hi, cur + 1), curses.KEY_PPAGE: max(0, cur - 10), curses.KEY_NPAGE: min(hi, cur + 10), curses.KEY_HOME: 0, "g": 0, curses.KEY_END: hi, "G": hi}.get(ch)
+def _step_filter(ch: object, flt: str) -> tuple[bool, str]:
+    return (False, flt) if ch in _ENTER else ((False, "") if ch == "\x1b" else ((True, flt[:-1]) if ch in _BS else ((True, flt + ch) if isinstance(ch, str) and ch.isprintable() else (True, flt))))
+def _draw_list(win, top: int, x: int, w: int, h: int, items: list, cur: int, scroll: int, fmt_row, *, max_yx: tuple[int, int] | None = None) -> int:
+    scroll = cur if cur < scroll else (cur - h + 1 if cur >= scroll + h else scroll)
+    sel_attr, yx = curses.color_pair(7) | curses.A_BOLD, max_yx or win.getmaxyx()
+    for i in range(min(h, len(items) - scroll)):
+        text, cpair = fmt_row(items[scroll + i], scroll + i == cur)
+        safe_add(win, top + i, x, pad(text, w), sel_attr if scroll + i == cur else curses.color_pair(cpair), fitted=True, max_yx=yx)
+    return scroll
+def _choice_modal(stdscr, max_w: int, max_h: int, title: str, title_cp: int, body: list[tuple[str, int]], foot: str, key_map: dict[object, str], *, warn: str = "") -> str:
+    win, bw, bh = _modal_box(stdscr, max_w, max_h)
+    while True:
+        _modal_frame(win, bw, bh, title, "", foot, title_cp=title_cp, foot_cp=5)
+        yx, lh = (bh, bw), max(1, bh - 6 - bool(warn))
+        for i, (ln, cp) in enumerate(body[:lh]):
+            safe_add(win, 3 + i, 2, ln, curses.color_pair(cp), max_yx=yx)
+        if len(body) > lh:
+            safe_add(win, 3 + lh - 1, 2, f" … (+{len(body) - lh + 1} more)", curses.color_pair(3), max_yx=yx)
+        if body:
+            warn and safe_add(win, bh - 4, 2, warn, curses.color_pair(3) | curses.A_BOLD, max_yx=yx)
+            safe_add(win, bh - 3, 1, "─" * (bw - 2), curses.color_pair(1), fitted=True, max_yx=yx)
+        win.refresh()
+        if (ch := win.get_wch()) == curses.KEY_RESIZE:
+            win, bw, bh = _modal_box(stdscr, max_w, max_h)
+        elif ch in key_map:
+            return key_map[ch]
+def prompt_text(stdscr, title: str, prompt: str, initial: str = "") -> str | None:
+    win, bw, bh, buf = *_modal_box(stdscr, 68, 6), list(initial)
+    with contextlib.suppress(curses.error):
+        curses.curs_set(1)
+    try:
+        while True:
+            shown = (val := "".join(buf))[-(bw - 6) :] if len(buf) > bw - 6 else val
+            _modal_frame(win, bw, bh, title, prompt, "Enter: confirm · Esc: cancel", sub_cp=6)
+            safe_add(win, 3, 2, f"> {shown}", curses.color_pair(5) | curses.A_BOLD, max_yx=(bh, bw))
+            win.move(3, min(bw - 2, 4 + len(shown)))
+            win.refresh()
+            if (ch := win.get_wch()) == curses.KEY_RESIZE:
+                win, bw, bh = _modal_box(stdscr, 68, 6)
+            elif ch in _ENTER or ch == "\x1b":
+                return None if ch == "\x1b" else val.strip()
+            elif ch in _BS or (isinstance(ch, str) and ch.isprintable()):
+                buf.pop() if (ch in _BS and buf) else (buf.append(ch) if ch not in _BS else None)
+    finally:
+        with contextlib.suppress(curses.error):
+            curses.curs_set(0)
+def search_and_add_package_modal(stdscr, ctx: Context, draft: HostDraft) -> str | None:
+    win, bw, bh = _modal_box(stdscr, 86, 22)
+    query, last_q, sel, scroll, results, last_st, msg = "", "", 0, 0, [], None, "Type ≥2 chars to search Portage (or cat/pkg::overlay directly)"
+    while True:
+        if query != last_q:
+            results, sel, scroll, last_q = (mix_ops.search_packages(ctx, query.split("::", 1)[0], limit=60), 0, 0, query) if len(query) >= 2 else ([], 0, 0, query)
+            msg = f"{len(results)} match(es) — ↑↓ select · Enter add · Tab add ::overlay · Esc close" if len(query) >= 2 else msg
+        _modal_frame(win, bw, bh, "✿ Search & Add Portage Package (live eix)", f"Search: {query}▏", msg)
+        inh = draft.active_inherited_pkgs()
+        scroll = _draw_list(win, 4, 2, bw - 4, max(1, bh - 6), results, sel, scroll, lambda r, s: (f"{'▸' if s else ' '} {'[✓]' if (r[0] in draft.added or (r[0] in inh and r[0] not in draft.excluded)) else '[ ]'} {r[0]:<28} {r[1]}", 2 if (r[0] in draft.added or (r[0] in inh and r[0] not in draft.excluded)) else 6), max_yx=(bh, bw))
+        win.refresh()
+        if (ch := win.get_wch()) == curses.KEY_RESIZE:
+            win, bw, bh = _modal_box(stdscr, 86, 22)
+        elif ch == "\x1b":
+            return last_st
+        elif ch in (curses.KEY_UP, curses.KEY_DOWN):
+            sel = max(0, sel - 1) if ch == curses.KEY_UP else min(max(0, len(results) - 1), sel + 1)
+        elif ch in _ENTER and (tgt := query if ("::" in query and "/" in query) else (results[sel][0] if results and 0 <= sel < len(results) else (query if "/" in query else ""))):
+            ok, info = draft.add_host_package(tgt)
+            last_st, msg = info, f"{'✦' if ok else '✖'} {info}  (add more or Esc to close)"
+        elif ch == "\t" and results and 0 <= sel < len(results) and (ov := prompt_text(stdscr, f"Overlay for {results[sel][0]}", "Overlay name (e.g. guru, locez):")):
+            ok, info = draft.add_host_package(f"{results[sel][0]}::{ov}")
+            last_st, msg = info, f"{'✦' if ok else '✖'} {info}"
+        elif ch in _BS or (isinstance(ch, str) and ch.isprintable()):
+            query = query[:-1] if ch in _BS else query + ch
+def review_save_modal(stdscr, draft: HostDraft, *, missing_overlays: list[str] = ()) -> tuple[str, str | None]:  # type: ignore[assignment]
+    if not (ops := draft.diff_lines()):
+        return "cancel", "Nothing to save — no pending changes."
+    body = [(f" {t} {d}", 2 if t == "+" else (4 if t == "-" else 3)) for t, d in ops]
+    warn = f" ⚠ Missing overlay(s): {', '.join(missing_overlays)}" if missing_overlays else ""
+    km = {**dict.fromkeys((*_ENTER, "s", "S"), "save"), "a": "save_apply", "A": "save_apply", **dict.fromkeys(("\x1b", "c", "C", "q", "Q"), "cancel")}
+    return _choice_modal(stdscr, 82, max(10, len(ops) + 7 + bool(warn)), f"✿ Review {len(ops)} Pending Change(s) for {draft.host}", 1, body, " [Enter/s] Save to repo   [a] Save & Apply now   [Esc] Back ", km, warn=warn), None
+def confirm_quit_modal(stdscr, draft: HostDraft) -> str:
+    return "discard" if not (ops := draft.diff_lines()) else _choice_modal(stdscr, 62, 6, f"You have {len(ops)} unsaved change(s)!", 3, [], " [s] Review & Save   [d] Discard & Quit   [Esc] Cancel", {"s": "save", "S": "save", **dict.fromkeys(("d", "D", "y", "Y"), "discard"), **dict.fromkeys(("\x1b", "c", "C", "n", "N"), "cancel")})
+def pick_use_flags_modal(stdscr, atom: str, current_flags: list[str], available_flags: list[tuple[str, bool, str]] | None = None) -> list[str] | None:
+    manual = lambda fl: None if (v := prompt_text(stdscr, f"USE flags for {atom}", "Space-separated flags (e.g. 'vaapi -dvd'):", initial=" ".join(fl))) is None else v.split()
+    if not (avail := available_flags if available_flags is not None else portage.query_package_use_flags(atom)):
+        return manual(current_flags)
+    ov = {fl.lstrip("-"): not fl.startswith("-") for fl in current_flags if fl}
+    all_rows = sorted([*avail, *((n, False, "(existing host override)") for n in sorted(ov) if n not in {x[0] for x in avail})], key=lambda r: (r[0] not in set(ov), r[0]))
+    win, bw, bh, cur, scroll, flt, filtering = *_modal_box(stdscr, 96, 24), 0, 0, "", False
+    while True:
+        shown = [r for r in all_rows if not (q := flt.lower()) or q in r[0].lower() or q in r[2].lower()]
+        cur = max(0, min(cur, len(shown) - 1)) if shown else 0
+        _modal_frame(win, bw, bh, f"✿ USE Flags · {atom} ({len(shown)}/{len(all_rows)} flags · {len(ov)} override(s))", f"Filter: / {flt}{'▏' if filtering else ''}" if (filtering or flt) else "[+] enable  [-] disable  [·] ebuild default  (/ filter · t manual)", " Type to filter · Enter: done · Esc: clear" if filtering else " Space: toggle [+/-] · d: reset default · /: filter · t: manual · Enter: apply · Esc: cancel", sub_cp=5 if (filtering or flt) else 6)
+        scroll = (safe_add(win, 5, 3, "(No matching USE flags — press Esc to clear filter)", curses.color_pair(3), max_yx=(bh, bw)), scroll)[1] if not shown else _draw_list(win, 4, 2, bw - 4, max(1, bh - 6), shown, cur, scroll, lambda r, s: (f"{'▸' if s else ' '} {'[+]' if ov.get(r[0]) is True else ('[-]' if ov.get(r[0]) is False else '[·]')} {r[0]:<18} {'(+)' if r[1] else '   '} {r[2]}", 2 if ov.get(r[0]) is True else (4 if ov.get(r[0]) is False else (5 if r[1] else 6))), max_yx=(bh, bw))
+        win.refresh()
+        if (ch := win.get_wch()) == curses.KEY_RESIZE:
+            win, bw, bh = _modal_box(stdscr, 96, 24)
+        elif filtering:
+            filtering, flt, cur = *_step_filter(ch, flt), 0
+        elif (nxt := _step_nav(ch, cur, len(shown))) is not None:
+            cur = nxt
+        elif ch == "/":
+            filtering = True
+        elif ch in (" ", "d", "D") and shown:
+            nv = None if ch in ("d", "D") else cycle_use_override(ov.get(shown[cur][0]), shown[cur][1])
+            ov.pop(shown[cur][0], None) if nv is None else ov.__setitem__(shown[cur][0], nv)
+        elif ch in ("t", "T", *_ENTER):
+            out = [k if v else f"-{k}" for k, v in sorted(ov.items())]
+            return manual(out) if ch in ("t", "T") else out
+        elif ch in ("\x1b", "q", "Q"):
+            if not flt:
+                return None
+            flt, cur = "", 0
 class MixStudioApp:
     def __init__(self, ctx: Context, spec: HostSpec, *, start_section: str | None = None) -> None:
-        self.ctx = ctx
-        self.spec = spec
-        self.draft = HostDraft.load(ctx, spec)
-        self.available_mixins = {
-            name: info
-            for name, info in sorted(mixin_lib.discover_mixins(ctx).items())
-            if self.draft.host_arch in info.arches
-        }
-        self.mixin_details = {
-            name: mix_ops.collect_mixin_details(ctx, info)
-            for name, info in self.available_mixins.items()
-        }
-        self.installed_system_units = mix_ops.list_installed_units(user=False)
-        self.installed_user_units = mix_ops.list_installed_units(user=True)
-        self.orig_eff_system_services = set(self.draft.effective_services(user=False))
-        self.orig_eff_user_services = set(self.draft.effective_services(user=True))
-        self.service_user_mode = False
-        self.registry_overlays = mix_ops.load_overlay_registry()
-        self.registry_map = {r[0]: r for r in self.registry_overlays}
-
-        self.tab = 0
-        self.drill_mixin: str | None = None
-        self.saved_mixin_cursor = 0
-        self.saved_mixin_scroll = 0
-        self.open_find_on_start = False
-        self.cursor = 0
-        self.scroll = 0
-        self.filter_text = ""
-        self.filtering = False
+        self.ctx, self.spec, all_m = ctx, spec, mixin_lib.discover_mixins(ctx)
+        self.draft = HostDraft.load(ctx, spec, available=all_m)
+        self.available_mixins = {n: info for n, info in sorted(all_m.items()) if self.draft.host_arch in info.arches}
+        self._det_cache, self._units_cache, self._reg, self._orig_eff_svc = {}, {}, None, {u: set(self.draft.effective_services(user=u)) for u in (False, True)}
+        s = (start_section or "").lower()
+        self.tab, self.open_find_on_start, self.drill_mixin = _SEC_MAP.get(s, 0), s in ("find", "search"), (start_section if (start_section and s not in _SEC_MAP and start_section in self.available_mixins) else None)
+        self.service_user_mode, self.filtering, self.filter_text, self._items_key, self._prev_key = False, False, "", None, None
+        self.saved_mixin_cursor = self.saved_mixin_scroll = self.cursor = self.scroll = self._gen = self._diff_count = 0
+        self._items_cache, self._prev_cache, self._diff_gen = [], [], -1
         self.status_msg = "↑↓ Move · ←→/Tab Switch tabs · Space Toggle · Enter Open/Edit · s Save · q Quit"
-
-        if start_section:
-            s = start_section.lower()
-            if s in ("find", "search"):
-                self.tab = 1
-                self.open_find_on_start = True
-            elif s in ("packages", "pkgs"):
-                self.tab = 1
-            elif s == "use":
-                self.tab = 2
-            elif s in ("services", "service"):
-                self.tab = 3
-            elif s in ("network", "net", "ports", "firewall"):
-                self.tab = 4
-            elif s in ("overlays", "overlay"):
-                self.tab = 5
-            elif start_section in self.available_mixins:
-                self.tab = 0
-                self.drill_mixin = start_section
-
-    def _init_colors(self) -> None:
-        curses.start_color()
-        try:
-            curses.use_default_colors()
-            bg = -1
-        except curses.error:
-            bg = curses.COLOR_BLACK
-        curses.init_pair(1, curses.COLOR_MAGENTA, bg)
-        curses.init_pair(2, curses.COLOR_GREEN, bg)
-        curses.init_pair(3, curses.COLOR_YELLOW, bg)
-        curses.init_pair(4, curses.COLOR_RED, bg)
-        curses.init_pair(5, curses.COLOR_CYAN, bg)
-        curses.init_pair(6, curses.COLOR_WHITE, bg)
-        curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
+    def _details(self, name: str) -> dict[str, list[str]]:
+        if name not in self._det_cache:
+            self._det_cache[name] = mix_ops.collect_mixin_details(self.ctx, self.available_mixins[name])
+        return self._det_cache[name]
+    def _registry(self):
+        if self._reg is None:
+            self._reg = (rows := mix_ops.load_overlay_registry()), {r[0]: r for r in rows}
+        return self._reg
+    def _switch_tab(self, tab_idx: int) -> None:
+        self.tab, self.drill_mixin, self.filter_text, self.cursor, self.scroll = tab_idx % len(TABS), None, "", 0, 0
+    def _edit_use(self, stdscr, atom: str) -> None:
+        if (chosen := pick_use_flags_modal(stdscr, atom, self.draft.use_rules.get(atom, []))) is not None:
+            _, self.status_msg = self.draft.set_use_flags(atom, " ".join(chosen), replace=True)
+            self._gen += 1
+    def _save_or_quit(self, stdscr, *, ask_quit: bool) -> str | None:
+        if ask_quit and (ans := confirm_quit_modal(stdscr, self.draft)) != "save":
+            return "quit" if ans == "discard" else None
+        known = set(self.draft.overlays) | self.draft.common_overlays | self.draft.reserved_repos
+        miss = sorted({ov for m in self.draft.mixins if m in self.available_mixins for ov in self.available_mixins[m].overlays if ov not in known})
+        res, msg = review_save_modal(stdscr, self.draft, missing_overlays=miss)
+        self.status_msg = msg or self.status_msg
+        return res if res in ("save", "save_apply") else None
 
     def _current_items(self) -> list[tuple[str, str, str, int]]:
-        """Return list of (item_id, check_mark, label, color_pair_idx) for current view."""
-        q = self.filter_text.lower()
-        items: list[tuple[str, str, str, int]] = []
-
+        if (key := (self.tab, self.drill_mixin, self.service_user_mode, self.filter_text, self._gen)) == self._items_key:
+            return self._items_cache
+        q, d = self.filter_text.lower(), self.draft
         if self.tab == 0 and self.drill_mixin:
-            m = self.drill_mixin
-            is_active = m in self.draft.mixins
-            for p in self.mixin_details[m]["packages"]:
-                if q and q not in p.lower():
-                    continue
-                if is_active:
-                    if p in self.draft.excluded:
-                        items.append((p, "[✖]", f"{p}  (excluded)", 4))
-                    else:
-                        items.append((p, "[✓]", p, 2))
-                else:
-                    if p in self.draft.added:
-                        items.append((p, "[✓]", f"{p}  (picked)", 2))
-                    else:
-                        items.append((p, "[ ]", p, 6))
-            return items
-
-        if self.tab == 0:
-            ordered = sorted(
-                self.available_mixins.items(),
-                key=lambda kv: (kv[0] not in self.draft.orig_mixins, kv[1].tier, kv[0]),
-            )
-            for name, info in ordered:
-                if q and q not in name.lower() and q not in info.summary.lower():
-                    continue
-                pkgs = self.mixin_details[name]["packages"]
-                if name in self.draft.mixins:
-                    excl_n = sum(1 for p in pkgs if p in self.draft.excluded)
-                    note = f"{len(pkgs)} pkgs, -{excl_n} excl" if excl_n else f"{len(pkgs)} pkgs"
-                    items.append((name, "[✓]", f"{name:<16} {note}", 2))
-                else:
-                    pick_n = sum(1 for p in pkgs if p in self.draft.added)
-                    if pick_n:
-                        items.append((name, "[◐]", f"{name:<16} {pick_n}/{len(pkgs)} picked", 3))
-                    else:
-                        items.append((name, "[ ]", f"{name:<16} {len(pkgs)} pkgs", 6))
-            return items
-
-        if self.tab == 1:
-            all_added = sorted(self.draft.orig_added | self.draft.added)
-            for a in all_added:
-                if q and q not in a.lower():
-                    continue
-                if a in self.draft.added:
-                    extra = ""
-                    if a in self.draft.picked_from:
-                        extra = f"  (picked: {self.draft.picked_from[a]})"
-                    elif a in self.draft.overlay_pkg_kw:
-                        extra = f"  (::{self.draft.overlay_pkg_kw[a]})"
-                    elif a not in self.draft.orig_added:
-                        extra = "  (new)"
-                    items.append((f"+:{a}", "[✓]", f"{a}{extra}", 2))
-                else:
-                    items.append((f"+:{a}", "[✖]", f"{a}  (will remove — Space to keep)", 4))
-            all_excl = sorted(self.draft.orig_excluded | self.draft.excluded)
-            for a in all_excl:
-                if q and q not in a.lower():
-                    continue
-                if a in self.draft.excluded:
-                    items.append((f"-:{a}", "[-]", f"{a}  (excluded from mixin)", 4))
-                else:
-                    items.append((f"-:{a}", "[✓]", f"{a}  (will restore — Space to exclude)", 2))
-            return items
-
-        if self.tab == 2:
-            for atom in sorted(set(self.draft.orig_use) | set(self.draft.use_rules)):
-                flags = self.draft.use_rules.get(atom)
-                flags_str = " ".join(flags) if flags is not None else " ".join(self.draft.orig_use[atom])
-                if q and q not in atom.lower() and q not in flags_str.lower():
-                    continue
-                if flags is None:
-                    items.append((atom, "[✖]", f"{atom:<30} (will delete — Space to restore)", 4))
-                else:
-                    items.append((atom, "[✓]", f"{atom:<30} {flags_str}", 5))
-            return items
-
-        if self.tab == 3:
-            is_user = self.service_user_mode
-            eff = self.draft.effective_services(user=is_user)
-            installed = self.installed_user_units if is_user else self.installed_system_units
-            orig_eff = self.orig_eff_user_services if is_user else self.orig_eff_system_services
-            all_units = sorted(set(eff) | set(installed), key=lambda u: (u not in orig_eff, u))
-            for u in all_units:
-                if q and q not in u.lower():
-                    continue
-                if u in eff:
-                    dis, origin = eff[u]
-                    tag = f" ({origin})"
-                    if dis:
-                        items.append((u, "[✖]", f"{u:<34} disabled{tag}", 4))
-                    else:
-                        items.append((u, "[✓]", f"{u:<34} enabled{tag}", 2))
-                else:
-                    items.append((u, "[ ]", u, 6))
-            return items
-
-        if self.tab == 4:
-            net_rows = [
-                ("ssh_port", "[✦]" if self.draft.ssh_port != 22 else "[·]", f"{'SSH Port':<18} {self.draft.ssh_port}", 2 if self.draft.ssh_port != 22 else 6),
-                ("open_tcp", "[✦]" if self.draft.open_tcp else "[·]", f"{'Open TCP Ports':<18} {', '.join(self.draft.open_tcp) or '(SSH only)'}", 2 if self.draft.open_tcp else 6),
-                ("open_udp", "[✦]" if self.draft.open_udp else "[·]", f"{'Open UDP Ports':<18} {', '.join(self.draft.open_udp) or '(mixins only)'}", 2 if self.draft.open_udp else 6),
-                ("forward_policy", "[✦]" if self.draft.fwd_policy != "drop" else "[·]", f"{'Forward Policy':<18} {self.draft.fwd_policy}", 3 if self.draft.fwd_policy == "accept" else 6),
-            ]
-            return [r for r in net_rows if not q or q in r[0] or q in r[2].lower()]
-
-        # Tab 5: Overlays
-        pinned = sorted(set(self.draft.orig_overlays) | self.draft.common_overlays)
-        seen_ov: set[str] = set()
-        for ov in pinned:
-            seen_ov.add(ov)
-            if q and q not in ov.lower():
-                continue
-            if ov in self.draft.overlays:
-                items.append((ov, "[✓]", f"{ov:<20} (host)", 2))
-            elif ov in self.draft.common_overlays:
-                items.append((ov, "[✦]", f"{ov:<20} (shared)", 5))
-            else:
-                items.append((ov, "[ ]", f"{ov:<20} (removed)", 4))
-        for ov in sorted(self.draft.overlays):
-            if ov in seen_ov:
-                continue
-            seen_ov.add(ov)
-            if q and q not in ov.lower():
-                continue
-            items.append((ov, "[✓]", f"{ov:<20} (host · new)", 2))
-        for name, desc, _st, _su in self.registry_overlays:
-            if name in seen_ov:
-                continue
-            if q and q not in name.lower() and q not in desc.lower():
-                continue
-            if name in self.draft.overlays:
-                items.append((name, "[✓]", f"{name:<20} {desc}", 2))
-            else:
-                items.append((name, "[ ]", f"{name:<20} {desc}", 6))
+            act = self.drill_mixin in d.mixins
+            items = [((p, "[✖]", f"{p}  (excluded)", 4) if p in d.excluded else (p, "[✓]", p, 2)) if act else ((p, "[✓]", f"{p}  (picked)", 2) if p in d.added else (p, "[ ]", p, 6)) for p in d.mixin_pkgs.get(self.drill_mixin, ()) if not q or q in p.lower()]
+        elif self.tab == 0:
+            items = [((n, "[✓]", f"{n:<16} {len(pkgs)} pkgs{f', -{ex} excl' if (ex := sum(1 for p in pkgs if p in d.excluded)) else ''}", 2) if n in d.mixins else ((n, "[◐]", f"{n:<16} {pk}/{len(pkgs)} picked", 3) if (pk := sum(1 for p in pkgs if p in d.added)) else (n, "[ ]", f"{n:<16} {len(pkgs)} pkgs", 6))) for n, info in sorted(self.available_mixins.items(), key=lambda kv: (kv[0] not in d.orig_mixins, kv[1].tier, kv[0])) if (not q or q in n.lower() or q in info.summary.lower()) and (pkgs := d.mixin_pkgs.get(n, ())) is not None]
+        elif self.tab == 1:
+            items = [*((f"+:{a}", "[✓]", f"{a}{f'  (picked: {d.picked_from[a]})' if a in d.picked_from else (f'  (::{d.overlay_pkg_kw[a]})' if a in d.overlay_pkg_kw else ('  (new)' if a not in d.orig_added else ''))}", 2) if a in d.added else (f"+:{a}", "[✖]", f"{a}  (will remove — Space to keep)", 4) for a in sorted(d.orig_added | d.added) if not q or q in a.lower()), *((f"-:{a}", "[-]", f"{a}  (excluded from mixin)", 4) if a in d.excluded else (f"-:{a}", "[✓]", f"{a}  (will restore — Space to exclude)", 2) for a in sorted(d.orig_excluded | d.excluded) if not q or q in a.lower())]
+        elif self.tab == 2:
+            items = [(a, "[✖]", f"{a:<30} (will delete — Space to restore)", 4) if (fl := d.use_rules.get(a)) is None else (a, "[✓]", f"{a:<30} {' '.join(fl)}", 5) for a in sorted(set(d.orig_use) | set(d.use_rules)) if not q or q in a.lower() or q in " ".join(d.use_rules.get(a, d.orig_use.get(a, ()))).lower()]
+        elif self.tab == 3:
+            eff, units = d.effective_services(user=(um := self.service_user_mode)), self._units_cache.setdefault(self.service_user_mode, system.list_systemd_units(user=self.service_user_mode))
+            items = [(u, "[✖]" if eff[u][0] else "[✓]", f"{u:<34} {'disabled' if eff[u][0] else 'enabled'} ({eff[u][1]})", 4 if eff[u][0] else 2) if u in eff else (u, "[ ]", u, 6) for u in sorted(set(eff) | set(units), key=lambda x: (x not in self._orig_eff_svc[um], x)) if not q or q in u.lower()]
+        elif self.tab == 4:
+            items = [r for r in (("ssh_port", "[✦]" if d.ssh_port != 22 else "[·]", f"{'SSH Port':<18} {d.ssh_port}", 2 if d.ssh_port != 22 else 6), ("open_tcp", "[✦]" if d.open_tcp else "[·]", f"{'Open TCP Ports':<18} {', '.join(d.open_tcp) or '(SSH only)'}", 2 if d.open_tcp else 6), ("open_udp", "[✦]" if d.open_udp else "[·]", f"{'Open UDP Ports':<18} {', '.join(d.open_udp) or '(mixins only)'}", 2 if d.open_udp else 6), ("forward_policy", "[✦]" if (d.explicit_fwd or d.fwd_policy != "drop") else "[·]", f"{'Forward Policy':<18} {d.fwd_policy}", 3 if d.fwd_policy == "accept" else 6)) if not q or q in r[0] or q in r[2].lower()]
+        else:
+            seen = set(pinned := sorted(set(d.orig_overlays) | d.common_overlays | set(d.overlays)))
+            items = [*((ov, "[✓]", f"{ov:<20} (host{'' if ov in d.orig_overlays else ' · new'})", 2) if ov in d.overlays else ((ov, "[✦]", f"{ov:<20} (shared)", 5) if ov in d.common_overlays else (ov, "[ ]", f"{ov:<20} (removed)", 4)) for ov in pinned if not q or q in ov.lower()), *((n, "[ ]", f"{n:<20} {desc}", 6) for n, desc, _, _ in self._registry()[0] if n not in seen and (not q or q in n.lower() or q in desc.lower()))]
+        self._items_key, self._items_cache = key, items
         return items
 
     def _preview_lines(self, items: list[tuple[str, str, str, int]]) -> list[tuple[str, int]]:
-        lines: list[tuple[str, int]] = []
-        sel_id = items[self.cursor][0] if items and 0 <= self.cursor < len(items) else None
-
+        sel = items[self.cursor][0] if items and 0 <= self.cursor < len(items) else None
+        if (pkey := (self.tab, self.drill_mixin, self.service_user_mode, sel, self._gen)) == self._prev_key:
+            return self._prev_cache
+        d = self.draft
         if self.tab == 0 and self.drill_mixin:
-            m = self.drill_mixin
-            info = self.available_mixins[m]
-            is_active = m in self.draft.mixins
-            lines.append((f"✿ {m}  ({'active' if is_active else 'inactive'})", 1))
-            lines.append((info.summary, 6))
-            lines.append(("", 6))
-            if sel_id:
-                lines.append((f"Selected: {sel_id}", 5))
-                if sel_id in self.draft.use_rules:
-                    lines.append((f"Host USE: {' '.join(self.draft.use_rules[sel_id])}", 2))
-                for rule in self.mixin_details[m]["package.use"]:
-                    tok = rule.split()[0]
-                    if tok == sel_id or tok.startswith(f"{sel_id}-"):
-                        lines.append((f"Mixin USE: {rule}", 3))
-                for rule in self.mixin_details[m]["package.accept_keywords"]:
-                    tok = re.sub(r"^[<>=~]+", "", rule.split()[0]).split(":", 1)[0]
-                    if tok == sel_id or re.match(rf"^{re.escape(sel_id)}-\d", tok):
-                        lines.append((f"Mixin keyword: {rule}", 3))
-            lines.append(("", 6))
-            lines.append(("How to use:", 3))
-            lines.append(("  Space : exclude (-cat/pkg) or restore" if is_active else "  Space : cherry-pick (+ matching USE/kw)", 6))
-            lines.append(("  Enter : edit USE flags for this pkg", 6))
-            lines.append(("  t     : toggle entire mixin on/off", 6))
-            lines.append(("  ←/Esc : back to Mixins list", 6))
-            return lines
-
-        if self.tab == 0 and sel_id and sel_id in self.available_mixins:
-            info = self.available_mixins[sel_id]
-            det = self.mixin_details[sel_id]
-            is_active = sel_id in self.draft.mixins
-            ov = ", ".join(info.overlays) if info.overlays else "::gentoo (pure)"
-            lines.append((f"✿ {info.name}  [{info.tier} · {info.source}]", 1))
-            lines.append((info.summary, 6))
-            lines.append((f"Arches: {', '.join(info.arches)}   Overlays: {ov}", 5))
-            lines.append(("", 6))
-            lines.append((f"Packages ({len(det['packages'])}):", 1))
-            for p in det["packages"][:18]:
-                if is_active and p in self.draft.excluded:
-                    lines.append((f"  ✖ {p} (excluded)", 4))
-                elif not is_active and p in self.draft.added:
-                    lines.append((f"  ✦ {p} (picked)", 2))
-                else:
-                    lines.append((f"  • {p}", 6))
-            if len(det["packages"]) > 18:
-                lines.append((f"  … (+{len(det['packages']) - 18} more)", 6))
-            if det["services"]:
-                lines.append(("", 6))
-                lines.append((f"Services: {', '.join(det['services'][:4])}", 5))
-            if det["etc"]:
-                lines.append((f"Managed /etc: {len(det['etc'])} file(s)", 5))
-            lines.append(("", 6))
-            lines.append(("Tip: Press Enter to pick/exclude single packages!", 3))
-            return lines
-
-        if self.tab == 1:
-            inh = self.draft.active_inherited_pkgs()
-            eff_count = len((set(inh) - self.draft.excluded) | self.draft.added)
-            lines.append((f"✿ Host Package Overrides ({self.draft.host})", 1))
-            lines.append((f"Effective @profile pkgs: ~{eff_count}", 5))
-            lines.append((f"Host added: {len(self.draft.added)}  ·  Excluded: {len(self.draft.excluded)}", 6))
-            if sel_id and ":" in sel_id:
-                sign, atom = sel_id.split(":", 1)
-                lines.append(("", 6))
-                lines.append((f"Selected: {atom}", 5))
-                if sign == "+":
-                    state = "kept (host package)" if atom in self.draft.added else "marked for removal"
-                    lines.append((f"Status:   {state}", 2 if atom in self.draft.added else 4))
-                    if atom in self.draft.picked_from:
-                        lines.append((f"Source:   cherry-picked from '{self.draft.picked_from[atom]}'", 3))
-                    elif atom in self.draft.overlay_pkg_kw:
-                        lines.append((f"Overlay:  ::{self.draft.overlay_pkg_kw[atom]} (single-pkg keyword)", 3))
-                else:
-                    state = "excluded (-cat/pkg)" if atom in self.draft.excluded else "will restore to mixin"
-                    lines.append((f"Status:   {state}", 4 if atom in self.draft.excluded else 2))
-                if atom in self.draft.use_rules:
-                    lines.append((f"Host USE: {' '.join(self.draft.use_rules[atom])}", 2))
-            lines.append(("", 6))
-            lines.append(("Actions:", 3))
-            lines.append(("  a     : search Portage (eix) & add any pkg", 6))
-            lines.append(("  Enter : edit USE flags for selected pkg", 6))
-            lines.append(("  Space : toggle keep / remove (reversible)", 6))
-            return lines
-
-        if self.tab == 2:
-            lines.append((f"✿ Host package.use ({self.draft.host})", 1))
-            lines.append(("Declarative per-package USE flags.", 6))
-            lines.append(("Automatically validated for lint --strict.", 6))
-            lines.append(("", 6))
-            if sel_id and sel_id in self.draft.use_rules:
-                lines.append((f"Atom:  {sel_id}", 5))
-                lines.append((f"Flags: {' '.join(self.draft.use_rules[sel_id])}", 2))
-                lines.append(("", 6))
-            lines.append(("Actions:", 3))
-            lines.append(("  a     : add new package.use rule", 6))
-            lines.append(("  Enter : edit flags on selected rule", 6))
-            lines.append(("  d     : delete selected rule", 6))
-            return lines
-
-        if self.tab == 3:
-            scope = "User (--user)" if self.service_user_mode else "System"
-            lines.append((f"✿ Systemd {scope} Services ({self.draft.host})", 1))
-            lines.append(("Press 'u' to switch between System and User units.", 3))
-            lines.append(("", 6))
-            if sel_id:
-                eff = self.draft.effective_services(user=self.service_user_mode)
-                if sel_id in eff:
-                    dis, orig = eff[sel_id]
-                    lines.append((f"Unit:   {sel_id}", 5))
-                    lines.append((f"State:  {'disabled (-)' if dis else 'enabled'} (from {orig})", 4 if dis else 2))
-                else:
-                    lines.append((f"Unit:   {sel_id}", 5))
-                    lines.append(("State:  unmanaged", 6))
-                lines.append(("", 6))
-            lines.append(("Actions:", 3))
-            lines.append(("  Space : toggle enable / disable", 6))
-            lines.append(("  u     : switch System ↔ User units", 6))
-            lines.append(("  x     : force-disable (-unit)", 6))
-            lines.append(("  d     : clear host override", 6))
-            return lines
-
-        if self.tab == 4:
-            eff = self.draft.effective_network_summary()
-            lines.append((f"✿ Host Network & Firewall ({self.draft.host})", 1))
-            lines.append(("Writes hosts/<host>/host.toml -> live bloom etc/*.tmpl", 6))
-            lines.append(("", 6))
-            h_state = "active (renders sshd + fail2ban + nftables)" if eff["hardening_active"] else "inactive (add 'hardening' mixin to enforce)"
-            lines.append((f"Hardening: {h_state}", 2 if eff["hardening_active"] else 3))
-            lines.append((f"Effective TCP: {', '.join(eff['tcp_ports'])}", 5))  # type: ignore[arg-type]
-            udp_list = eff["udp_ports"]  # type: ignore[assignment]
-            lines.append((f"Effective UDP: {', '.join(udp_list) if udp_list else '(none)'}", 5))
-            if eff["mixin_udp"]:
-                lines.append((f"  from mixins: {', '.join(eff['mixin_udp'])}", 3))  # type: ignore[arg-type]
-            lines.append((f"Forwarding:    {eff['forward_policy']} ({eff['forward_source']})", 5))
-            lines.append(("", 6))
-            lines.append(("Actions:", 3))
-            lines.append(("  Enter : edit selected field", 6))
-            lines.append(("  Space : toggle forward_policy (drop/accept)", 6))
-            lines.append(("  d     : reset selected field to default", 6))
-            return lines
-
-        # Tab 5: Overlays
-        lines.append((f"✿ Third-Party Overlays ({self.draft.host})", 1))
-        if sel_id:
-            lines.append((f"Overlay: {sel_id}", 5))
-            if sel_id in self.draft.overlays:
-                lines.append((f"URI: {self.draft.overlays[sel_id][1]}", 2))
-                lines.append(("Status: declared in host repos.conf", 2))
-            elif sel_id in self.draft.common_overlays:
-                lines.append(("Status: shared (hosts/common or eselect)", 5))
-            elif sel_id in self.registry_map:
-                _, desc, stype, suri = self.registry_map[sel_id]
-                lines.append((f"Sync: {stype} · {suri}", 6))
-                if desc:
-                    lines.append((desc, 6))
-        lines.append(("", 6))
-        lines.append(("Actions:", 3))
-        lines.append(("  Space : declare / remove official overlay", 6))
-        lines.append(("  a     : add custom overlay by Git URL", 6))
-        return lines
-
-    def _footer_hint(self) -> str:
-        if self.filtering:
-            return " Type to filter · Enter: done · Esc: clear filter"
-        if self.tab == 0 and self.drill_mixin:
-            return " ↑↓ Move · Space Pick/Exclude · Enter Edit USE · t Toggle mixin · ←/Esc Back · s Save · q Quit"
-        if self.tab == 0:
-            return " ↑↓ Move · Space Toggle · Enter Open pkgs · ←→/Tab Tabs · / Filter · s Save · q Quit"
-        if self.tab == 1:
-            return " ↑↓ Move · a Add/Search pkg · Enter Edit USE · Space Keep/Remove · ←→/Tab Tabs · s Save · q Quit"
-        if self.tab == 2:
-            return " ↑↓ Move · a Add rule · Enter Edit flags · Space/d Delete/Undo · ←→/Tab Tabs · s Save · q Quit"
-        if self.tab == 3:
-            return " ↑↓ Move · Space Toggle · u System/User · x Force-disable · d Clear · ←→/Tab Tabs · s Save · q Quit"
-        if self.tab == 4:
-            return " ↑↓ Move · Enter Edit · Space Toggle forward · d Reset default · ←→/Tab Tabs · s Save · q Quit"
-        return " ↑↓ Move · Space Toggle overlay · a Custom Git URL · ←→/Tab Tabs · / Filter · s Save · q Quit"
+            m, det, act = self.drill_mixin, self._details(self.drill_mixin), self.drill_mixin in d.mixins
+            sel_l = [] if not sel else [(f"Selected: {sel}", 5), *([(f"Host USE: {' '.join(d.use_rules[sel])}", 2)] if sel in d.use_rules else []), *((f"Mixin USE: {r}", 3) for r in det["package.use"] if (t := r.split()[0]) == sel or t.startswith(f"{sel}-")), *((f"Mixin keyword: {r}", 3) for r in det["package.accept_keywords"] if (t := re.sub(r"^[<>=~]+", "", r.split()[0]).split(":", 1)[0]) == sel or re.match(rf"^{re.escape(sel)}-\d", t))]
+            out = [(f"✿ {m}  ({'active' if act else 'inactive'})", 1), (self.available_mixins[m].summary, 6), ("", 6), *sel_l, ("", 6), ("Space: exclude/restore" if act else "Space: cherry-pick (+USE/kw)", 3), ("Enter: edit USE · t: toggle mixin · ←/Esc: back", 6)]
+        elif self.tab == 0 and sel in self.available_mixins:
+            info, det, act = self.available_mixins[sel], self._details(sel), sel in d.mixins
+            out = [(f"✿ {info.name}  [{info.tier} · {info.source}]", 1), (info.summary, 6), (f"Arches: {', '.join(info.arches)}   Overlays: {', '.join(info.overlays) if info.overlays else '::gentoo (pure)'}", 5), ("", 6), (f"Packages ({len(det['packages'])}):", 1), *(((f"  ✖ {p} (excluded)", 4) if (act and p in d.excluded) else ((f"  ✦ {p} (picked)", 2) if (not act and p in d.added) else (f"  • {p}", 6))) for p in det["packages"][:18]), *([(f"  … (+{len(det['packages']) - 18} more)", 6)] if len(det["packages"]) > 18 else []), *([(f"Services: {', '.join(det['services'][:4])}", 5)] if det["services"] else []), *([(f"Managed /etc: {len(det['etc'])} file(s)", 5)] if det["etc"] else []), ("", 6), ("Tip: Press Enter to pick/exclude single packages!", 3)]
+        elif self.tab == 1:
+            sel_l = [] if not (sel and ":" in sel) else [("", 6), (f"Selected: {(a := sel.split(':', 1)[1])}", 5), (f"Status: {'kept (host)' if a in d.added else 'will remove'}", 2 if a in d.added else 4) if sel[0] == "+" else (f"Status: {'excluded (-)' if a in d.excluded else 'will restore'}", 4 if a in d.excluded else 2), *([(f"Host USE: {' '.join(d.use_rules[a])}", 2)] if a in d.use_rules else [])]
+            out = [(f"✿ Host Package Overrides ({d.host})", 1), (f"Effective @profile pkgs: ~{len((set(d.active_inherited_pkgs()) - d.excluded) | d.added)}", 5), (f"Host added: {len(d.added)}  ·  Excluded: {len(d.excluded)}", 6), *sel_l, ("", 6), ("a: search & add · Enter: edit USE · Space: keep/remove", 3)]
+        elif self.tab == 2:
+            out = [(f"✿ Host package.use ({d.host})", 1), ("Declarative per-package USE flags (lint-validated).", 6), ("", 6), *([(f"Atom:  {sel}", 5), (f"Flags: {' '.join(d.use_rules[sel])}", 2), ("", 6)] if sel in d.use_rules else []), ("a: add rule · Enter: edit flags · Space/d: delete/undo", 3)]
+        elif self.tab == 3:
+            eff = d.effective_services(user=self.service_user_mode)
+            out = [(f"✿ Systemd {'User (--user)' if self.service_user_mode else 'System'} Services ({d.host})", 1), ("Press 'u' to switch between System and User units.", 3), ("", 6), *([(f"Unit:  {sel}", 5), (f"State: {'disabled (-)' if eff[sel][0] else 'enabled'} ({eff[sel][1]})", 4 if eff[sel][0] else 2) if sel in eff else ("State: unmanaged", 6)] if sel else []), ("", 6), ("Space: toggle · u: System/User · x: force-disable · d: clear", 3)]
+        elif self.tab == 4:
+            eff = d.effective_network_summary()
+            out = [(f"✿ Host Network & Firewall ({d.host})", 1), ("Writes hosts/<host>/host.toml -> live bloom etc/*.tmpl", 6), ("", 6), (f"Hardening: {'active (sshd + fail2ban + nftables)' if eff['hardening_active'] else 'inactive'}", 2 if eff["hardening_active"] else 3), (f"Effective TCP: {', '.join(eff['tcp_ports'])}", 5), (f"Effective UDP: {', '.join(eff['udp_ports']) or '(none)'}", 5), (f"Forwarding:    {eff['forward_policy']} ({eff['forward_source']})", 5), ("", 6), ("Enter: edit · Space: toggle forward · d: reset default", 3)]  # type: ignore[arg-type]
+        else:
+            rmap = self._registry()[1]
+            sel_l = [] if not sel else [(f"Overlay: {sel}", 5), *(([(f"URI: {d.overlays[sel][1]}", 2), ("Status: declared in host repos.conf", 2)]) if sel in d.overlays else ([("Status: shared (hosts/common or eselect)", 5)] if sel in d.common_overlays else ([(f"Sync: {rmap[sel][2]} · {rmap[sel][3]}", 6), *([(rmap[sel][1], 6)] if rmap[sel][1] else [])] if sel in rmap else [])))]
+            out = [(f"✿ Third-Party Overlays ({d.host})", 1), *sel_l, ("", 6), ("Space: toggle official overlay · a: custom Git URL", 3)]
+        self._prev_key, self._prev_cache = pkey, out
+        return out
 
     def _draw(self, stdscr, items: list[tuple[str, str, str, int]]) -> None:
         stdscr.erase()
-        rows, cols = stdscr.getmaxyx()
+        rows, cols = (yx := stdscr.getmaxyx())
         if rows < 10 or cols < 44:
-            modals.safe_add(stdscr, 0, 0, "Terminal too small — resize to at least 44x10 (press q to quit)", curses.color_pair(3))
-            stdscr.refresh()
-            return
-
-        if items:
-            self.cursor = max(0, min(self.cursor, len(items) - 1))
-        else:
-            self.cursor = 0
-            self.scroll = 0
-
-        pending = len(self.draft.diff_lines())
-        title = f" ✿ {self.ctx.brand} Mix Studio · {self.draft.host} ({self.draft.host_arch})"
-        badge = f" ● {pending} unsaved " if pending else " ✦ saved "
-        modals.safe_add(stdscr, 0, 0, title, curses.color_pair(1) | curses.A_BOLD)
-        bx = max(len(title) + 1, cols - len(badge) - 1)
-        modals.safe_add(stdscr, 0, bx, badge, (curses.color_pair(3) if pending else curses.color_pair(2)) | curses.A_BOLD)
-
+            return (safe_add(stdscr, 0, 0, "Terminal too small — resize to at least 44x10 (press q to quit)", curses.color_pair(3), max_yx=yx), stdscr.refresh())[1]
+        self.cursor = max(0, min(self.cursor, len(items) - 1)) if items else 0
+        if self._diff_gen != self._gen:
+            self._diff_count, self._diff_gen = len(self.draft.diff_lines()), self._gen
+        title, badge = f" ✿ {self.ctx.brand} Mix Studio · {self.draft.host} ({self.draft.host_arch})", (f" ● {self._diff_count} unsaved " if self._diff_count else " ✦ saved ")
+        safe_add(stdscr, 0, 0, title, curses.color_pair(1) | curses.A_BOLD, max_yx=yx)
+        safe_add(stdscr, 0, max(len(title) + 1, cols - len(badge) - 1), badge, (curses.color_pair(3) if self._diff_count else curses.color_pair(2)) | curses.A_BOLD, max_yx=yx)
         tx = 1
-        for i, label in enumerate(TABS):
-            tag = f"[{i + 1} {label}]" if i == self.tab else f" {i + 1} {label} "
-            attr = (curses.color_pair(7) | curses.A_BOLD) if i == self.tab else curses.color_pair(6)
-            modals.safe_add(stdscr, 1, tx, tag, attr)
+        for i, lbl in enumerate(TABS):
+            tag = f"[{i + 1} {lbl}]" if i == self.tab else f" {i + 1} {lbl} "
+            safe_add(stdscr, 1, tx, tag, (curses.color_pair(7) | curses.A_BOLD) if i == self.tab else curses.color_pair(6), fitted=True, max_yx=yx)
             tx += len(tag) + 1
-
-        modals.safe_add(stdscr, 2, 0, "─" * cols, curses.color_pair(1))
-
-        if self.tab == 0 and self.drill_mixin:
-            hdr = f" Mixins › {self.drill_mixin} ({len(items)} pkgs)"
-        elif self.tab == 3:
-            scope = "User (--user)" if self.service_user_mode else "System"
-            hdr = f" Services · {scope} ({len(items)})"
-        else:
-            hdr = f" {TABS[self.tab]} ({len(items)})"
-        if self.filtering or self.filter_text:
-            hdr += f"   / {self.filter_text}{'▏' if self.filtering else ''}"
-        modals.safe_add(stdscr, 3, 0, hdr, curses.color_pair(5) | curses.A_BOLD)
-
-        body_top = 4
-        body_h = max(1, rows - 6)
-        show_preview = cols >= 78
-        left_w = int(cols * 0.52) if show_preview else cols
-        right_x = left_w + 1
-        right_w = max(0, cols - right_x - 1)
-
-        if self.cursor < self.scroll:
-            self.scroll = self.cursor
-        elif self.cursor >= self.scroll + body_h:
-            self.scroll = self.cursor - body_h + 1
-
-        if not items:
-            empty_hint = (
-                "  (No matches — press Esc to clear filter)" if self.filter_text else (
-                    "  (No host overrides yet — press 'a' to search & add packages!)" if self.tab == 1 else
-                    "  (No USE rules yet — press 'a' to add one!)" if self.tab == 2 else
-                    "  (Empty)"
-                )
-            )
-            modals.safe_add(stdscr, body_top + 1, 1, empty_hint, curses.color_pair(3))
-        else:
-            for row_i in range(body_h):
-                idx = self.scroll + row_i
-                if idx >= len(items):
-                    break
-                _, mark, text, cpair = items[idx]
-                is_sel = idx == self.cursor
-                line = f"{'▸' if is_sel else ' '} {mark} {text}"
-                attr = (curses.color_pair(7) | curses.A_BOLD) if is_sel else curses.color_pair(cpair)
-                modals.safe_add(stdscr, body_top + row_i, 0, modals.pad(line, left_w - (1 if show_preview else 0)), attr)
-
-        if show_preview:
-            for row_i in range(body_h):
-                modals.safe_add(stdscr, body_top + row_i, left_w, "│", curses.color_pair(1))
-            plines = self._preview_lines(items)
-            for row_i, (pline, cpair) in enumerate(plines[:body_h]):
-                attr = curses.color_pair(cpair) | (curses.A_BOLD if row_i == 0 else 0)
-                modals.safe_add(stdscr, body_top + row_i, right_x + 1, modals.clip(pline, right_w), attr)
-
-        modals.safe_add(stdscr, rows - 2, 0, modals.pad(f" ✧ {self.status_msg}", cols), curses.color_pair(3))
-        modals.safe_add(stdscr, rows - 1, 0, modals.pad(self._footer_hint(), cols), curses.color_pair(1) | curses.A_REVERSE)
+        safe_add(stdscr, 2, 0, "─" * cols, curses.color_pair(1), fitted=True, max_yx=yx)
+        hdr = f" Mixins › {self.drill_mixin} ({len(items)} pkgs)" if (self.tab == 0 and self.drill_mixin) else (f" Services · {'User (--user)' if self.service_user_mode else 'System'} ({len(items)})" if self.tab == 3 else f" {TABS[self.tab]} ({len(items)})")
+        safe_add(stdscr, 3, 0, hdr + (f"   / {self.filter_text}{'▏' if self.filtering else ''}" if (self.filtering or self.filter_text) else ""), curses.color_pair(5) | curses.A_BOLD, max_yx=yx)
+        body_top, body_h, show_prev = 4, max(1, rows - 6), cols >= 78
+        left_w = int(cols * 0.52) if show_prev else cols
+        self.scroll = _draw_list(stdscr, body_top, 0, left_w - (1 if show_prev else 0), body_h, items, self.cursor, self.scroll, lambda r, s: (f"{'▸' if s else ' '} {r[1]} {r[2]}", r[3]), max_yx=yx) if items else (safe_add(stdscr, body_top + 1, 1, "  (No matches — press Esc to clear filter)" if self.filter_text else ("  (No host overrides yet — press 'a' to search & add!)" if self.tab == 1 else ("  (No USE rules yet — press 'a' to add!)" if self.tab == 2 else "  (Empty)")), curses.color_pair(3), max_yx=yx), 0)[1]
+        if show_prev:
+            rw, plines = max(0, cols - left_w - 2), self._preview_lines(items)
+            for ri in range(body_h):
+                safe_add(stdscr, body_top + ri, left_w, "│", curses.color_pair(1), fitted=True, max_yx=yx)
+                if ri < len(plines):
+                    safe_add(stdscr, body_top + ri, left_w + 2, clip(plines[ri][0], rw), curses.color_pair(plines[ri][1]) | (curses.A_BOLD if ri == 0 else 0), fitted=True, max_yx=yx)
+        foot = " Type to filter · Enter: done · Esc: clear filter" if self.filtering else (" ↑↓ Move · Space Pick/Exclude · Enter Edit USE · t Toggle mixin · ←/Esc Back · s Save · q Quit" if (self.tab == 0 and self.drill_mixin) else _FOOTERS[self.tab])
+        safe_add(stdscr, rows - 2, 0, pad(f" ✧ {self.status_msg}", cols), curses.color_pair(3), fitted=True, max_yx=yx)
+        safe_add(stdscr, rows - 1, 0, pad(foot, cols), curses.color_pair(1) | curses.A_REVERSE, fitted=True, max_yx=yx)
         stdscr.refresh()
-
-    def _edit_use_flow(self, stdscr, atom: str) -> None:
-        cur = self.draft.use_rules.get(atom, [])
-        chosen = modals.pick_use_flags_modal(stdscr, atom, cur)
-        if chosen is None:
-            return
-        _, msg = self.draft.set_use_flags(atom, " ".join(chosen), replace=True)
-        self.status_msg = msg
-
-    def _switch_tab(self, tab_idx: int) -> None:
-        self.tab = tab_idx % len(TABS)
-        self.drill_mixin = None
-        self.filter_text = ""
-        self.cursor = 0
-        self.scroll = 0
-
-    def _handle_key_mixins(self, stdscr, ch: object, sel_id: str | None) -> None:
-        if self.drill_mixin:
-            if ch == " " and sel_id:
-                self.status_msg = self.draft.toggle_mixin_package(self.drill_mixin, sel_id)
-            elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
-                self._edit_use_flow(stdscr, sel_id)
-            elif ch in ("t", "T"):
-                self.status_msg = self.draft.toggle_mixin(self.drill_mixin)
-            return
-        if ch == " " and sel_id:
-            self.status_msg = self.draft.toggle_mixin(sel_id)
-        elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
-            if not self.mixin_details[sel_id]["packages"]:
-                self.status_msg = f"'{sel_id}' has no packages (USE/services/etc only) — press Space to toggle"
-            else:
-                self.saved_mixin_cursor = self.cursor
-                self.saved_mixin_scroll = self.scroll
-                self.drill_mixin = sel_id
-                self.filter_text = ""
-                self.cursor = 0
-                self.scroll = 0
-                self.status_msg = f"Customizing '{sel_id}' — Space to pick/exclude, Enter to edit USE"
-
-    def _handle_key_packages(self, stdscr, ch: object, sel_id: str | None) -> None:
-        if ch in ("a", "A"):
-            status = modals.search_and_add_package_modal(stdscr, self.ctx, self.draft)
-            if status:
-                self.status_msg = status
-        elif ch in ("\n", "\r", curses.KEY_ENTER, "u", "U") and sel_id:
-            self._edit_use_flow(stdscr, sel_id.split(":", 1)[1])
-        elif ch in (" ", "d", "D") and sel_id:
-            sign, atom = sel_id.split(":", 1)
-            if sign == "+":
-                if atom in self.draft.added:
-                    self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=False)
-                else:
-                    self.draft.added.add(atom)
-                    self.status_msg = f"Kept host package '{atom}' (draft)"
-            else:
-                if atom in self.draft.excluded:
-                    self.status_msg = self.draft.remove_or_restore_host_override(atom, is_excluded=True)
-                else:
-                    self.draft.excluded.add(atom)
-                    self.status_msg = f"Re-excluded '-{atom}' (draft)"
-
-    def _handle_key_use(self, stdscr, ch: object, sel_id: str | None) -> None:
-        if ch in ("a", "A"):
-            atom = modals.prompt_text(stdscr, "Add package.use rule", "Package atom (e.g. media-video/mpv):")
-            if atom:
-                self._edit_use_flow(stdscr, atom)
-        elif ch in ("\n", "\r", curses.KEY_ENTER) and sel_id:
-            self._edit_use_flow(stdscr, sel_id)
-        elif ch in (" ", "d", "D") and sel_id:
-            if sel_id in self.draft.use_rules:
-                self.status_msg = self.draft.remove_use_rule(sel_id)
-            elif sel_id in self.draft.orig_use:
-                self.draft.use_rules[sel_id] = list(self.draft.orig_use[sel_id])
-                self.status_msg = f"Restored USE rule for '{sel_id}' (draft)"
-
-    def _handle_key_services(self, _stdscr, ch: object, sel_id: str | None) -> None:
-        if ch in ("u", "U"):
-            self.service_user_mode = not self.service_user_mode
-            self.cursor = 0
-            self.scroll = 0
-            self.status_msg = f"Switched to {'User (--user)' if self.service_user_mode else 'System'} systemd units"
-        elif ch == " " and sel_id:
-            self.status_msg = self.draft.toggle_service(sel_id, user=self.service_user_mode)
-        elif ch in ("x", "X") and sel_id:
-            self.status_msg = self.draft.disable_service(sel_id, user=self.service_user_mode)
-        elif ch in ("d", "D") and sel_id:
-            self.status_msg = self.draft.clear_service_override(sel_id, user=self.service_user_mode)
-
-    def _handle_key_network(self, stdscr, ch: object, sel_id: str | None) -> None:
-        if not sel_id:
-            return
-        if ch in ("d", "D"):
-            self.status_msg = self.draft.reset_network_field(sel_id)
-            return
-        if sel_id == "forward_policy" and ch in (" ", "\n", "\r", curses.KEY_ENTER):
-            self.status_msg = self.draft.toggle_forward_policy()
-            return
-        if ch not in ("\n", "\r", curses.KEY_ENTER):
-            return
-        if sel_id == "ssh_port":
-            val = modals.prompt_text(stdscr, "SSH Port (host.toml)", "Port number (1-65535, default 22):", initial=str(self.draft.ssh_port))
-            if val is not None:
-                _, self.status_msg = self.draft.set_ssh_port(val)
-        elif sel_id == "open_tcp":
-            val = modals.prompt_text(stdscr, "Open Inbound TCP Ports", "Ports/ranges separated by space or comma (e.g. '80, 443'):", initial=", ".join(self.draft.open_tcp))
-            if val is not None:
-                _, self.status_msg = self.draft.set_open_ports("tcp", val)
-        elif sel_id == "open_udp":
-            val = modals.prompt_text(stdscr, "Open Inbound UDP Ports", "Ports/ranges (e.g. '51820, 61001-61999'):", initial=", ".join(self.draft.open_udp))
-            if val is not None:
-                _, self.status_msg = self.draft.set_open_ports("udp", val)
-
-    def _handle_key_overlays(self, stdscr, ch: object, sel_id: str | None) -> None:
-        if ch in ("a", "A"):
-            name = modals.prompt_text(stdscr, "Add Custom Overlay", "Overlay name (e.g. my-overlay):")
-            if name:
-                uri = modals.prompt_text(stdscr, f"Git URI for '{name}'", "Git URL (or leave blank to look up Gentoo XML):")
-                if uri is not None:
-                    if uri:
-                        _, self.status_msg = self.draft.add_overlay(name, "git", uri)
-                    else:
-                        found = mix_ops.lookup_gentoo_overlay(name)
-                        if found:
-                            _, self.status_msg = self.draft.add_overlay(name, found[0], found[1])
-                        else:
-                            self.status_msg = f"Overlay '{name}' not found in Gentoo registry — provide Git URL"
-        elif ch == " " and sel_id:
-            self.status_msg = self.draft.toggle_overlay(sel_id, self.registry_map)
-        elif ch in ("d", "D") and sel_id:
-            self.status_msg = self.draft.remove_overlay(sel_id)
-
+    def _handle_tab_key(self, stdscr, ch: object, sel: str | None) -> None:
+        d = self.draft
+        if self.tab == 0 and self.drill_mixin:
+            if (ch == " " and sel) or ch in ("t", "T"):
+                self.status_msg = d.toggle_mixin_package(self.drill_mixin, sel) if (ch == " " and sel) else d.toggle_mixin(self.drill_mixin)
+            elif ch in (*_ENTER, "u", "U") and sel:
+                self._edit_use(stdscr, sel)
+        elif self.tab == 0 and sel:
+            if ch == " ":
+                self.status_msg = d.toggle_mixin(sel)
+            elif ch in _ENTER:
+                self.saved_mixin_cursor, self.saved_mixin_scroll, self.drill_mixin, self.filter_text, self.cursor, self.scroll, self.status_msg = (self.cursor, self.scroll, sel, "", 0, 0, f"Customizing '{sel}' — Space to pick/exclude, Enter to edit USE") if d.mixin_pkgs.get(sel) else (self.saved_mixin_cursor, self.saved_mixin_scroll, None, self.filter_text, self.cursor, self.scroll, f"'{sel}' has no packages — press Space to toggle")
+        elif self.tab == 1:
+            if ch in ("a", "A") and (st := search_and_add_package_modal(stdscr, self.ctx, d)):
+                self.status_msg = st
+            elif ch in (*_ENTER, "u", "U") and sel:
+                self._edit_use(stdscr, sel.split(":", 1)[1])
+            elif ch in (" ", "d", "D") and sel:
+                sign, atom = sel.split(":", 1)
+                self.status_msg = (d.remove_or_restore_host_override(atom, is_excluded=False) if atom in d.added else (d.added.add(atom) or f"Kept '{atom}' (draft)")) if sign == "+" else (d.remove_or_restore_host_override(atom, is_excluded=True) if atom in d.excluded else (d.excluded.add(atom) or f"Re-excluded '-{atom}' (draft)"))
+        elif self.tab == 2:
+            if (ch in ("a", "A") and (atom := prompt_text(stdscr, "Add package.use rule", "Package atom (e.g. media-video/mpv):"))) or (ch in _ENTER and (atom := sel)):
+                self._edit_use(stdscr, atom)
+            elif ch in (" ", "d", "D") and sel:
+                self.status_msg = d.remove_use_rule(sel) if sel in d.use_rules else ((d.use_rules.__setitem__(sel, list(d.orig_use[sel])), f"Restored USE rule for '{sel}' (draft)")[1] if sel in d.orig_use else self.status_msg)
+        elif self.tab == 3:
+            if ch in ("u", "U"):
+                self.service_user_mode, self.cursor, self.scroll, self.status_msg = not self.service_user_mode, 0, 0, f"Switched to {'User (--user)' if not self.service_user_mode else 'System'} systemd units"
+            elif sel and ch in (" ", "x", "X", "d", "D"):
+                self.status_msg = {" ": d.toggle_service, "x": d.disable_service, "X": d.disable_service, "d": d.clear_service_override, "D": d.clear_service_override}[ch](sel, user=self.service_user_mode)
+        elif self.tab == 4 and sel:
+            if ch in ("d", "D") or (sel == "forward_policy" and ch in (" ", *_ENTER)):
+                self.status_msg = d.reset_network_field(sel) if ch in ("d", "D") else d.toggle_forward_policy()
+            elif ch in _ENTER and (cfg := {"ssh_port": ("SSH Port (host.toml)", "Port (1-65535):", str(d.ssh_port), d.set_ssh_port), "open_tcp": ("Open TCP Ports", "Ports/ranges (e.g. '80, 443'):", ", ".join(d.open_tcp), lambda v: d.set_open_ports("tcp", v)), "open_udp": ("Open UDP Ports", "Ports/ranges (e.g. '51820, 61001-61999'):", ", ".join(d.open_udp), lambda v: d.set_open_ports("udp", v))}.get(sel)) and (val := prompt_text(stdscr, *cfg[:3])) is not None:
+                _, self.status_msg = cfg[3](val)
+        elif self.tab == 5:
+            if ch in ("a", "A") and (name := prompt_text(stdscr, "Add Custom Overlay", "Overlay name (e.g. my-overlay):")) and (uri := prompt_text(stdscr, f"Git URI for '{name}'", "Git URL (blank to look up Gentoo XML):")) is not None:
+                self.status_msg = d.add_overlay(name, found[0], found[1])[1] if (found := ("git", uri) if uri else mix_ops.lookup_gentoo_overlay(name)) else f"Overlay '{name}' not found — provide Git URL"
+            elif sel and ch in (" ", "d", "D"):
+                self.status_msg = d.toggle_overlay(sel, self._registry()[1]) if ch == " " else d.remove_overlay(sel)
+        self._gen += 1
     def run(self, stdscr) -> str:
-        try:
+        with contextlib.suppress(curses.error):
             curses.curs_set(0)
-        except curses.error:
-            pass
         stdscr.keypad(True)
-        self._init_colors()
+        curses.start_color()
+        bg = curses.COLOR_BLACK
+        with contextlib.suppress(curses.error):
+            curses.use_default_colors()
+            bg = -1
+        [curses.init_pair(i, fg, bg) for i, fg in enumerate((curses.COLOR_MAGENTA, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN, curses.COLOR_WHITE), 1)]
+        curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
         if self.open_find_on_start:
             self.open_find_on_start = False
             self._draw(stdscr, self._current_items())
-            status = modals.search_and_add_package_modal(stdscr, self.ctx, self.draft)
-            if status:
-                self.status_msg = status
-
-        tab_handlers = (
-            self._handle_key_mixins,
-            self._handle_key_packages,
-            self._handle_key_use,
-            self._handle_key_services,
-            self._handle_key_network,
-            self._handle_key_overlays,
-        )
-
+            if st := search_and_add_package_modal(stdscr, self.ctx, self.draft):
+                self.status_msg, self._gen = st, self._gen + 1
         while True:
-            items = self._current_items()
-            self._draw(stdscr, items)
-            ch = stdscr.get_wch()
-
-            if ch == curses.KEY_RESIZE:
+            self._draw(stdscr, items := self._current_items())
+            if (ch := stdscr.get_wch()) == curses.KEY_RESIZE:
                 continue
-
             if self.filtering:
-                if ch in ("\n", "\r", curses.KEY_ENTER):
-                    self.filtering = False
-                elif ch == "\x1b":
-                    self.filtering = False
-                    self.filter_text = ""
-                    self.cursor = 0
-                elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
-                    self.filter_text = self.filter_text[:-1]
-                    self.cursor = 0
-                elif isinstance(ch, str) and ch.isprintable():
-                    self.filter_text += ch
-                    self.cursor = 0
-                continue
-
-            if ch in (curses.KEY_UP, "k"):
-                self.cursor = max(0, self.cursor - 1)
-                continue
-            if ch in (curses.KEY_DOWN, "j"):
-                self.cursor = min(max(0, len(items) - 1), self.cursor + 1)
-                continue
-            if ch == curses.KEY_PPAGE:
-                self.cursor = max(0, self.cursor - 10)
-                continue
-            if ch == curses.KEY_NPAGE:
-                self.cursor = min(max(0, len(items) - 1), self.cursor + 10)
-                continue
-            if ch in (curses.KEY_HOME, "g"):
-                self.cursor = 0
-                continue
-            if ch in (curses.KEY_END, "G"):
-                self.cursor = max(0, len(items) - 1)
-                continue
-            if ch == "/":
+                self.filtering, self.filter_text, self.cursor = *_step_filter(ch, self.filter_text), 0
+            elif (nxt := _step_nav(ch, self.cursor, len(items))) is not None:
+                self.cursor = nxt
+            elif ch == "/":
                 self.filtering = True
-                continue
-
-            if ch in ("1", "2", "3", "4", "5", "6"):
-                self._switch_tab(int(ch) - 1)
-                continue
-            if ch == "\t" or (ch in (curses.KEY_RIGHT, "l") and not self.drill_mixin):
-                self._switch_tab(self.tab + 1)
-                continue
-            if ch == curses.KEY_BTAB or (ch in (curses.KEY_LEFT, "h") and not self.drill_mixin):
-                self._switch_tab(self.tab - 1)
-                continue
-
-            if ch in ("\x1b", curses.KEY_LEFT, "h", curses.KEY_BACKSPACE, "\x7f"):
+            elif ch in ("1", "2", "3", "4", "5", "6", "\t", curses.KEY_BTAB) or (not self.drill_mixin and ch in (curses.KEY_RIGHT, "l", curses.KEY_LEFT, "h")):
+                self._switch_tab(int(ch) - 1 if ch in ("1", "2", "3", "4", "5", "6") else self.tab + (1 if ch in ("\t", curses.KEY_RIGHT, "l") else -1))
+            elif ch in ("\x1b", curses.KEY_LEFT, "h", *_BS):
                 if self.filter_text:
-                    self.filter_text = ""
-                    self.cursor = 0
+                    self.filter_text, self.cursor = "", 0
                 elif self.tab == 0 and self.drill_mixin:
-                    self.drill_mixin = None
-                    self.cursor = self.saved_mixin_cursor
-                    self.scroll = self.saved_mixin_scroll
-                    self.status_msg = "Back to Mixins"
-                elif ch == "\x1b":
-                    ans = modals.confirm_quit_modal(stdscr, self.draft)
-                    if ans == "discard":
-                        return "quit"
-                    if ans == "save":
-                        res, msg = modals.review_save_modal(stdscr, self.draft)
-                        if msg:
-                            self.status_msg = msg
-                        if res in ("save", "save_apply"):
-                            return res
-                continue
-
-            if ch in ("s", "S"):
-                res, msg = modals.review_save_modal(stdscr, self.draft)
-                if msg:
-                    self.status_msg = msg
-                if res in ("save", "save_apply"):
-                    return res
-                continue
-            if ch in ("q", "Q"):
-                ans = modals.confirm_quit_modal(stdscr, self.draft)
-                if ans == "discard":
-                    return "quit"
-                if ans == "save":
-                    res, msg = modals.review_save_modal(stdscr, self.draft)
-                    if msg:
-                        self.status_msg = msg
-                    if res in ("save", "save_apply"):
-                        return res
-                continue
-
-            sel_id = items[self.cursor][0] if items and 0 <= self.cursor < len(items) else None
-            tab_handlers[self.tab](stdscr, ch, sel_id)
-
-
-def launch_mix_tui(
-    ctx: Context,
-    spec: HostSpec,
-    *,
-    section: str | None = None,
-    with_overlays: bool = False,
-    apply: bool = False,
-    yes: bool = False,
-) -> None:
-    try:
+                    self.drill_mixin, self.cursor, self.scroll, self.status_msg = None, self.saved_mixin_cursor, self.saved_mixin_scroll, "Back to Mixins"
+                elif ch == "\x1b" and (ret := self._save_or_quit(stdscr, ask_quit=True)):
+                    return ret
+            elif ch in ("s", "S", "q", "Q") and (ret := self._save_or_quit(stdscr, ask_quit=ch in ("q", "Q"))):
+                return ret
+            else:
+                self._handle_tab_key(stdscr, ch, items[self.cursor][0] if items and 0 <= self.cursor < len(items) else None)
+def launch_mix_tui(ctx: Context, spec: HostSpec, *, section: str | None = None, with_overlays: bool = False, apply: bool = False, yes: bool = False) -> None:
+    with contextlib.suppress(locale.Error):
         locale.setlocale(locale.LC_ALL, "")
-    except locale.Error:
-        pass
     os.environ.setdefault("ESCDELAY", "25")
-
     app = MixStudioApp(ctx, spec, start_section=section)
-    action = curses.wrapper(app.run)
-
-    if action == "quit":
-        ui.info("Exited Mix Studio — no files were modified.")
-        return
-
+    if (action := curses.wrapper(app.run)) == "quit":
+        return ui.info("Exited Mix Studio — no files were modified.")
     ui.banner(f"✿ {ctx.brand} · Mix Studio Saved ✦ host: {spec.host}")
     res = app.draft.commit(ctx, spec, with_overlays=with_overlays)
-
-    should_apply = apply or (action == "save_apply")
-    if should_apply:
-        spec = system.resolve_host(ctx, spec.host)
+    if apply or action == "save_apply":
+        layers_mod, packages_mod, spec = importlib.import_module(".layers", __package__), importlib.import_module(".packages", __package__), system.resolve_host(ctx, spec.host)
         if res["changed_portage"]:
             portage.apply_portage(ctx, spec, dry_run=False)
-            if res["new_overlays"]:
-                mix_ops.sync_overlays(list(res["new_overlays"]))  # type: ignore[arg-type]
-            if res["did_add_or_use"]:
-                packages.run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
-            if res["did_remove"]:
-                packages.run_prune(ctx, spec, dry_run=False)
-        if res["changed_etc"]:
-            layers.EtcLayer().reconcile(ctx, spec, dry_run=False, explicit=True)
-        if res["changed_services"]:
-            layers.ServicesLayer().reconcile(ctx, spec, dry_run=False, explicit=True)
-    else:
-        print()
-        cmds: list[str] = []
-        if res["changed_portage"]:
-            cmds.append(f"{ctx.prog} bloom portage")
-            if res["did_add_or_use"]:
-                cmds.append(f"{ctx.prog} weave")
-            if res["did_remove"]:
-                cmds.append(f"{ctx.prog} prune")
-        if res["changed_etc"]:
-            cmds.append(f"{ctx.prog} bloom etc")
-        if res["changed_services"]:
-            cmds.append(f"{ctx.prog} bloom services")
-        if cmds:
-            ui.info(f"Next: run '{' && '.join(cmds)}'")
+            res["new_overlays"] and mix_ops.sync_overlays(list(res["new_overlays"]))  # type: ignore[arg-type]
+            res["did_add_or_use"] and packages_mod.run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
+            res["did_remove"] and packages_mod.run_prune(ctx, spec, dry_run=False)
+        [layers_mod.LAYER_MAP[n].reconcile(ctx, spec, dry_run=False, explicit=True) for fl, n in (("changed_etc", "etc"), ("changed_services", "services")) if res[fl]]
+    elif cmds := [c for cond, c in ((res["changed_portage"], f"{ctx.prog} bloom portage"), (res["changed_portage"] and res["did_add_or_use"], f"{ctx.prog} weave"), (res["changed_portage"] and res["did_remove"], f"{ctx.prog} prune"), (res["changed_etc"], f"{ctx.prog} bloom etc"), (res["changed_services"], f"{ctx.prog} bloom services")) if cond]:
+        ui.info(f"\nNext: run '{' && '.join(cmds)}'")
