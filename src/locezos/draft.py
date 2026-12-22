@@ -10,7 +10,7 @@ from .context import Context, HostSpec
 
 class HostDraft:
     def __init__(self, ctx: Context, host: str, host_arch: str, orig: dict, meta: dict) -> None:
-        self._ctx, self.host, self.host_arch, self.reserved_repos, self._orig = ctx, host, host_arch, ctx.reserved_repos, orig
+        self._ctx, self.host, self.host_arch, self.reserved_repos, self._orig, self.is_unified = ctx, host, host_arch, ctx.reserved_repos, orig, False
         self.__dict__.update(copy.deepcopy(orig), **meta, picked_from={}, overlay_pkg_kw={}, _unexcl_pick=set(), _dis_toggle={u: {k for k, d in orig["user_services" if u else "services"].items() if d} for u in (False, True)})
     def __getattr__(self, name: str):
         if (key := "use_rules" if name == "orig_use" else (name[5:] if name.startswith("orig_") else "")) in self._orig:
@@ -46,7 +46,7 @@ class HostDraft:
             "open_tcp": [str(p) for p in net.get("open_tcp_ports", ())], "open_udp": [str(p) for p in net.get("open_udp_ports", ())],
             "fwd_policy": str(net.get("forward_policy", "drop")), "explicit_fwd": "forward_policy" in net and net["forward_policy"] is not None,
         }
-        return cls(ctx, spec.host, mix_ops.detect_host_arch(ctx, spec), orig, {"mixin_pkgs": m_pkgs, "mixin_raw_pkgs": m_raw, "mixin_chains": m_chains, "mixin_services_map": m_sys, "mixin_user_services_map": m_usr, "mixin_net_meta": m_net, "common_overlays": common_ov})
+        return cls(ctx, spec.host, mix_ops.detect_host_arch(ctx, spec), orig, {"is_unified": is_unified, "mixin_pkgs": m_pkgs, "mixin_raw_pkgs": m_raw, "mixin_chains": m_chains, "mixin_services_map": m_sys, "mixin_user_services_map": m_usr, "mixin_net_meta": m_net, "common_overlays": common_ov})
     def _active_chain(self) -> list[str]:
         order: list[str] = []
         seen: set[str] = set()
@@ -128,6 +128,8 @@ class HostDraft:
     def set_use_flags(self, atom: str, raw_flags: str, *, replace: bool = False) -> tuple[bool, str]:
         if (atom := atom.strip()).startswith(("*/*", "-")) or not config.ATOM_RE.match(atom):
             return False, "Invalid atom (profile package.use expects 'cat/pkg', no '*/*')"
+        if self.is_unified and ":" in atom:
+            return False, "Invalid atom (unified [portage.use] forbids ':' syntax)"
         if not (flags := raw_flags.split()):
             if replace:
                 self.use_rules.pop(atom, None)

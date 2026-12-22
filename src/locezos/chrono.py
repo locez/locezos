@@ -15,13 +15,13 @@ import shutil
 import sys
 import tempfile
 
-from . import layers, mixins, packages, portage, realm, system, ui
+from . import grimoire, layers, mixins, packages, portage, realm, system, ui
 from .context import Context, HostSpec
 
 DEFAULT_RINGS_DIR = Path("/var/lib/locezos/rings")
 _RING_FILE_RE, _SHA256_RE = re.compile(r"^ring-(\d+)\.json\Z"), re.compile(r"^[0-9a-f]{64}\Z")
 _sha256_bytes = lambda data: hashlib.sha256(data).hexdigest()
-_binpkg_enabled = lambda spec: (spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file()
+_binpkg_enabled = lambda spec: (spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file() or grimoire.unified_binhost_enabled(spec.host_dir)
 _is_pos_int = lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 1
 _json_print = lambda obj: print(json.dumps(obj, indent=2, ensure_ascii=False))
 _utc_now = lambda fmt="%Y-%m-%dT%H:%M:%SZ": datetime.datetime.now(datetime.timezone.utc).strftime(fmt)
@@ -83,8 +83,19 @@ def _next_ring_id(rings_dir: Path) -> int:
     return max((*ids, *([c] if (c := current_ring_id(rings_dir)) is not None else ())), default=0) + 1
 def _declared_profile_packages(spec: HostSpec) -> list[str]:
     pkgs: set[str] = set()
-    for base in (*spec.active_mixins, spec.prof_dir):
+    for base in spec.active_mixins:
         for ln in system.read_entries(base / "packages"):
+            if not ln.startswith(("-*", "*")):
+                pkgs.discard(ln[1:]) if ln.startswith("-") else pkgs.add(ln)
+    if grimoire.is_unified_host(spec.host_dir):
+        pt = grimoire.load_host_toml(spec.host_dir).get("portage")
+        if isinstance(pt, dict):
+            if isinstance(excls := pt.get("exclude"), list):
+                pkgs.difference_update(ex for ex in excls if isinstance(ex, str) and ex)
+            if isinstance(added := pt.get("packages"), list):
+                pkgs.update(a for raw in added if isinstance(raw, str) and (a := raw.partition("::")[0]) and not a.startswith(("-*", "*")))
+    else:
+        for ln in system.read_entries(spec.prof_dir / "packages"):
             if not ln.startswith(("-*", "*")):
                 pkgs.discard(ln[1:]) if ln.startswith("-") else pkgs.add(ln)
     return sorted(pkgs)

@@ -332,12 +332,23 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
         shutil.rmtree(host_dir / "binrepos.conf")
     host_toml, src_toml = host_dir / "host.toml", (src_spec.host_dir / "host.toml" if src_spec else None)
     if src_toml and src_toml.is_file():
-        if src_toml.resolve() != host_toml.resolve():
-            shutil.copyfile(src_toml, host_toml)
-        if ssh_port != 22:
-            src_cfg = system.load_toml(src_toml)
-            net = src_cfg.get("network", {}) if isinstance(src_cfg.get("network"), dict) else {}
-            mix_ops.write_host_network_config(ctx, system.resolve_host(ctx, name), ssh_port=ssh_port, open_tcp_ports=[str(p) for p in net.get("open_tcp_ports", ())], open_udp_ports=[str(p) for p in net.get("open_udp_ports", ())], forward_policy=str(net.get("forward_policy", "drop")), explicit_forward_policy=("forward_policy" in net and net["forward_policy"] is not None))
+        src_cfg = system.load_toml(src_toml)
+        if grimoire.is_unified_data(src_cfg):
+            carried = {k: (dict(src_cfg[k]) if isinstance(src_cfg[k], dict) else src_cfg[k]) for k in ("system", "users", "network", "storage") if k in src_cfg}
+            if isinstance(sys_c := carried.get("system"), dict) and "hostname" in sys_c:
+                sys_c["hostname"] = name
+            if ssh_port != 22:
+                net_c = dict(carried.get("network") or {}) if isinstance(carried.get("network"), dict) else {}
+                net_c["ssh_port"] = ssh_port
+                carried["network"] = net_c
+            hdr = "# Declarative host parameters (cross-module wiring for hardening/nftables/fail2ban/sshd)\n"
+            _write_file(host_toml, (hdr + grimoire.dump_host_toml(carried)) if carried else None)
+        else:
+            if src_toml.resolve() != host_toml.resolve():
+                shutil.copyfile(src_toml, host_toml)
+            if ssh_port != 22:
+                net = src_cfg.get("network", {}) if isinstance(src_cfg.get("network"), dict) else {}
+                mix_ops.write_host_network_config(ctx, system.resolve_host(ctx, name), ssh_port=ssh_port, open_tcp_ports=[str(p) for p in net.get("open_tcp_ports", ())], open_udp_ports=[str(p) for p in net.get("open_udp_ports", ())], forward_policy=str(net.get("forward_policy", "drop")), explicit_forward_policy=("forward_policy" in net and net["forward_policy"] is not None))
     else:
         _write_file(host_toml, f"# Declarative host parameters (cross-module wiring for hardening/nftables/fail2ban/sshd)\n[network]\nssh_port = {ssh_port}\n" if ssh_port != 22 else None)
     if required_overlays and with_ov:

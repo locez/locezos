@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, system, ui
+from . import config, grimoire, system, ui
 from .context import Context
 
 def detect_local_ssh_pubkey(spec: str | None) -> str | None:
@@ -51,11 +51,13 @@ def _rsync_host_paths(ctx: Context, target: str, port: int, host_name: str, remo
     if not push:
         for d in ("hosts", "profiles/hosts"):
             (ctx.garden_root / d).mkdir(parents=True, exist_ok=True)
-    for local_src, rem_path, local_dst in (
-        (ctx.garden_root / "hosts" / host_name, f"{remote_rel_dir}/hosts/{'' if push else host_name}", ctx.garden_root / "hosts"),
-        (ctx.garden_root / "profiles/hosts" / host_name, f"{remote_rel_dir}/profiles/hosts/{'' if push else host_name}", ctx.garden_root / "profiles/hosts"),
-        (ctx.garden_root / "profiles/profiles.desc", f"{remote_rel_dir}/profiles/profiles.desc", ctx.garden_root / "profiles/profiles.desc"),
+    for local_src, rem_path, local_dst, required in (
+        (ctx.garden_root / "hosts" / host_name, f"{remote_rel_dir}/hosts/{'' if push else host_name}", ctx.garden_root / "hosts", True),
+        (ctx.garden_root / "profiles/hosts" / host_name, f"{remote_rel_dir}/profiles/hosts/{'' if push else host_name}", ctx.garden_root / "profiles/hosts", False),
+        (ctx.garden_root / "profiles/profiles.desc", f"{remote_rel_dir}/profiles/profiles.desc", ctx.garden_root / "profiles/profiles.desc", False),
     ):
+        if push and not required and not local_src.exists():
+            continue
         rem = f"{target}:{shlex.quote(rem_path)}"
         system.run(["rsync", "-az", "-e", ssh_rsh, "--", *((str(local_src), rem) if push else (rem, str(local_dst)))], check=push)
 
@@ -139,7 +141,7 @@ def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
     ui.ok(f"Connected: OS={remote_id} · arch={remote_arch} · hostname={remote_hn or host_name} · host_config={host_name}")
     if remote.get("HAS_KEYS") != "1" and not need_reinstall and not pubkey:
         ui.warn("Remote ~/.ssh/authorized_keys is empty; ensure key auth works before enabling SSH password hardening")
-    local_exists = (ctx.garden_root / "hosts" / host_name).is_dir() and (ctx.garden_root / "profiles/hosts" / host_name).is_dir()
+    local_exists = (hdir := ctx.garden_root / "hosts" / host_name).is_dir() and ((ctx.garden_root / "profiles/hosts" / host_name).is_dir() or grimoire.is_unified_host(hdir))
     if args.dry_run:
         ui.heading("Deployment plan")
         ui.warn(f"[REINSTALL] Wipe & install Gentoo (systemd) via bin456789/reinstall ({config.REINSTALL_URLS[args.binhost]})") if need_reinstall else ui.ok("Remote is already Gentoo — skipping reinstall (in-place deployment)")

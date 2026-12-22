@@ -1,11 +1,13 @@
 """Executable formal-verification & bounded-model-checking suite for LocezOS invariants.
 
-Encodes all 64 formal invariants specified in `docs/INVARIANTS.md`:
+Encodes all 70 formal invariants specified in `docs/INVARIANTS.md`:
   - 16 baseline-proved invariants (`TestProvedInvariants`)
   - 33 regression & counterexample invariants (`TestCounterexampleInvariants`, covering
     `CE-01`..`CE-23` and Wave-2 regressions `NEW-CE-01`..`NEW-CE-06`)
   - 15 Phase-4 ("Garden Awakening") modern OS invariants (`TestModernOSInvariants`,
-    `INV-M1`..`INV-M15`, including open counterexamples `CE-M1`..`CE-M6`).
+    `INV-M1`..`INV-M15`, covering resolved `CE-M1`..`CE-M6` & 29-module/31-cmd closure)
+  - 6 Phase-5 ("Grimoire" unified single-file `host.toml`) invariants
+    (`TestGrimoireInvariants`, `INV-G1`..`INV-G6`).
 
 Completely hermetic: runs in temporary directories with zero mutations to `/etc` or the repo.
 """
@@ -44,6 +46,7 @@ from locezos import (
     doctor,
     draft,
     fleet,
+    grimoire,
     hardware,
     init_host,
     layers,
@@ -1775,25 +1778,32 @@ class TestModernOSInvariants(unittest.TestCase):
         self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
         self.assertIn("[dry-run]", cp_ok.stdout)
 
-    def test_inv_m15_phase4_closure_28_modules_30_cmds_24_mixins_6_presets(self) -> None:
-        # 1. Exactly 28 Python modules with acyclic DAG and zero encapsulation violations
+    def test_inv_m15_closure_29_modules_31_cmds_24_mixins_6_presets(self) -> None:
+        # 1. Exactly 29 Python modules (incl. grimoire) with acyclic DAG and zero encapsulation violations
         py_mods = sorted(p.stem for p in config.PACKAGE_ROOT.glob("*.py"))
-        self.assertEqual(len(py_mods), 28, f"Expected 28 modules, got {len(py_mods)}: {py_mods}")
+        self.assertEqual(len(py_mods), 29, f"Expected 29 modules, got {len(py_mods)}: {py_mods}")
+        self.assertIn("grimoire", py_mods)
         t_proved = TestProvedInvariants()
         graph, func_local, priv_from, priv_attr = t_proved._scan_pkg_ast()
-        self.assertEqual(len(graph), 28)
+        self.assertEqual(len(graph), 29)
         self.assertEqual((func_local, priv_from, priv_attr), ([], [], []))
 
-        # 2. Exactly 30 CLI subcommands resolving to callable handlers & dynamic completions for all 7 new commands
+        # 2. Exactly 31 CLI subcommands resolving to callable handlers & dynamic completions
         p = cli.build_parser()
         sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
-        self.assertEqual(len(sub.choices), 30)
-        for new_cmd in ("awaken", "rings", "rewind", "veil", "amber", "bouquet", "wish"):
+        self.assertEqual(len(sub.choices), 31)
+        for new_cmd in ("awaken", "rings", "rewind", "veil", "amber", "bouquet", "wish", "distill"):
             self.assertIn(new_cmd, sub.choices)
             self.assertTrue(callable(cli.resolve_handler(sub.choices[new_cmd].get_default("handler"))))
         bloom_targets = [v for v, _ in completions.compute_completions(["bloom"], "")]
         self.assertIn("realm", bloom_targets)
         self.assertIn("veil", bloom_targets)
+        distill_opts = [v for v, _ in completions.compute_completions(["distill"], "-")]
+        for opt in ("--dry-run", "--show-compiled", "--prune-legacy", "--out", "--json"):
+            self.assertIn(opt, distill_opts)
+        self.assertIn("--unified", [v for v, _ in completions.compute_completions(["init"], "--u")])
+        self.assertIn("--classic", [v for v, _ in completions.compute_completions(["wish"], "--c")])
+        self.assertIn("--single-file", [v for v, _ in completions.compute_completions(["bouquet"], "--s")])
 
         # 3. Exactly 24 upstream mixins & 6 presets passing strict lint + tailscale UDP 41641 auto-open
         real_ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
@@ -1815,6 +1825,8 @@ class TestModernOSInvariants(unittest.TestCase):
             for pname in sorted(presets):
                 ns = cli.parse_cli_args(p, ["init", "--host", f"h-{pname}", "--portable", "--arch", "amd64", "--preset", pname, "--with-overlays"])
                 _quiet(init_host.cmd_init, gctx, ns)
+                ns_u = cli.parse_cli_args(p, ["init", "--unified", "--host", f"u-{pname}", "--portable", "--arch", "amd64", "--preset", pname])
+                _quiet(init_host.cmd_init, gctx, ns_u)
             self.assertEqual(mixins.lint_repo(gctx, t, is_upstream=False), [])
             # tailscale + hardening auto-opens UDP 41641 in nftables.conf.tmpl
             (t / "profiles/hosts/h-minimal/parent").write_text(
@@ -1827,6 +1839,525 @@ class TestModernOSInvariants(unittest.TestCase):
                 config.REPO_ROOT / "profiles/mixins/hardening/etc/nftables.conf.tmpl",
             ).decode("utf-8")
             self.assertIn("udp dport 41641 accept", nft)
+
+
+def _reverse_dict(obj: object) -> object:
+    return {k: _reverse_dict(obj[k]) for k in reversed(list(obj))} if isinstance(obj, dict) else obj
+
+
+def _make_pure_unified_host(base: Path, host: str = "uni", data: dict | None = None) -> tuple[Context, Path, dict]:
+    ctx, _, _ = _make_modern_ctx(base, host="seed")
+    hdir = ctx.garden_root / "hosts" / host
+    hdir.mkdir(parents=True, exist_ok=True)
+    manifest = data if data is not None else {
+        "host": {"arch": "amd64", "mixins": ["base", "tools"]},
+        "hardware": {"cpu_flags": ["aes", "avx2"], "video_cards": ["amdgpu"], "make_jobs": 8, "emerge_jobs": 4, "v3": True, "binhost": "official"},
+        "portage": {"packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi"]}},
+        "services": {"enable": ["sshd.service"], "eselect": {"editor": "vi"}},
+        "system": {"hostname": host, "timezone": "UTC", "locale": "en_US.UTF-8", "keymap": "us", "kernel": "bin"},
+        "users": {"alice": {"groups": ["wheel"], "shell": "/usr/bin/fish", "sudo": "wheel", "ssh_keys": ["github:alice"]}},
+        "network": {"ssh_port": 2222, "open_tcp_ports": [443], "forward_policy": "drop"},
+        "storage": {"trim": True, "btrfs_snapshots": "snapper"},
+        "etc": {"motd": {"content": "hello\nworld\n", "mode": "0644"}},
+    }
+    (hdir / "host.toml").write_text(grimoire.dump_host_toml(manifest), encoding="utf-8")
+    return ctx, hdir, manifest
+
+
+class TestGrimoireInvariants(unittest.TestCase):
+    """6 Phase-5 formal invariants (`INV-G1`..`INV-G6`) verifying single-file `host.toml` (`grimoire.py`) & Wave 5B wiring."""
+
+    def test_inv_g1_compile_determinism_and_portage_profile_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, hdir, _ = _make_pure_unified_host(base, "uni")
+            (hdir / "assets").mkdir()
+            (hdir / "assets/app.conf").write_text("KEY=1\n", encoding="utf-8")
+            manifest = {
+                "host": {"arch": "amd64", "mixins": ["base", "tools"]},
+                "hardware": {"cpu_flags": ["aes", "avx2"], "video_cards": ["amdgpu", "radeonsi"], "input_devices": ["libinput"], "l10n": ["en"], "make_jobs": 8, "emerge_jobs": 4, "v3": True, "binhost": "ustc", "gentoo_mirror": "ustc"},
+                "portage": {
+                    "packages": ["app-misc/zeta", "app-misc/alpha::guru", "app-misc/beta::locez"],
+                    "exclude": ["app-misc/mc"],
+                    "overlays": {"zebra": "https://example.invalid/z.git", "guru": "https://example.invalid/g.git"},
+                    "use": {"z/b": ["vulkan", "-dvd", "vaapi"], "a/z": ["-x", "a"]},
+                    "keywords": {"*/*::locez": "~amd64", "app-misc/custom": ["~amd64"]},
+                    "mask": ["z/broken", "a/broken"],
+                    "make_conf": {"Z_VAR": "1", "FEATURES": "ccache"},
+                    "make_defaults": {"Z_DEF": "1", "USE": "wayland"},
+                },
+                "services": {"enable": ["sshd"], "disable": ["bluetooth"], "user_enable": ["pipewire"], "eselect": {"zmod": "1", "amod": "2"}},
+                "etc": {"z.conf": {"content": "z\n"}, "a.conf": {"source": "assets/app.conf"}},
+            }
+            c1 = grimoire.compile_host_manifest(ctx, "uni", manifest)
+            c2 = grimoire.compile_host_manifest(ctx, "uni", _reverse_dict(manifest))  # type: ignore[arg-type]
+            self.assertEqual(c1, c2, "compile_host_manifest must be deterministic across repeated calls & dict key order")
+
+            # Compiled profile files must pass strict Gentoo Portage profile syntax lint with 0 issues
+            pdir = ctx.garden_root / "profiles/hosts/uni_compiled"
+            pdir.mkdir(parents=True)
+            for rel, payload in c1.profile_files.items():
+                (pdir / rel).write_bytes(payload)
+            prof_issues: list[tuple[str, str, str]] = []
+            mixins._lint_profile_dir(ctx, ctx.garden_root, pdir, prof_issues)
+            self.assertEqual(prof_issues, [], f"Compiled profile failed Portage profile lint: {prof_issues}")
+
+            # Packages strips ::overlay in profile packages; 00-overlays is comment-documented & deduplicated
+            pkg_lines = [ln for ln in c1.profile_files["packages"].decode("utf-8").splitlines() if ln and not ln.startswith("#")]
+            self.assertIn("app-misc/alpha", pkg_lines)
+            self.assertIn("-app-misc/mc", pkg_lines)
+            self.assertFalse(any("::" in ln or "*" in ln for ln in pkg_lines))
+            kw_text = c1.portage_files["package.accept_keywords/00-overlays"].decode("utf-8")
+            self.assertTrue(kw_text.splitlines()[0].startswith("# "))
+            self.assertIn("# Declared package keywords from host.toml", kw_text)
+            self.assertIn("app-misc/alpha::guru ~amd64", kw_text)
+            self.assertIn("*/*::locez ~amd64", kw_text)
+            self.assertNotIn("app-misc/beta::locez", kw_text, "explicit */*::locez must suppress redundant single-pkg keyword")
+
+            # Forbidden Portage profile syntax MUST be rejected by lint_unified_manifest & compile_host_manifest
+            bad_manifests = [
+                {"host": {"arch": "amd64"}, "portage": {"packages": ["*/*"]}},
+                {"host": {"arch": "amd64"}, "portage": {"packages": ["*/foo"]}},
+                {"host": {"arch": "amd64"}, "portage": {"packages": ["-app-misc/mc"]}},
+                {"host": {"arch": "amd64"}, "portage": {"exclude": ["*/*"]}},
+                {"host": {"arch": "amd64"}, "portage": {"mask": ["*/broken"]}},
+                {"host": {"arch": "amd64"}, "portage": {"use": {"*/*": ["vaapi"]}}},
+                {"host": {"arch": "amd64"}, "portage": {"use": {"*/mpv": ["vaapi"]}}},
+                {"host": {"arch": "amd64"}, "portage": {"use": {"media-video/mpv:0": ["vaapi"]}}},
+                {"host": {"arch": "amd64"}, "portage": {"use": {"media-video/mpv": ["VIDEO_CARDS:amdgpu"]}}},
+                {"host": {"arch": "amd64"}, "portage": {"use": {"media-video/mpv": ["VIDEO_CARDS: amdgpu"]}}},
+                {"host": {"arch": "amd64"}, "portage": {"keywords": {"*/*": "~amd64"}}},
+                {"host": {"arch": "amd64"}, "portage": {"keywords": {"*/foo::guru": "~amd64"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"bad_lower": "1"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"USE": 'unclosed"'}}},
+                {"host": {"arch": "amd64", "base_profile": "../../etc/passwd"}},
+            ]
+            for bm in bad_manifests:
+                issues = grimoire.lint_unified_manifest(bm)
+                self.assertTrue(any(s == "ERROR" for s, _ in issues), f"Expected ERROR for forbidden Portage syntax: {bm!r}")
+                with self.assertRaises(ValueError, msg=f"compile_host_manifest must reject {bm!r}"):
+                    grimoire.compile_host_manifest(ctx, "uni", bm)
+
+    def test_inv_g2_etc_mutex_containment_modes_and_privacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, hdir, _ = _make_pure_unified_host(base, "uni")
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "secret.conf").write_text("OUTSIDE\n", encoding="utf-8")
+            (hdir / "assets").mkdir()
+            (hdir / "assets/exec.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            (hdir / "assets/exec.sh").chmod(0o777)
+            (hdir / "assets/cfg.conf.tmpl").write_text("h=$host p=$ssh_port\n", encoding="utf-8")
+            (hdir / "assets/cfg.conf.tmpl").chmod(0o640)
+            (hdir / "assets/leaf_escape").symlink_to(outside / "secret.conf")
+            (hdir / "esc_dir").symlink_to(outside)
+
+            # 1. Mutual exclusion, invalid modes, duplicate .tmpl targets, traversal & symlink escape
+            bad_etc_cases = [
+                {"a.conf": {"content": "x", "source": "assets/exec.sh"}},
+                {"a.conf": {}},
+                {"a.conf": {"mode": "0644"}},
+                {"a.conf": {"content": 123}},
+                {"a.conf": {"content": "x", "mode": "0999"}},
+                {"a.conf": {"content": "x", "mode": 644}},
+                {"a.conf": {"content": "x", "mode": True}},
+                {"a.conf": {"content": "x"}, "a.conf.tmpl": {"content": "y"}},
+                {"../escape.conf": {"content": "x"}},
+                {"/etc/passwd": {"content": "x"}},
+                {"sub/../escape.conf": {"content": "x"}},
+                {"sub/./a.conf": {"content": "x"}},
+                {"a\\b.conf": {"content": "x"}},
+                {"dir/": {"content": "x"}},
+                {"bad\x00.conf": {"content": "x"}},
+                {"bad\n.conf": {"content": "x"}},
+                {".tmpl": {"content": "x"}},
+                {"s.conf": {"source": "../outside/secret.conf"}},
+                {"s.conf": {"source": "/etc/passwd"}},
+                {"s.conf": {"source": "assets/missing.conf"}},
+                {"s.conf": {"source": "assets/leaf_escape"}},
+                {"s.conf": {"source": "esc_dir/secret.conf"}},
+            ]
+            for etc_tbl in bad_etc_cases:
+                dm = {"host": {"arch": "amd64", "mixins": ["base"]}, "etc": etc_tbl}
+                issues = grimoire.lint_unified_manifest(dm, host_dir=hdir)
+                self.assertTrue(any(s == "ERROR" for s, _ in issues), f"Expected ERROR for bad [etc]: {etc_tbl!r}")
+                with self.assertRaises(ValueError, msg=f"compile_host_manifest must reject bad [etc]: {etc_tbl!r}"):
+                    grimoire.compile_host_manifest(ctx, "uni", dm)
+
+            # 2. Octal mode & 0o755 inheritance / override + .tmpl rendering
+            good_etc = {
+                "host": {"arch": "amd64", "mixins": ["base"]},
+                "network": {"ssh_port": 2222},
+                "etc": {
+                    "profile.d/exec.sh": {"source": "assets/exec.sh"},
+                    "profile.d/restricted.sh": {"source": "assets/exec.sh", "mode": "0600"},
+                    "sudoers.d/90-test": {"content": "alice ALL=(ALL) ALL\n", "mode": "0440"},
+                    "app/masked.conf": {"content": "ok\n", "mode": "4777"},
+                    "app/cfg.conf": {"source": "assets/cfg.conf.tmpl"},
+                    "app/inline.conf.tmpl": {"content": "host=$host port=$ssh_port\n"},
+                },
+            }
+            (hdir / "host.toml").write_text(grimoire.dump_host_toml(good_etc), encoding="utf-8")
+            compiled = grimoire.compile_host_manifest(ctx, "uni", good_etc)
+            self.assertEqual(compiled.inline_etc["profile.d/exec.sh"][1], 0o755)
+            self.assertEqual(compiled.inline_etc["profile.d/restricted.sh"][1], 0o600)
+            self.assertEqual(compiled.inline_etc["sudoers.d/90-test"][1], 0o440)
+            self.assertEqual(compiled.inline_etc["app/masked.conf"][1], 0o755)
+            self.assertEqual(compiled.inline_etc["app/cfg.conf"][1], 0o640)
+            self.assertIn("app/cfg.conf", compiled.etc_templates)
+            self.assertIn("app/inline.conf", compiled.etc_templates)
+            etc_root = base / "live_etc"
+            etc_root.mkdir()
+            by_rel = {
+                ch.dst.relative_to(etc_root).as_posix(): ch
+                for ch in layers.plan_etc(ctx, system.resolve_host(ctx, "uni"), etc_root=etc_root)
+            }
+            self.assertEqual(by_rel["app/cfg.conf"].content, b"h=uni p=2222\n")
+            self.assertEqual(by_rel["app/inline.conf"].content, b"host=uni port=2222\n")
+            self.assertEqual(by_rel["profile.d/restricted.sh"].mode, 0o600)
+
+            # 3. Privacy scanning of BOTH inline content AND external source files in lint_repo & export_bouquet
+            leaks = (
+                ("ip", "gateway = 192.168.1.42\n"),
+                ("pem", "-----BEGIN RSA PRIVATE KEY-----\nabc\n"),
+                ("token", "tok = ghp_1234567890abcdefghij1234567890\n"),
+                ("uuid", "disk = 12345678-1234-1234-1234-123456789abc\n"),
+                ("age", "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n"),
+            )
+            for tag, payload in leaks:
+                d_in = {"host": {"arch": "amd64", "mixins": ["base"]}, "etc": {"app.conf": {"content": payload}}}
+                (hdir / "host.toml").write_text(grimoire.dump_host_toml(d_in), encoding="utf-8")
+                self.assertTrue(
+                    any(s == "WARN" and "hosts/uni/host.toml" in loc for s, loc, _ in mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)),
+                    f"lint_repo missed inline [etc] {tag} leak",
+                )
+                for dest in (base / f"bq_in_{tag}", base / f"bq_in_{tag}.tar.gz"):
+                    with self.assertRaises(ValueError, msg=f"export_bouquet missed inline {tag} leak"):
+                        amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), dest, include_lock=False)
+                    self.assertFalse(dest.exists())
+
+                (hdir / "assets/leak.conf").write_text(payload, encoding="utf-8")
+                d_src = {"host": {"arch": "amd64", "mixins": ["base"]}, "etc": {"app.conf": {"source": "assets/leak.conf"}}}
+                (hdir / "host.toml").write_text(grimoire.dump_host_toml(d_src), encoding="utf-8")
+                self.assertTrue(
+                    any(s == "WARN" and "assets/leak.conf" in loc for s, loc, _ in mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)),
+                    f"lint_repo missed [etc].source {tag} leak",
+                )
+                for dest in (base / f"bq_src_{tag}", base / f"bq_src_{tag}.tar.gz"):
+                    with self.assertRaises(ValueError, msg=f"export_bouquet missed [etc].source {tag} leak"):
+                        amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), dest, include_lock=False)
+                    self.assertFalse(dest.exists())
+
+            # 4. CE-G4: symlinked parent directory -> secrets/ MUST NOT leak files under secrets/ in export_bouquet
+            (hdir / "secrets").mkdir()
+            (hdir / "secrets/plain.txt").write_text("TOP_SECRET_PLAIN\n", encoding="utf-8")
+            (hdir / "link_to_sec").symlink_to(hdir / "secrets")
+            d_sec = {"host": {"arch": "amd64", "mixins": ["base"]}, "etc": {"leak.conf": {"source": "link_to_sec/plain.txt"}}}
+            (hdir / "host.toml").write_text(grimoire.dump_host_toml(d_sec), encoding="utf-8")
+            bq_sec = base / "bq_sec_dir"
+            try:
+                res = amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), bq_sec, include_lock=False)
+            except ValueError:
+                self.assertFalse(bq_sec.exists())
+            else:
+                self.assertFalse(
+                    any("secrets/" in f for f in res["files"]) or (bq_sec / "hosts/uni/secrets/plain.txt").exists(),
+                    f"CE-G4: export_bouquet leaked secrets/ via symlinked parent dir in [etc].source: {res['files']}",
+                )
+
+    def test_inv_g3_zero_shell_injection_and_jobs_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _, _ = _make_pure_unified_host(base, "uni")
+            marker = base / "pwn_marker"
+
+            # 1. Standard injection vectors in [hardware], [portage.make_conf], [portage.make_defaults]
+            bad_cases = [
+                {"host": {"arch": "amd64"}, "hardware": {"cpu_flags": ["$(id)"]}},
+                {"host": {"arch": "amd64"}, "hardware": {"video_cards": ["amdgpu;id"]}},
+                {"host": {"arch": "amd64"}, "hardware": {"input_devices": ["libinput`id`"]}},
+                {"host": {"arch": "amd64"}, "hardware": {"l10n": ['en" ; id']}},
+                {"host": {"arch": "amd64"}, "hardware": {"binhost": "official;id"}},
+                {"host": {"arch": "amd64"}, "hardware": {"gentoo_mirror": "https://example.invalid/$(id)"}},
+                {"host": {"arch": "amd64"}, "hardware": {"gentoo_mirror": "https://example.invalid/a;id"}},
+                {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": "$(id)"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": "`id`"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": 'a"; id #'}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": "a\nid"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": "a\x00b"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"USE": "$(id)"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"USE": "`id`"}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"USE": 'a"; id #'}}},
+                {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"USE": "a\nid"}}},
+                # Strict jobs bounds & bool rejection
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": True}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": False}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 0}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": -2}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": "4"}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": True}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": False}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": 0}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": -1}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": 5}},
+                {"host": {"arch": "arm64"}, "hardware": {"v3": True}},
+                {"host": {"arch": "amd64"}, "hardware": {"v3": 1}},
+            ]
+            for bm in bad_cases:
+                issues = grimoire.lint_unified_manifest(bm)
+                self.assertTrue(any(s == "ERROR" for s, _ in issues), f"Expected ERROR for {bm!r}")
+                with self.assertRaises(ValueError):
+                    grimoire.compile_host_manifest(ctx, "uni", bm)
+
+            # 2. CE-G1: backslash escape-out-of-double-quotes shell injection in make_conf & make_defaults
+            for sec in ("make_conf", "make_defaults"):
+                bs_manifest = {
+                    "host": {"arch": "amd64", "mixins": ["base"]},
+                    "portage": {sec: {"AAA_SAFE": "foo\\", "BBB_EXEC": f"; touch {marker} #"}},
+                }
+                bs_issues = grimoire.lint_unified_manifest(bs_manifest)
+                self.assertTrue(
+                    any(s == "ERROR" for s, _ in bs_issues),
+                    f"CE-G1: lint_unified_manifest accepted backslash shell injection in [portage.{sec}]: {bs_manifest!r}",
+                )
+                with self.assertRaises(ValueError, msg=f"CE-G1: compile_host_manifest accepted backslash injection in {sec}"):
+                    c_bad = grimoire.compile_host_manifest(ctx, "uni", bs_manifest)
+                    payload = (c_bad.portage_files["make.conf"] if sec == "make_conf" else c_bad.profile_files["make.defaults"]).decode("utf-8")
+                    subprocess.run(["sh", "-c", payload], check=False, capture_output=True)
+                self.assertFalse(marker.exists(), f"CE-G1: compiled {sec} executed injected touch command!")
+
+            # 3. CE-G2: emerge_jobs > default make_jobs (2) when make_jobs is omitted
+            omitted_mj = {"host": {"arch": "amd64"}, "hardware": {"emerge_jobs": 8}}
+            omitted_issues = grimoire.lint_unified_manifest(omitted_mj)
+            self.assertTrue(
+                any(s == "ERROR" for s, _ in omitted_issues),
+                "CE-G2: emerge_jobs=8 with omitted make_jobs (default=2) must be rejected so 1 <= emerge_jobs <= make_jobs holds",
+            )
+            with self.assertRaises(ValueError, msg="CE-G2: compile_host_manifest must reject emerge_jobs > default make_jobs"):
+                grimoire.compile_host_manifest(ctx, "uni", omitted_mj)
+
+    def test_inv_g4_dump_host_toml_lossless_roundtrip_totality(self) -> None:
+        samples = [
+            {
+                "host": {"arch": "amd64", "base_profile": config.BASE_PROFILE["amd64"], "mixins": ["base", "tools"]},
+                "hardware": {"cpu_flags": ["aes", "avx2"], "make_jobs": 8, "emerge_jobs": 4, "v3": True, "binhost": "official"},
+                "portage": {"packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi", "-dvd"]}, "keywords": {"*/*::locez": "~amd64"}},
+                "services": {"enable": ["sshd.service"], "eselect": {"editor": "vi"}},
+                "system": {"hostname": "uni", "timezone": "UTC", "locale": "en_US.UTF-8", "keymap": "us"},
+                "users": {"alice": {"groups": ["wheel"], "shell": "/usr/bin/fish", "sudo": "wheel", "ssh_keys": ['ssh-ed25519 AAAA "quoted" \\path']}},
+                "network": {"ssh_port": 2222, "open_tcp_ports": [80, 443], "open_udp_ports": ["61001-61999"], "forward_policy": "drop"},
+                "storage": {"trim": True, "btrfs_snapshots": "auto"},
+                "etc": {
+                    "a/b.conf": {"content": "line1\nline2\n", "mode": "0644"},
+                    "sysctl.d/99-bbr.conf": {"content": "net.ipv4.tcp_congestion_control = bbr\n"},
+                    'weird "quoted"\\key.conf': {"content": "ctrl:\r\n\x00\x07\x1f\x7f\tend\nunicode: ✿ 中文\n"},
+                },
+            },
+            {"a": {"b": {}}, "c": {}, "dotted.key": {"nested.sub": {"x": 0, "neg": -7, "flag": False}}},
+            # CE-G3: multiline strings ending in triple quotes (e.g. Python docstrings in [etc."..."])
+            {"host": {"arch": "amd64"}, "etc": {"profile.d/doc.py": {"content": 'def f():\n    """doc"""'}}},
+            {"host": {"arch": "amd64"}, "etc": {"a/b.conf": {"content": 'a\n"""'}}},
+            {"host": {"arch": "amd64"}, "etc": {"a/b.conf": {"content": 'a\n""""""'}}},
+            {"host": {"arch": "amd64"}, "etc": {"a/b.conf": {"content": 'a\n\\"""'}}},
+        ]
+        for idx, sample in enumerate(samples):
+            try:
+                dumped = grimoire.dump_host_toml(sample)
+            except ValueError as exc:
+                self.fail(f"CE-G3: dump_host_toml failed lossless round-trip on sample #{idx} ({sample!r}): {exc}")
+            parsed = tomllib.loads(dumped)
+            self.assertEqual(parsed, sample)
+            self.assertEqual(grimoire.dump_host_toml(parsed), dumped, "dump_host_toml must be canonically idempotent")
+
+    def test_inv_g5_distill_threshold_compilation_parity_and_prune_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _, _ = _make_modern_ctx(base, host="legacy")
+            # Also add a sibling host in profiles.desc to verify no prefix collision on prune
+            desc = ctx.garden_root / "profiles/profiles.desc"
+            desc.write_text(desc.read_text(encoding="utf-8") + "amd64   hosts/legacy-02       exp\n", encoding="utf-8")
+            hdir, pdir = ctx.garden_root / "hosts/legacy", ctx.garden_root / "profiles/hosts/legacy"
+            (pdir / "packages").write_text("app-misc/ripgrep\n-app-misc/mc\n", encoding="utf-8")
+            (pdir / "package.use").write_text("media-video/mpv vaapi -dvd\n", encoding="utf-8")
+            (pdir / "package.mask").write_text("app-misc/bad\n", encoding="utf-8")
+            (pdir / "make.defaults").write_text('CPU_FLAGS_X86="aes avx2"\nVIDEO_CARDS="-* amdgpu"\nUSE="wayland"\n', encoding="utf-8")
+            (hdir / "make.conf").write_text('MAKEOPTS="-j8 -l8"\nEMERGE_DEFAULT_OPTS="--jobs 4 --load-average=8 --ask --verbose"\nFEATURES="ccache"\n', encoding="utf-8")
+            (hdir / "repos.conf").mkdir()
+            (hdir / "repos.conf/guru.conf").write_text("[guru]\nlocation = /var/db/repos/guru\nsync-type = git\nsync-uri = https://example.invalid/guru.git\n", encoding="utf-8")
+            (hdir / "binrepos.conf").mkdir()
+            (hdir / "binrepos.conf/gentoobinhost.conf").write_text("[gentoobinhost]\nsync-uri = https://mirrors.ustc.edu.cn/gentoo/releases/amd64/binpackages/23.0/x86-64-v3\n", encoding="utf-8")
+            (hdir / "package.accept_keywords").mkdir()
+            (hdir / "package.accept_keywords/00-overlays").write_text("# overlay\n*/*::guru ~amd64\n", encoding="utf-8")
+            (hdir / "package.accept_keywords/zz-autounmask").write_text("# inbox\n", encoding="utf-8")
+            (hdir / "services").write_text("sshd.service\n-bluetooth.service\n", encoding="utf-8")
+            (hdir / "user-services").write_text("pipewire.service\n", encoding="utf-8")
+            (hdir / "eselect").write_text("editor vi\n", encoding="utf-8")
+            (hdir / "host.toml").write_text('[system]\nhostname = "legacy"\ntimezone = "UTC"\n\n[network]\nssh_port = 2222\n', encoding="utf-8")
+            (hdir / "veil.pub").write_text("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n", encoding="utf-8")
+            (hdir / "secrets").mkdir()
+            (hdir / "secrets/db.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n", encoding="utf-8")
+            (hdir / "kernel").mkdir()
+            (hdir / "kernel/config").write_text("CONFIG_TEST=y\n", encoding="utf-8")
+
+            etc_d = hdir / "etc/sub"
+            etc_d.mkdir(parents=True)
+            (etc_d / "inline_16l.conf").write_text("".join(f"L{i}\n" for i in range(16)), encoding="utf-8")
+            (etc_d / "inline_16l.conf").chmod(0o600)
+            (etc_d / "over_17l.conf").write_text("".join(f"L{i}\n" for i in range(17)), encoding="utf-8")
+            (etc_d / "over_17l.conf").chmod(0o750)
+            (etc_d / "exact_1k.conf").write_text("a" * 1024, encoding="utf-8")
+            (etc_d / "over_1k.conf").write_text("a" * 1025, encoding="utf-8")
+            (etc_d / "bin.dat").write_bytes(b"\x00\x01\x02BIN")
+            (etc_d / "bad_utf8.dat").write_bytes(b"\xff\xfe\xfd")
+
+            spec_before = system.resolve_host(ctx, "legacy")
+            etc_before = {
+                k.as_posix(): (system.read_etc_content(ctx, spec_before, v), system.desired_mode(v))
+                for k, v in system.collect_etc_map(spec_before).items()
+            }
+
+            # 1. Smart threshold & compilation parity
+            distilled = grimoire.distill_legacy_host(ctx, "legacy")
+            etc_sec = distilled["etc"]
+            self.assertIn("content", etc_sec["sub/inline_16l.conf"])
+            self.assertEqual(etc_sec["sub/inline_16l.conf"]["mode"], "0600")
+            self.assertEqual(etc_sec["sub/over_17l.conf"], {"source": "etc/sub/over_17l.conf"})
+            self.assertIn("content", etc_sec["sub/exact_1k.conf"])
+            self.assertEqual(etc_sec["sub/over_1k.conf"], {"source": "etc/sub/over_1k.conf"})
+            self.assertEqual(etc_sec["sub/bin.dat"], {"source": "etc/sub/bin.dat"})
+            self.assertEqual(etc_sec["sub/bad_utf8.dat"], {"source": "etc/sub/bad_utf8.dat"})
+            self.assertEqual(distilled["system"]["timezone"], "UTC")
+            self.assertEqual(distilled["network"]["ssh_port"], 2222)
+            self.assertEqual(distilled["hardware"]["make_jobs"], 8)
+            self.assertEqual(distilled["hardware"]["emerge_jobs"], 4)
+            self.assertTrue(distilled["hardware"]["v3"])
+
+            # Refuses --prune-legacy with non-default --out
+            with self.assertRaises(SystemExit):
+                _quiet(grimoire.cmd_distill, ctx, argparse.Namespace(host="legacy", dry_run=False, show_compiled=False, prune_legacy=True, json=False, out=str(base / "elsewhere.toml")))
+
+            # 2. --prune-legacy removes superseded legacy files & preserves sourced files, veil.pub, secrets/, kernel/, zz-autounmask
+            _quiet(grimoire.cmd_distill, ctx, argparse.Namespace(host="legacy", dry_run=False, show_compiled=False, prune_legacy=True, json=False, out=None))
+            self.assertFalse(pdir.exists())
+            self.assertFalse((hdir / "make.conf").exists())
+            self.assertFalse((hdir / "services").exists())
+            self.assertFalse((hdir / "user-services").exists())
+            self.assertFalse((hdir / "eselect").exists())
+            self.assertFalse((hdir / "binrepos.conf").exists())
+            self.assertFalse((hdir / "repos.conf").exists())
+            self.assertFalse((etc_d / "inline_16l.conf").exists())
+            self.assertFalse((etc_d / "exact_1k.conf").exists())
+            for keep in (
+                etc_d / "over_17l.conf",
+                etc_d / "over_1k.conf",
+                etc_d / "bin.dat",
+                etc_d / "bad_utf8.dat",
+                hdir / "veil.pub",
+                hdir / "secrets/db.age",
+                hdir / "kernel/config",
+                hdir / "package.accept_keywords/zz-autounmask",
+                hdir / "host.toml",
+            ):
+                self.assertTrue(keep.is_file(), f"--prune-legacy deleted protected file: {keep}")
+            desc_lines = desc.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any("hosts/legacy " in ln for ln in desc_lines))
+            self.assertTrue(any("hosts/legacy-02" in ln for ln in desc_lines))
+
+            # 3. Post-prune unified host resolves, passes strict lint, and preserves 100% /etc byte & mode parity
+            spec_after = system.resolve_host(ctx, "legacy")
+            etc_after = {
+                k.as_posix(): (system.read_etc_content(ctx, spec_after, v), system.desired_mode(v))
+                for k, v in system.collect_etc_map(spec_after).items()
+            }
+            self.assertEqual(etc_after, etc_before)
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
+
+    def test_inv_g6_mix_ops_and_draft_pure_unified_host_purity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, hdir, orig = _make_pure_unified_host(base, "uni")
+            (hdir / "assets").mkdir()
+            (hdir / "assets/big.conf").write_text("line\n" * 20, encoding="utf-8")
+            (hdir / "assets/big.conf").chmod(0o750)
+            orig["etc"]["sub/big.conf"] = {"source": "assets/big.conf"}
+            (hdir / "host.toml").write_text(grimoire.dump_host_toml(orig), encoding="utf-8")
+
+            def _assert_pure_unified() -> dict:
+                self.assertFalse((ctx.garden_root / "profiles/hosts/uni").exists(), "Must NEVER create legacy profiles/hosts/uni")
+                rel_files = sorted(p.relative_to(hdir).as_posix() for p in hdir.rglob("*") if p.is_file())
+                self.assertEqual(rel_files, ["assets/big.conf", "host.toml"], f"Unexpected legacy files created: {rel_files}")
+                cur = grimoire.load_host_toml(hdir)
+                for sec in ("system", "users", "storage", "hardware", "etc"):
+                    self.assertEqual(cur[sec], orig[sec], f"Section [{sec}] was mutated/lost")
+                self.assertEqual(cur["services"]["eselect"], orig["services"]["eselect"])
+                return cur
+
+            # 1. Direct mix_ops round-trip on pure unified host
+            spec = system.resolve_host(ctx, "uni")
+            _quiet(mix_ops.add_mixin, ctx, spec, "amd64", "hardening")
+            spec = system.resolve_host(ctx, "uni")
+            _quiet(mix_ops.add_package, ctx, spec, "amd64", "app-misc/ripgrep")
+            _quiet(mix_ops.add_package, ctx, spec, "amd64", "app-misc/foo::guru")
+            _quiet(mix_ops.rm_package, ctx, spec, "app-misc/mc")
+            _quiet(mix_ops.pick_from_mixin, ctx, spec, "gaming", ["gui-wm/gamescope"])
+            _quiet(mix_ops.set_use_flags, ctx, spec, "app-misc/jq", ["oniguruma", "-static-libs"])
+            _quiet(mix_ops.set_service, ctx, spec, "enable", ["cronie"])
+            _quiet(mix_ops.set_service, ctx, spec, "disable", ["bluetooth"])
+            _quiet(mix_ops.set_service, ctx, spec, "enable", ["pipewire"], user=True)
+            _quiet(mix_ops.add_overlay, ctx, spec, "guru", uri="https://example.invalid/guru.git", all_keywords=True)
+            _quiet(mix_ops.write_host_network_config, ctx, spec, ssh_port=2200, open_tcp_ports=["80", "443"], open_udp_ports=["51820"], forward_policy="drop", explicit_forward_policy=True)
+            cur = _assert_pure_unified()
+            self.assertIn("hardening", cur["host"]["mixins"])
+            self.assertIn("app-misc/mc", cur["portage"]["exclude"])
+            self.assertIn("gui-wm/gamescope", cur["portage"]["packages"])
+            self.assertEqual(cur["portage"]["keywords"]["*/*::guru"], "~amd64")
+            _quiet(mix_ops.rm_overlay, ctx, spec, "guru")
+            _quiet(mix_ops.rm_mixin, ctx, spec, "hardening")
+            _assert_pure_unified()
+
+            # 2. Transactional HostDraft CRUD round-trip + discard purity
+            spec = system.resolve_host(ctx, "uni")
+            before_tree = _snapshot_tree(ctx.garden_root)
+            d_discard = draft.HostDraft.load(ctx, spec)
+            d_discard.toggle_mixin("hardening")
+            d_discard.add_host_package("app-misc/temp")
+            self.assertEqual(_snapshot_tree(ctx.garden_root), before_tree)
+
+            d = draft.HostDraft.load(ctx, spec)
+            d.toggle_mixin("hardening")
+            d.add_host_package("app-misc/neovim")
+            d.add_host_package("app-misc/mc::guru")
+            d.set_use_flags("media-video/mpv", "vulkan -dvd", replace=True)
+            d.toggle_service("sshd.service")
+            d.toggle_service("pipewire.service", user=True)
+            d.set_ssh_port("2244")
+            d.set_open_ports("tcp", "443, 8443")
+            d.add_overlay("guru", "git", "https://example.invalid/guru.git")
+            self.assertTrue(d.diff_lines())
+            _quiet(d.commit, ctx, spec)
+            _assert_pure_unified()
+
+            reloaded = draft.HostDraft.load(ctx, system.resolve_host(ctx, "uni"))
+            self.assertEqual(reloaded.diff_lines(), [])
+            self.assertEqual(reloaded.mixins, d.mixins)
+            self.assertEqual(reloaded.added, d.added)
+            self.assertEqual(reloaded.excluded, d.excluded)
+            self.assertEqual(reloaded.use_rules, d.use_rules)
+            self.assertEqual(reloaded.services, d.services)
+            self.assertEqual(reloaded.user_services, d.user_services)
+            self.assertEqual(reloaded.overlays, d.overlays)
+            self.assertEqual(reloaded.ssh_port, d.ssh_port)
+            self.assertEqual(reloaded.open_tcp, d.open_tcp)
+
+            # 3. CE-G5: HostDraft.set_use_flags on pure unified host MUST NOT accept a :slot atom that crashes commit()
+            d_slot = draft.HostDraft.load(ctx, system.resolve_host(ctx, "uni"))
+            ok_slot, _ = d_slot.set_use_flags("dev-lang/python:3.12", "sqlite")
+            if ok_slot:
+                try:
+                    _quiet(d_slot.commit, ctx, system.resolve_host(ctx, "uni"))
+                except SystemExit as exc:
+                    self.fail(f"CE-G5: HostDraft.set_use_flags accepted ':slot' atom on unified host but commit() crashed with SystemExit({exc})")
 
 
 if __name__ == "__main__":

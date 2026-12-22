@@ -400,6 +400,22 @@ def apply_package_edits(ctx: Context, spec: HostSpec, edits: list[tuple[str, str
             prune_overlay_keywords(ctx, spec, lambda l, _a=atom: not l.strip().startswith("#") and l.strip().startswith(f"{_a}::"), f"'{atom}::*'")
     write_packages_file(p, hdr, atoms, spec.host)
 
+def adopt_packages(ctx: Context, spec: HostSpec, chosen: list[str]) -> None:
+    if grimoire.is_unified_host(spec.host_dir):
+        data = grimoire.load_host_toml(spec.host_dir)
+        pt = data.setdefault("portage", {})
+        pkgs, excl = list(pt.get("packages") or ()), list(pt.get("exclude") or ())
+        bare = {p.partition("::")[0] for p in pkgs}
+        chosen_bare = {a.partition("::")[0] for a in chosen}
+        added_cnt = sum(1 for a in chosen if a.partition("::")[0] not in bare)
+        pt["packages"] = sorted(set([*pkgs, *(a for a in chosen if a.partition("::")[0] not in bare)]))
+        pt["exclude"] = sorted(e for e in excl if e not in chosen_bare)
+        cfg = _save_unified_toml(spec, data)
+        return ui.ok(f"Adopted {added_cnt} package(s) into {ctx.rel_display(cfg)}: {', '.join(chosen)}")
+    hdr, atoms = read_packages_file(p := spec.prof_dir / "packages")
+    write_packages_file(p, hdr, [a for a in atoms if a not in {f"-{x}" for x in chosen}] + chosen, spec.host)
+    ui.ok(f"Adopted {sum(1 for a in chosen if a not in atoms)} package(s) into {ctx.rel_display(p)}: {', '.join(chosen)}")
+
 def pick_from_mixin(ctx: Context, spec: HostSpec, mixin_name: str, queries: list[str], *, with_overlays: bool = False) -> list[str]:
     info = _require_mixin(ctx, mixin_name)
     dirs, m_atoms, picked = collect_mixin_chain_dirs(ctx, info.path), mixin_packages(ctx, info), []

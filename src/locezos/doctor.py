@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from . import config, mixins as mixin_lib, portage, system, ui
+from . import config, grimoire, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 
 DoctorCheck = make_dataclass("DoctorCheck", [("name", str), ("status", str), ("summary", str), ("fix", str | None, None)], frozen=True)
@@ -71,7 +71,7 @@ def run_doctor_checks(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/e
             checks.append(DoctorCheck("eselect-news", "warn", f"{cnt} unread Gentoo news item(s)", "eselect news read") if cnt > 0 else DoctorCheck("eselect-news", "ok", "No unread Gentoo news"))
     pr = portage.preserved_rebuild_atoms()
     checks.append(DoctorCheck("preserved-rebuild", "warn", f"{len(pr)} package(s) need rebuild: {', '.join(pr[:5])}{' ...' if len(pr) > 5 else ''}", "sudo emerge -av @preserved-rebuild") if pr else DoctorCheck("preserved-rebuild", "ok", "@preserved-rebuild is clean"))
-    if (spec.host_dir / "binrepos.conf").is_dir():
+    if (spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file() or grimoire.unified_binhost_enabled(spec.host_dir):
         checks.append(DoctorCheck("binpkg-gpg", "ok", "Signed binpkg keyring (/etc/portage/gnupg) present") if (ctx.portage_dst / "gnupg").is_dir() else DoctorCheck("binpkg-gpg", "fail", "binrepos.conf enabled but /etc/portage/gnupg is missing", "sudo getuto"))
     dr = portage.autounmask_drift(ctx, spec)
     checks.append(DoctorCheck("autounmask", "warn", f"Unfolded zz-autounmask updates: {', '.join(dr)}", f"{ctx.prog} gather portage") if dr else DoctorCheck("autounmask", "ok", "zz-autounmask fragments are in sync"))

@@ -69,7 +69,21 @@ def is_unified_host(host_dir: Path) -> bool:
         return False
 
 def _is_safe_make_val(v: object) -> bool:
-    return isinstance(v, str) and not any(c in v for c in ("\n", "\r", "\x00", "`", '"')) and "$(" not in v
+    return isinstance(v, str) and not any(c in v for c in ("\n", "\r", "\x00", "`", '"', "\\")) and "$(" not in v
+
+def unified_binhost_enabled(host_dir: Path) -> bool:
+    """Return True iff host_dir has a unified host.toml that emits binrepos.conf."""
+    try:
+        data = load_host_toml(host_dir)
+    except (OSError, ValueError):
+        return False
+    if not is_unified_data(data):
+        return False
+    hw = data.get("hardware") if isinstance(data.get("hardware"), dict) else {}
+    raw_m = data["host"].get("mixins", ())
+    mixins = [str(m) for m in raw_m] if isinstance(raw_m, list) else []
+    binhost = str(hw["binhost"]) if "binhost" in hw else ("official" if "binpkg" in mixins else "none")
+    return binhost != "none"
 
 def _is_safe_uri(v: object) -> bool:
     return isinstance(v, str) and "$(" not in v and bool(_URI_RE.match(v))
@@ -163,8 +177,8 @@ def lint_unified_manifest(
         if "emerge_jobs" in hw:
             if isinstance(ej, bool) or not isinstance(ej, int) or ej < 1:
                 add(("ERROR", f"[hardware] invalid emerge_jobs {ej!r} (expected integer >= 1)"))
-            elif mj_ok and ej > mj:
-                add(("ERROR", f"[hardware] emerge_jobs ({ej}) must be <= make_jobs ({mj})"))
+            elif (eff_mj := mj if mj_ok else (2 if "make_jobs" not in hw else None)) is not None and ej > eff_mj:
+                add(("ERROR", f"[hardware] emerge_jobs ({ej}) must be <= make_jobs ({eff_mj})"))
         if "v3" in hw and (not isinstance(hw["v3"], bool) or (hw["v3"] and arch == "arm64")):
             add(("ERROR", "[hardware] v3 = true is invalid on arm64" if isinstance(hw["v3"], bool) else f"[hardware] invalid v3 {hw['v3']!r} (expected boolean)"))
         if "binhost" in hw and (not isinstance(hw["binhost"], str) or hw["binhost"] not in _VALID_BINHOSTS):
@@ -364,8 +378,8 @@ def _toml_bstr(s: str) -> str:
 
 def _toml_str(s: str) -> str:
     if "\n" in s and "\r" not in s and not any((ord(c) < 0x20 and c not in ("\n", "\t")) or ord(c) == 0x7F for c in s):
-        esc = s.replace("\\", "\\\\").replace('"""', '""\\"')
-        return f'"""\n{esc[:-1] + chr(92) + chr(34) if esc.endswith(chr(34)) else esc}"""'
+        esc = re.sub(r'"{3,}|"+\Z', lambda m: '\\"' * len(m.group(0)), s.replace("\\", "\\\\"))
+        return f'"""\n{esc}"""'
     return _toml_bstr(s)
 
 def _toml_key(k: object) -> str:
@@ -514,7 +528,7 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
     mc_vars = _parse_shell_vars(hdir / "make.conf")
     if (m := re.search(r"-j(\d+)", mc_vars.get("MAKEOPTS", ""))) and (j := int(m.group(1))) >= 1:
         hw_sec["make_jobs"] = j
-    if (m := re.search(r"--jobs[= ](\d+)", mc_vars.get("EMERGE_DEFAULT_OPTS", ""))) and (ej := int(m.group(1))) >= 1 and ("make_jobs" not in hw_sec or ej <= hw_sec["make_jobs"]):
+    if (m := re.search(r"--jobs[= ](\d+)", mc_vars.get("EMERGE_DEFAULT_OPTS", ""))) and (ej := int(m.group(1))) >= 1 and ej <= hw_sec.get("make_jobs", 2):
         hw_sec["emerge_jobs"] = ej
     if "-march=x86-64-v3" in mc_vars.get("COMMON_FLAGS", "") and arch == "amd64":
         hw_sec["v3"] = True

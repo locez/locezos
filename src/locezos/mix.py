@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from . import config, mix_ops, mixins as mixin_lib, portage, system, ui
+from . import config, grimoire, mix_ops, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 
 def _fzf_pick(lines: list[str], prompt: str, header: str) -> list[str] | None:
@@ -19,12 +19,18 @@ def _print_sec(title: str, lines: list[str], empty: str = "") -> None:
     print("\n".join(lines)) if lines else (ui.info(empty) if empty else None)
 def _cmd_show(ctx: Context, spec: HostSpec) -> None:
     ui.banner(f"✿ {ctx.brand} · Mix ✦ host: {spec.host} ({mix_ops.detect_host_arch(ctx, spec)})")
-    refs = [ln for ln in config.read_entries(spec.prof_dir / "parent") if "mixins/" in ln]
+    parent_refs = {} if grimoire.is_unified_host(spec.host_dir) else {ln.split("mixins/", 1)[1]: ln for ln in config.read_entries(spec.prof_dir / "parent") if "mixins/" in ln}
     g_tag, u_tag = ui.paint("star", f"{'(garden)':<10}"), ui.paint("mist", f"{'(upstream)':<10}")
-    _print_sec("Active mixins", [f"  {ui.paint('sakura', f'{m:<16}')} {g_tag if (ctx.is_split_garden and ref.startswith(('../../', f'{ctx.garden_repo_name}:'))) else u_tag}  {ui.paint('mist', ref)}" for ref in refs for m in [ref.split("mixins/", 1)[1]]], "No mixins active (base Gentoo profile only)")
-    _, atoms = mix_ops.read_packages_file(spec.prof_dir / "packages")
-    added, excl = [a for a in atoms if not a.startswith("-")], [a for a in atoms if a.startswith("-")]
-    _print_sec(f"Host package overrides ({len(added)} added · {len(excl)} excluded)", [*(f"  {ui.paint('mint', '+')} {a}" for a in added), *(f"  {ui.paint('coral', '-')} {a[1:]}" for a in excl)], "No host-only additions or exclusions")
+    mixin_lines: list[str] = []
+    for m in system.active_mixin_names(spec):
+        is_g = ctx.is_split_garden and (ctx.garden_root / "profiles/mixins" / m).is_dir()
+        ref = parent_refs.get(m) or ((f"{ctx.garden_repo_name}:mixins/{m}" if is_g else f"{ctx.repo_dst.name}:mixins/{m}") if ctx.is_split_garden else f"../../mixins/{m}")
+        tag = g_tag if (ctx.is_split_garden and (is_g or ref.startswith(("../../", f"{ctx.garden_repo_name}:")))) else u_tag
+        mixin_lines.append(f"  {ui.paint('sakura', f'{m:<16}')} {tag}  {ui.paint('mist', ref)}")
+    _print_sec("Active mixins", mixin_lines, "No mixins active (base Gentoo profile only)")
+    added_s, excl_s = mix_ops.read_host_packages(spec)
+    added, excl = sorted(added_s), sorted(excl_s)
+    _print_sec(f"Host package overrides ({len(added)} added · {len(excl)} excluded)", [*(f"  {ui.paint('mint', '+')} {a}" for a in added), *(f"  {ui.paint('coral', '-')} {a}" for a in excl)], "No host-only additions or exclusions")
     extra_ov = {k: v for k, v in mix_ops.declared_overlays(spec).items() if k not in ctx.reserved_repos}
     _print_sec(f"Extra overlays ({len(extra_ov)})", [f"  {ui.paint('gold', f'{n:<16}')} {u}  {ui.paint('mist', f'({ctx.rel_display(c)})')}" for n, (_, u, c) in sorted(extra_ov.items())], "No extra overlays declared")
 def _cmd_inspect(ctx: Context, spec: HostSpec, mixin_name: str) -> None:
@@ -76,9 +82,7 @@ def _cmd_adopt(ctx: Context, spec: HostSpec, requested: list[str], *, adopt_all:
     else:
         _print_sec(f"Ad-hoc @world packages not yet in @profile ({len(adhoc)})", [f"  {ui.paint('gold', '+')} {a}" for a in adhoc])
         return ui.info(f"\nRun '{ctx.prog} mix adopt <cat/pkg> ...' or '{ctx.prog} mix adopt --all' (add --apply to bloom & deselect)")
-    hdr, atoms = mix_ops.read_packages_file(p := spec.prof_dir / "packages")
-    mix_ops.write_packages_file(p, hdr, [a for a in atoms if a not in {f"-{x}" for x in chosen}] + chosen, spec.host)
-    ui.ok(f"Adopted {sum(1 for a in chosen if a not in atoms)} package(s) into {ctx.rel_display(p)}: {', '.join(chosen)}")
+    mix_ops.adopt_packages(ctx, spec, chosen)
     if apply:
         portage.apply_portage(ctx, spec, dry_run=False)
         if to_desel := [a for a in chosen if a in world]:

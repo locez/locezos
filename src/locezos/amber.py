@@ -54,17 +54,26 @@ def _detect_host_arch(ctx: Context, spec: HostSpec) -> str:
 def _is_sensitive_rel(rel: str) -> bool:
     parts = Path(rel).parts
     return (not parts) or any(p in _SENSITIVE_DIRS for p in parts[:-1]) or any(fnmatch.fnmatch(parts[-1], pat) for pat in _SENSITIVE_GLOBS)
+def _has_symlink_component(host_dir: Path, rel: str) -> bool:
+    cur = host_dir
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
 def _unified_etc_sources(host_dir: Path, data: dict) -> list[tuple[str, Path]]:
     if not (grimoire.is_unified_data(data) and isinstance(et := data.get("etc"), dict)):
         return []
     hres, found = host_dir.resolve(), {}
     for ent in et.values():
-        if isinstance(ent, dict) and isinstance(src := ent.get("source"), str) and src and not src.startswith("/") and ".." not in Path(src).parts:
+        if isinstance(ent, dict) and isinstance(src := ent.get("source"), str) and src and not src.startswith("/") and ".." not in Path(src).parts and "\x00" not in src:
             raw_p = host_dir / src
             try:
+                if _has_symlink_component(host_dir, src):
+                    continue
                 cand = raw_p.resolve()
-                if not raw_p.is_symlink() and cand.is_relative_to(hres) and cand.is_file():
-                    found[cand.relative_to(hres).as_posix()] = raw_p
+                if cand.is_relative_to(hres) and cand.is_file() and not _is_sensitive_rel(rel_pos := cand.relative_to(hres).as_posix()):
+                    found[rel_pos] = raw_p
             except OSError:
                 continue
     return sorted(found.items())
@@ -398,13 +407,17 @@ def _sanitize_host_toml(raw: dict, *, host_dir: Path | None = None, excluded: li
                         continue
                     if host_dir is not None and hres is not None:
                         raw_p = host_dir / srel
-                        if raw_p.is_symlink():
+                        if _has_symlink_component(host_dir, srel):
                             if excluded is not None:
                                 excluded.append(srel)
                             continue
                         cand = raw_p.resolve()
                         if not cand.is_relative_to(hres) or not cand.is_file():
                             raise ValueError(f"[etc.{rrel!r}] source {srel!r} missing or escapes {host_dir}")
+                        if _is_sensitive_rel(cand.relative_to(hres).as_posix()):
+                            if excluded is not None:
+                                excluded.append(srel)
+                            continue
                 if clean_e := {k: ent[k] for k in ("content", "source", "mode") if k in ent}:
                     safe_etc[rrel] = clean_e
         if safe_etc:
