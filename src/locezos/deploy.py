@@ -12,394 +12,173 @@ from pathlib import Path
 from . import config, system, ui
 from .context import Context
 
-
 def detect_local_ssh_pubkey(spec: str | None) -> str | None:
     if spec:
         p = Path(spec).expanduser()
-        if p.is_file():
-            for line in p.read_text(errors="replace").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    return line
-            return None
-        return spec.strip() or None
-    cp = system.run(["ssh-add", "-L"], check=False, capture=True)
-    if cp.returncode == 0:
-        for line in cp.stdout.splitlines():
-            line = line.strip()
-            if line.startswith(("ssh-", "ecdsa-", "sk-")):
-                return line
-    for cand in ("id_ed25519.pub", "id_rsa.pub"):
-        p = Path.home() / ".ssh" / cand
-        if p.is_file():
-            for line in p.read_text(errors="replace").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    return line
-    return None
-
+        return (entries[0] if (entries := config.read_entries(p)) else None) if p.is_file() else (spec.strip() or None)
+    if (cp := system.run(["ssh-add", "-L"], check=False, capture=True)).returncode == 0:
+        if hit := next((s for ln in cp.stdout.splitlines() if (s := ln.strip()).startswith(("ssh-", "ecdsa-", "sk-"))), None):
+            return hit
+    return next((e[0] for c in ("id_ed25519.pub", "id_rsa.pub") if (e := config.read_entries(Path.home() / ".ssh" / c))), None)
 
 def default_git_https_url(repo_dir: Path, fallback: str | None = None) -> str | None:
-    cp = system.run(["git", "-C", str(repo_dir), "remote", "get-url", "origin"], check=False, capture=True)
-    url = cp.stdout.strip()
-    if url.startswith("git@github.com:"):
-        return "https://github.com/" + url.removeprefix("git@github.com:")
-    if url.startswith(("https://", "http://")):
-        return url
-    return fallback
-
+    url = (system.git_out(repo_dir, "remote", "get-url", "origin") or "").strip()
+    return ("https://github.com/" + url.removeprefix("git@github.com:")) if url.startswith("git@github.com:") else (url if url.startswith(("https://", "http://")) else fallback)
 
 def ssh_target_host(target: str) -> str:
     return target.split("@", 1)[-1]
-
-
 def ssh_target_user(target: str) -> str:
     return target.split("@", 1)[0] if "@" in target else "root"
 
-
 def ssh_opts(port: int, *, accept_new: bool = False, ephemeral: bool = False, tty: bool = False) -> list[str]:
-    opts = [
-        "-o", "ConnectTimeout=10",
-        "-o", "ServerAliveInterval=30",
-        "-o", "ServerAliveCountMax=6",
-        "-p", str(port),
-    ]
-    if not tty:
-        opts.extend(["-o", "BatchMode=yes"])
-    else:
-        opts.append("-t")
-    if ephemeral:
-        opts.extend(["-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"])
-    elif accept_new:
-        opts.extend(["-o", "StrictHostKeyChecking=accept-new"])
-    return opts
+    extra = ["-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"] if ephemeral else (["-o", "StrictHostKeyChecking=accept-new"] if accept_new else [])
+    return ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6", "-p", str(port), *(["-t"] if tty else ["-o", "BatchMode=yes"]), *extra]
 
-
-def ssh_run_script(
-    target: str,
-    port: int,
-    script_name: str,
-    script_args: list[str] | None = None,
-    *,
-    accept_new: bool = False,
-    ephemeral: bool = False,
-    check: bool = True,
-    capture: bool = False,
-) -> subprocess.CompletedProcess:
-    """Pipe a standalone script from src/locezos/scripts/ into remote `sh -s -- <args>`."""
+def ssh_run_script(target: str, port: int, script_name: str, script_args: list[str] | None = None, *, accept_new: bool = False, ephemeral: bool = False, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
     args_str = " ".join(shlex.quote(a) for a in (script_args or []))
-    remote_cmd = f"sh -s -- {args_str}" if args_str else "sh -s"
-    return system.run(
-        ["ssh", *ssh_opts(port, accept_new=accept_new, ephemeral=ephemeral), target, remote_cmd],
-        stdin_text=system.load_script(script_name),
-        check=check,
-        capture=capture,
-    )
+    return system.run(["ssh", *ssh_opts(port, accept_new=accept_new, ephemeral=ephemeral), "--", target, f"sh -s -- {args_str}" if args_str else "sh -s"], stdin_text=system.load_script(script_name), check=check, capture=capture)
 
-
-def ssh_run_cmd(
-    target: str,
-    port: int,
-    argv: list[str],
-    *,
-    accept_new: bool = False,
-    tty: bool = False,
-    check: bool = True,
-) -> subprocess.CompletedProcess:
-    remote = " ".join(shlex.quote(a) for a in argv)
-    return system.run(
-        ["ssh", *ssh_opts(port, accept_new=accept_new, tty=tty), target, remote],
-        check=check,
-    )
-
+def ssh_run_cmd(target: str, port: int, argv: list[str], *, accept_new: bool = False, tty: bool = False, check: bool = True) -> subprocess.CompletedProcess:
+    return system.run(["ssh", *ssh_opts(port, accept_new=accept_new, tty=tty), "--", target, " ".join(shlex.quote(a) for a in argv)], check=check)
 
 def probe_remote(target: str, port: int, *, accept_new: bool = False, ephemeral: bool = False) -> dict[str, str] | None:
     cp = ssh_run_script(target, port, "probe.sh", accept_new=accept_new, ephemeral=ephemeral, check=False, capture=True)
-    if cp.returncode != 0:
-        return None
-    data: dict[str, str] = {}
-    for line in cp.stdout.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            data[k.strip()] = v.strip()
+    data = {k.strip(): v.strip() for ln in cp.stdout.splitlines() if "=" in ln for k, v in (ln.split("=", 1),)} if cp.returncode == 0 else {}
     return data if "ARCH" in data else None
 
+def _resolve_deploy_target(ctx: Context, args: argparse.Namespace) -> tuple[str, int, str | None, str | None]:
+    raw, hosts_tbl = args.target, system.load_toml(ctx.garden_root / "garden.toml").get("hosts")
+    if isinstance(hosts_tbl, dict) and isinstance(cfg := hosts_tbl.get(raw), dict):
+        port = int(cfg["port"]) if (args.ssh_port == 22 and "port" in cfg) else args.ssh_port
+        return str(cfg.get("ssh") or raw), port, (args.name_host or raw), (args.alias or (str(cfg["alias"]) if "alias" in cfg else None))
+    return raw, args.ssh_port, args.name_host, args.alias
 
-# ---------------------------------------------------------------------------
-# Staged deployment helpers
-# ---------------------------------------------------------------------------
+def _rsync_host_paths(ctx: Context, target: str, port: int, host_name: str, remote_rel_dir: str, *, push: bool, accept_new: bool) -> None:
+    ssh_rsh = " ".join(["ssh", *(shlex.quote(o) for o in ssh_opts(port, accept_new=accept_new))])
+    if not push:
+        for d in ("hosts", "profiles/hosts"):
+            (ctx.garden_root / d).mkdir(parents=True, exist_ok=True)
+    for local_src, rem_path, local_dst in (
+        (ctx.garden_root / "hosts" / host_name, f"{remote_rel_dir}/hosts/{'' if push else host_name}", ctx.garden_root / "hosts"),
+        (ctx.garden_root / "profiles/hosts" / host_name, f"{remote_rel_dir}/profiles/hosts/{'' if push else host_name}", ctx.garden_root / "profiles/hosts"),
+        (ctx.garden_root / "profiles/profiles.desc", f"{remote_rel_dir}/profiles/profiles.desc", ctx.garden_root / "profiles/profiles.desc"),
+    ):
+        rem = f"{target}:{shlex.quote(rem_path)}"
+        system.run(["rsync", "-az", "-e", ssh_rsh, "--", *((str(local_src), rem) if push else (rem, str(local_dst)))], check=push)
 
-def _print_deploy_plan(
-    ctx: Context,
-    args: argparse.Namespace,
-    *,
-    host_name: str,
-    alias: str,
-    repo_url: str | None,
-    garden_url: str | None,
-    remote_garden_dir: str,
-    need_reinstall: bool,
-    pubkey: str | None,
-    local_host_exists: bool,
-) -> None:
-    ui.heading("Deployment plan")
-    if need_reinstall:
-        ui.warn(f"[REINSTALL] Wipe & install Gentoo (systemd) via bin456789/reinstall ({config.REINSTALL_URLS[args.binhost]})")
-        ui.info(f"  --username {ssh_target_user(args.target)} --hostname {host_name} --ssh-port {args.ssh_port} --ssh-key {(pubkey or '')[:48]}...")
-    else:
-        ui.ok("Remote is already Gentoo — skipping reinstall (in-place deployment)")
-    ui.info(f"Repo URL: {repo_url} -> ~/locezos (CLI alias: {alias})")
-    if garden_url:
-        ui.info(f"Garden URL: {garden_url} -> {remote_garden_dir}")
-    if local_host_exists:
-        ui.ok(f"Using existing local host config: {ctx.rel_display(ctx.garden_root / 'hosts' / host_name)}")
-    else:
-        ui.info(f"Will scaffold host on target: {alias} init --host {host_name} --probe --preset {args.preset} --binhost {args.binhost}")
-    ui.info(
-        f"Will run: {alias} --host {host_name} bloom portage && bloom etc"
-        + ("" if args.skip_weave else " && weave --sync (in tmux)")
-        + " && bloom services && card"
-    )
-    print()
-    print(ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} deploy {args.target}' to deploy! ✧"))
-
-
-def _reinstall_and_wait(
-    args: argparse.Namespace,
-    *,
-    host_name: str,
-    remote_id: str,
-    old_boot_id: str,
-    pubkey: str,
-) -> None:
-    target = args.target
+def _reinstall_and_wait(target: str, port: int, args: argparse.Namespace, *, host_name: str, remote_id: str, old_boot_id: str, pubkey: str) -> None:
     ssh_host = ssh_target_host(target)
     if not args.yes:
-        print()
-        print(ui.paint("coral", f"⚠  WARNING: This will WIPE ALL DISKS on {target} ({remote_id}) and reinstall Gentoo!"))
-        confirm = input(f"Type '{host_name}' to confirm full reinstall: ").strip()
-        if confirm != host_name:
+        print("\n" + ui.paint("coral", f"⚠  WARNING: This will WIPE ALL DISKS on {target} ({remote_id}) and reinstall Gentoo!"))
+        if input(f"Type '{host_name}' to confirm full reinstall: ").strip() != host_name:
             ui.die("aborted by user")
-
     ui.heading("Installing Gentoo (systemd) via bin456789/reinstall")
-    ssh_run_script(
-        target, args.ssh_port, "reinstall.sh",
-        [config.REINSTALL_URLS[args.binhost], ssh_target_user(target), host_name, pubkey, str(args.ssh_port)],
-    )
-    ssh_run_cmd(
-        target, args.ssh_port,
-        ["sh", "-c", 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; nohup sh -c "sleep 2; $SUDO reboot" >/dev/null 2>&1 &'],
-        check=False,
-    )
+    ssh_run_script(target, port, "reinstall.sh", [config.REINSTALL_URLS[args.binhost], ssh_target_user(target), host_name, pubkey, str(port)])
+    ssh_run_cmd(target, port, ["sh", "-c", 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"; nohup sh -c "sleep 2; $SUDO reboot" >/dev/null 2>&1 &'], check=False)
     ui.ok("Reinstall staged — remote is rebooting into Gentoo installer")
-
     ui.heading("Waiting for remote Gentoo to come online (up to 30 min)")
     time.sleep(20)
-    deadline = time.monotonic() + 1800
-    seen_installer = False
+    deadline, seen_inst = time.monotonic() + 1800, False
     while time.monotonic() < deadline:
-        probed = probe_remote(target, args.ssh_port, ephemeral=True)
-        if probed:
-            pid = probed.get("ID") or ""
-            if pid == "gentoo" and (not old_boot_id or probed.get("BOOT_ID") != old_boot_id):
+        if probed := probe_remote(target, port, ephemeral=True):
+            if (pid := probed.get("ID") or "") == "gentoo" and (not old_boot_id or probed.get("BOOT_ID") != old_boot_id):
                 ui.ok(f"Remote is online with fresh Gentoo ({probed.get('ARCH')})!")
                 break
-            if pid != "gentoo" and not seen_installer:
-                seen_installer = True
+            if pid != "gentoo" and not seen_inst:
+                seen_inst = True
                 ui.info(f"Remote is in RAM installer ({pid or 'live'}) — installing Gentoo...")
         time.sleep(10)
     else:
         ui.die("timed out waiting for Gentoo to come online after reinstall")
+    for kh in (ssh_host, *([f"[{ssh_host}]:{port}"] if port != 22 else [])):
+        system.run(["ssh-keygen", "-R", kh], check=False, capture=True)
 
-    system.run(["ssh-keygen", "-R", ssh_host], check=False, capture=True)
-    if args.ssh_port != 22:
-        system.run(["ssh-keygen", "-R", f"[{ssh_host}]:{args.ssh_port}"], check=False, capture=True)
-
-
-def _sync_or_init_host(
-    ctx: Context,
-    args: argparse.Namespace,
-    *,
-    host_name: str,
-    alias: str,
-    remote_garden_dir: str,
-    local_host_exists: bool,
-    accept_new: bool,
-) -> None:
-    if local_host_exists:
-        ui.heading(f"Syncing local host definition ({host_name}) to remote {remote_garden_dir}")
-        ssh_rsh = f"ssh {' '.join(ssh_opts(args.ssh_port, accept_new=accept_new))}"
-        for rel_src, rel_dst in (
-            (ctx.garden_root / "hosts" / host_name, f"{remote_garden_dir}/hosts/"),
-            (ctx.garden_root / "profiles" / "hosts" / host_name, f"{remote_garden_dir}/profiles/hosts/"),
-            (ctx.garden_root / "profiles" / "profiles.desc", f"{remote_garden_dir}/profiles/profiles.desc"),
-        ):
-            system.run(["rsync", "-az", "-e", ssh_rsh, str(rel_src), f"{args.target}:{rel_dst}"])
-        return
-
-    ui.heading(f"Scaffolding host '{host_name}' on remote")
-    init_cmd = [
-        alias, "init",
-        "--host", host_name,
-        "--probe",
-        "--preset", args.preset,
-        "--binhost", args.binhost,
-        "--ssh-port", str(args.ssh_port),
-        "--force",
-    ]
-    if args.mixins:
-        init_cmd.extend(["--mixins", args.mixins])
-    if args.no_binpkg:
-        init_cmd.append("--no-binpkg")
-    ssh_run_cmd(args.target, args.ssh_port, init_cmd, accept_new=accept_new)
-
-
-def _run_remote_weave(
-    ctx: Context,
-    args: argparse.Namespace,
-    *,
-    alias: str,
-    host_name: str,
-    accept_new: bool,
-) -> bool:
-    """Run remote weave inside resumable tmux session. Returns False if detached early."""
-    target = args.target
-    yes_flag = "--yes" if args.yes else ""
-    use_attach = sys.stdin.isatty() and sys.stdout.isatty()
+def _run_remote_weave(ctx: Context, target: str, port: int, args: argparse.Namespace, *, alias: str, host_name: str, accept_new: bool) -> bool:
+    def _warn_detached(prefix: str) -> None:
+        ui.warn(f"{prefix} — remote weave continues safely inside tmux session 'locezos-deploy' on {target}")
+        ui.info(f"Reattach: ssh -t -p {port} -- {shlex.quote(target)} tmux attach -t locezos-deploy  |  or re-run '{ctx.prog} deploy {target}'")
     ui.info("Running remote weave inside resumable tmux session 'locezos-deploy' (safe across SSH drops)")
-    start_cp = ssh_run_script(
-        target, args.ssh_port, "weave_tmux.sh",
-        ["start", alias, host_name, yes_flag],
-        accept_new=accept_new,
-        check=False,
-    )
+    start_cp = ssh_run_script(target, port, "weave_tmux.sh", ["start", alias, host_name, "--yes" if args.yes else ""], accept_new=accept_new, check=False)
     if start_cp.returncode == 127:
-        direct = [alias, "--host", host_name, "weave", "--sync", *(["--yes"] if args.yes else [])]
-        ssh_run_cmd(target, args.ssh_port, direct, accept_new=accept_new, tty=not args.yes)
+        ssh_run_cmd(target, port, [alias, "--host", host_name, "weave", "--sync", *(["--yes"] if args.yes else [])], accept_new=accept_new, tty=not args.yes)
         return True
     if start_cp.returncode != 0:
         ui.die(f"failed to start remote weave tmux session (exit {start_cp.returncode})", start_cp.returncode)
-
-    if use_attach:
-        att_cp = ssh_run_cmd(
-            target, args.ssh_port, ["tmux", "attach", "-t", "locezos-deploy"],
-            accept_new=accept_new, tty=True, check=False,
-        )
-        if att_cp.returncode == 255:
-            ui.warn(f"SSH connection dropped — remote weave continues safely inside tmux session 'locezos-deploy' on {target}")
-            ui.info(f"Reattach with: ssh -t -p {args.ssh_port} {target} tmux attach -t locezos-deploy")
-            ui.info(f"Or re-run '{ctx.prog} deploy {target}' later to resume & activate services")
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        if ssh_run_cmd(target, port, ["tmux", "attach", "-t", "locezos-deploy"], accept_new=accept_new, tty=True, check=False).returncode == 255:
+            _warn_detached("SSH connection dropped")
             sys.exit(255)
-        chk_cp = ssh_run_script(target, args.ssh_port, "weave_tmux.sh", ["check"], accept_new=accept_new, check=False)
+        chk_cp = ssh_run_script(target, port, "weave_tmux.sh", ["check"], accept_new=accept_new, check=False)
     else:
-        chk_cp = ssh_run_script(target, args.ssh_port, "weave_tmux.sh", ["wait"], accept_new=accept_new, check=False)
-
+        chk_cp = ssh_run_script(target, port, "weave_tmux.sh", ["wait"], accept_new=accept_new, check=False)
     if chk_cp.returncode == 75:
-        ui.warn(f"Detached — remote weave continues safely inside tmux session 'locezos-deploy' on {target}")
-        ui.info(f"Reattach with: ssh -t -p {args.ssh_port} {target} tmux attach -t locezos-deploy")
-        ui.info(f"Or re-run '{ctx.prog} deploy {target}' later to resume & activate services")
+        _warn_detached("Detached")
         return False
     if chk_cp.returncode != 0:
-        ui.die(f"remote weave failed (exit {chk_cp.returncode}; inspect /tmp/locezos-weave.log on {target})", chk_cp.returncode)
+        ui.die(f"remote weave failed (exit {chk_cp.returncode})", chk_cp.returncode)
     return True
 
-
-def _pull_back_host(
-    ctx: Context,
-    args: argparse.Namespace,
-    *,
-    host_name: str,
-    remote_garden_dir: str,
-    accept_new: bool,
-) -> None:
-    ui.heading(f"Pulling newly scaffolded host '{host_name}' back into local garden")
-    ssh_rsh = f"ssh {' '.join(ssh_opts(args.ssh_port, accept_new=accept_new))}"
-    (ctx.garden_root / "hosts").mkdir(parents=True, exist_ok=True)
-    (ctx.garden_root / "profiles" / "hosts").mkdir(parents=True, exist_ok=True)
-    for remote_src, local_dst in (
-        (f"{remote_garden_dir}/hosts/{host_name}", ctx.garden_root / "hosts"),
-        (f"{remote_garden_dir}/profiles/hosts/{host_name}", ctx.garden_root / "profiles/hosts"),
-        (f"{remote_garden_dir}/profiles/profiles.desc", ctx.garden_root / "profiles/profiles.desc"),
-    ):
-        system.run(["rsync", "-az", "-e", ssh_rsh, f"{args.target}:{remote_src}", str(local_dst)], check=False)
-    ui.ok(f"Synced '{host_name}' back into {ctx.garden_root} — review & commit with git")
-
-
 def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
-    target = args.target
+    target, port, host_hint, alias_hint = _resolve_deploy_target(ctx, args)
+    alias = alias_hint or ctx.prog
+    for bad, msg in (
+        (not target or target.startswith("-") or any(c.isspace() for c in target), f"invalid SSH target '{target}'"),
+        (isinstance(port, bool) or not config.validate_port_spec(str(port)) or "-" in str(port), f"invalid SSH port '{port}' (expected 1-65535)"),
+        (not config.CMD_NAME_RE.match(alias), f"invalid CLI alias '{alias}'"),
+    ):
+        if bad:
+            ui.die(msg)
     ssh_host = ssh_target_host(target)
     ui.banner(f"✿ {ctx.brand} · Deploy ✦ target: {target}{' [preview]' if args.dry_run else ''}")
-
     ui.heading("Probing remote host")
-    remote = probe_remote(target, args.ssh_port, accept_new=True)
-    if not remote:
-        ui.die(f"cannot reach '{target}' over SSH (port {args.ssh_port})")
-
-    remote_id = remote.get("ID") or "unknown"
-    remote_arch = remote.get("ARCH") or "unknown"
-    remote_hn = remote.get("HOSTNAME") or ssh_host.split(".")[0]
-    host_name = args.name_host or (remote_hn if config.HOST_NAME_RE.match(remote_hn) else ssh_host.split(".")[0])
-    alias = args.alias or ctx.prog
+    if not (remote := probe_remote(target, port, accept_new=True)):
+        ui.die(f"cannot reach '{target}' over SSH (port {port})")
+    remote_id, remote_arch, remote_hn = remote.get("ID") or "unknown", remote.get("ARCH") or "unknown", remote.get("HOSTNAME") or ""
+    host_name = host_hint or (remote_hn if (remote_hn != "common" and config.HOST_NAME_RE.match(remote_hn)) else ssh_host.split(".")[0])
     repo_url = args.repo_url or default_git_https_url(ctx.framework_root, "https://github.com/locez/locezos.git")
     garden_url = args.garden_url or (default_git_https_url(ctx.garden_root) if ctx.is_split_garden else None)
-    garden_dir_name = (
-        ctx.garden_root.name
-        if ctx.is_split_garden
-        else (Path(garden_url.rstrip("/")).stem if garden_url else None)
-    )
-    remote_garden_dir = f"~/{garden_dir_name}" if garden_dir_name else "~/locezos"
-    need_reinstall = args.reinstall or (remote_id != "gentoo")
-
-    ui.ok(f"Connected: OS={remote_id} · arch={remote_arch} · hostname={remote_hn} · host_config={host_name}")
-
-    pubkey = detect_local_ssh_pubkey(args.ssh_key)
-    if need_reinstall and not pubkey:
-        ui.die("reinstall requires an SSH public key (pass --ssh-key or load a key in ssh-agent)")
+    garden_dir_name = ctx.garden_root.name if ctx.is_split_garden else (Path(garden_url.rstrip("/")).stem if garden_url else None)
+    remote_rel_dir, need_reinstall, pubkey = garden_dir_name or "locezos", args.reinstall or (remote_id != "gentoo"), detect_local_ssh_pubkey(args.ssh_key)
+    for bad, msg in (
+        (not host_name or host_name == "common" or not config.HOST_NAME_RE.match(host_name), f"invalid host name '{host_name}' (pass --host <valid-name>)"),
+        (bool(garden_dir_name) and not config.HOST_NAME_RE.match(garden_dir_name or ""), f"invalid garden directory name '{garden_dir_name}'"),
+        (need_reinstall and not pubkey, "reinstall requires an SSH public key (pass --ssh-key or load a key in ssh-agent)"),
+    ):
+        if bad:
+            ui.die(msg)
+    ui.ok(f"Connected: OS={remote_id} · arch={remote_arch} · hostname={remote_hn or host_name} · host_config={host_name}")
     if remote.get("HAS_KEYS") != "1" and not need_reinstall and not pubkey:
         ui.warn("Remote ~/.ssh/authorized_keys is empty; ensure key auth works before enabling SSH password hardening")
-
-    local_host_exists = (ctx.garden_root / "hosts" / host_name).is_dir() and (ctx.garden_root / "profiles" / "hosts" / host_name).is_dir()
-
+    local_exists = (ctx.garden_root / "hosts" / host_name).is_dir() and (ctx.garden_root / "profiles/hosts" / host_name).is_dir()
     if args.dry_run:
-        _print_deploy_plan(
-            ctx, args,
-            host_name=host_name, alias=alias, repo_url=repo_url, garden_url=garden_url,
-            remote_garden_dir=remote_garden_dir, need_reinstall=need_reinstall,
-            pubkey=pubkey, local_host_exists=local_host_exists,
-        )
+        ui.heading("Deployment plan")
+        ui.warn(f"[REINSTALL] Wipe & install Gentoo (systemd) via bin456789/reinstall ({config.REINSTALL_URLS[args.binhost]})") if need_reinstall else ui.ok("Remote is already Gentoo — skipping reinstall (in-place deployment)")
+        ui.info(f"Repo URL: {repo_url} -> ~/locezos (CLI alias: {alias})" + (f" · Garden: {garden_url} -> ~/{remote_rel_dir}" if garden_url else ""))
+        ui.ok(f"Using existing local host config: {ctx.rel_display(ctx.garden_root / 'hosts' / host_name)}") if local_exists else ui.info(f"Will scaffold host on target: {alias} init --host {host_name} --probe --preset {args.preset} --binhost {args.binhost}")
+        ui.info(f"Will run: {alias} --host {host_name} bloom portage && bloom etc{'' if args.skip_weave else ' && weave --sync (in tmux)'} && bloom services && card")
+        print("\n" + ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} deploy {args.target}' to deploy! ✧"))
         return
 
-    accept_new = False
+    accept_new = need_reinstall
     if need_reinstall:
         assert pubkey is not None
-        _reinstall_and_wait(args, host_name=host_name, remote_id=remote_id, old_boot_id=remote.get("BOOT_ID") or "", pubkey=pubkey)
-        accept_new = True
-
+        _reinstall_and_wait(target, port, args, host_name=host_name, remote_id=remote_id, old_boot_id=remote.get("BOOT_ID") or "", pubkey=pubkey)
     ui.heading(f"Bootstrapping LocezOS on {target} (alias={alias})")
-    ssh_run_script(
-        target, args.ssh_port, "bootstrap.sh",
-        [repo_url or "", alias, garden_url or "", garden_dir_name or ""],
-        accept_new=accept_new,
-    )
-
-    _sync_or_init_host(
-        ctx, args,
-        host_name=host_name, alias=alias, remote_garden_dir=remote_garden_dir,
-        local_host_exists=local_host_exists, accept_new=accept_new,
-    )
-
+    ssh_run_script(target, port, "bootstrap.sh", [repo_url or "", alias, garden_url or "", garden_dir_name or ""], accept_new=accept_new)
+    if local_exists:
+        ui.heading(f"Syncing local host definition ({host_name}) to remote ~/{remote_rel_dir}")
+        _rsync_host_paths(ctx, target, port, host_name, remote_rel_dir, push=True, accept_new=accept_new)
+    else:
+        ui.heading(f"Scaffolding host '{host_name}' on remote")
+        ssh_run_cmd(target, port, [alias, "init", "--host", host_name, "--probe", "--preset", args.preset, "--binhost", args.binhost, "--ssh-port", str(port), "--force", *(["--mixins", args.mixins] if args.mixins else []), *(["--no-binpkg"] if args.no_binpkg else [])], accept_new=accept_new)
     ui.heading(f"Blooming & weaving {host_name} on {target}")
-    ssh_run_cmd(target, args.ssh_port, [alias, "--host", host_name, "bloom", "portage"], accept_new=accept_new)
-    ssh_run_cmd(target, args.ssh_port, [alias, "--host", host_name, "bloom", "etc"], accept_new=accept_new)
-
-    if not args.skip_weave:
-        if not _run_remote_weave(ctx, args, alias=alias, host_name=host_name, accept_new=accept_new):
-            return
-
-    ssh_run_script(target, args.ssh_port, "activate.sh", [alias, host_name], accept_new=accept_new)
-
-    if not local_host_exists and not getattr(args, "no_pull_back", False):
-        _pull_back_host(ctx, args, host_name=host_name, remote_garden_dir=remote_garden_dir, accept_new=accept_new)
-
-    print()
-    print(ui.paint("sakura", f"🌸 ✦ Deployment complete! {host_name} ({target}) has bloomed! ✦"))
+    for layer in ("portage", "etc"):
+        ssh_run_cmd(target, port, [alias, "--host", host_name, "bloom", layer], accept_new=accept_new)
+    if not args.skip_weave and not _run_remote_weave(ctx, target, port, args, alias=alias, host_name=host_name, accept_new=accept_new):
+        return
+    ssh_run_script(target, port, "activate.sh", [alias, host_name], accept_new=accept_new)
+    if not local_exists and not getattr(args, "no_pull_back", False):
+        ui.heading(f"Pulling newly scaffolded host '{host_name}' back into local garden")
+        _rsync_host_paths(ctx, target, port, host_name, remote_rel_dir, push=False, accept_new=accept_new)
+        ui.ok(f"Synced '{host_name}' back into {ctx.garden_root} — review & commit with git")
+    print("\n" + ui.paint("sakura", f"🌸 ✦ Deployment complete! {host_name} ({target}) has bloomed! ✦"))

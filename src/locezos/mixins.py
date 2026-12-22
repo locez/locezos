@@ -1,9 +1,10 @@
-"""Mixin registry (profiles/mixins.toml), discovery, listing, and profile linting."""
+"""Mixin registry (profiles/mixins.toml), discovery, listing, and strict profile linting."""
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import make_dataclass
+import math
 from pathlib import Path
 import re
 import tomllib
@@ -11,445 +12,201 @@ import tomllib
 from . import config, system, ui
 from .context import Context
 
-VALID_TIERS = config.VALID_TIERS
-VALID_ARCHES = config.VALID_ARCHES
-ATOM_RE = config.ATOM_RE
+VALID_TIERS, VALID_ARCHES, ATOM_RE = config.VALID_TIERS, config.VALID_ARCHES, config.ATOM_RE
 USE_EXPAND_COLON_RE = re.compile(r"(?:^|\s)[A-Z][A-Z0-9_]+:")
 MAKE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-
-MIXIN_META_KEYS = frozenset({
-    "tier", "arches", "overlays", "binpkg_friendly", "services",
-    "open_tcp", "open_udp", "forward_policy", "summary",
-})
-HARDWARE_RULE_KEYS = frozenset({"when", "mixins", "packages", "package_use", "services", "note"})
-HARDWARE_SIMPLE_PREDS = frozenset({"bare_metal", "vm", "container", "has_battery", "has_bluetooth", "has_wifi", "is_efi", "preset_mode"})
+HARDWARE_SIMPLE_PREDS = frozenset("bare_metal vm container has_battery has_bluetooth has_wifi is_efi preset_mode".split())
 HARDWARE_PREFIX_PREDS = ("arch:", "cpu:", "gpu:", "any_gpu:", "mixin:", "ram_le:", "ram_ge:")
-HOST_NET_KEYS = frozenset({"ssh_port", "open_tcp_ports", "open_udp_ports", "forward_policy"})
-GARDEN_HOST_KEYS = frozenset({"ssh", "port", "alias", "local"})
-
-
-@dataclass(frozen=True)
-class MixinInfo:
-    name: str
-    path: Path
-    source: str
-    parent_ref: str
-    tier: str
-    arches: tuple[str, ...]
-    overlays: tuple[str, ...]
-    binpkg_friendly: bool
-    services: tuple[str, ...]
-    summary: str
-    overrides_upstream: bool = False
-
+PRIVACY_PATTERNS = (
+    ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("secret token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github" r"_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})")),
+    ("RFC1918 LAN IP", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
+    ("UUID", re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")),
+)
+_KEYS = {k: frozenset(v.split()) for k, v in (("mixin", "tier arches overlays binpkg_friendly services open_tcp open_udp forward_policy summary"), ("hw", "when mixins packages package_use services note"), ("net", "ssh_port open_tcp_ports open_udp_ports forward_policy"), ("garden", "ssh port alias local"))}
+MixinInfo = make_dataclass("MixinInfo", [("name", str), ("path", Path), ("source", str), ("parent_ref", str), ("tier", str), ("arches", tuple[str, ...]), ("overlays", tuple[str, ...]), ("binpkg_friendly", bool), ("services", tuple[str, ...]), ("summary", str), ("overrides_upstream", bool, False)], frozen=True)
 
 def load_manifest(root: Path) -> dict[str, dict]:
-    return system.load_toml(root / "profiles" / "mixins.toml")
+    return system.load_toml(root / "profiles/mixins.toml")
+def _dirs(p: Path) -> list[Path]:
+    return sorted(d for d in p.iterdir() if d.is_dir()) if p.is_dir() else []
+def _enum_lines(path: Path):
+    return ((i, s) for i, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1) if (s := raw.strip()))
+def _str_list(val: object) -> bool:
+    return isinstance(val, list) and all(isinstance(x, str) for x in val)
+def _port_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 65535
 
-
-def _scan_mixins(
-    root: Path,
-    *,
-    source: str,
-    parent_prefix: str,
-    default_tier: str,
-    upstream: dict[str, MixinInfo] | None = None,
-) -> dict[str, MixinInfo]:
-    manifest = load_manifest(root)
-    mixins_root = root / "profiles" / "mixins"
-    result: dict[str, MixinInfo] = {}
-    if not mixins_root.is_dir():
-        return result
-    for p in sorted(mixins_root.iterdir()):
-        if not p.is_dir():
-            continue
-        meta = manifest.get(p.name, {})
+def _scan_mixins(root: Path, *, source: str, parent_prefix: str, default_tier: str, upstream: dict[str, MixinInfo] | None = None) -> dict[str, MixinInfo]:
+    manifest, out = load_manifest(root), {}
+    for p in _dirs(root / "profiles/mixins"):
+        meta = manifest.get(p.name) if isinstance(manifest.get(p.name), dict) else {}
         base = upstream.get(p.name) if upstream else None
-        disk_services = tuple(system.read_entries(p / "services"))
-        services = tuple(meta["services"]) if "services" in meta else (
-            disk_services or (base.services if base else ())
-        )
-        result[p.name] = MixinInfo(
-            name=p.name,
-            path=p,
-            source=source,
-            parent_ref=f"{parent_prefix}{p.name}",
-            tier=str(meta.get("tier", base.tier if base else default_tier)),
-            arches=tuple(meta.get("arches", base.arches if base else VALID_ARCHES)),
-            overlays=tuple(meta.get("overlays", base.overlays if base else ())),
-            binpkg_friendly=bool(meta.get("binpkg_friendly", base.binpkg_friendly if base else True)),
-            services=services,
-            summary=str(meta.get("summary", base.summary if base else "Custom garden mixin")),
-            overrides_upstream=base is not None,
-        )
-    return result
-
+        tl = lambda k, d: tuple(str(x) for x in meta[k]) if isinstance(meta.get(k), list) else d
+        svcs = tl("services", ()) if "services" in meta else (tuple(system.read_entries(p / "services")) or (base.services if base else ()))
+        out[p.name] = MixinInfo(p.name, p, source, f"{parent_prefix}{p.name}", str(meta.get("tier", base.tier if base else default_tier)), tl("arches", base.arches if base else VALID_ARCHES), tl("overlays", base.overlays if base else ()), bool(meta.get("binpkg_friendly", base.binpkg_friendly if base else True)), svcs, str(meta.get("summary", base.summary if base else "Custom garden mixin")), base is not None)
+    return out
 
 def discover_mixins_split(ctx: Context) -> tuple[dict[str, MixinInfo], dict[str, MixinInfo]]:
-    """Return (upstream_mixins, garden_mixins) scanned once from disk."""
-    upstream_prefix = f"{ctx.repo_dst.name}:mixins/" if ctx.is_split_garden else "../../mixins/"
-    up = _scan_mixins(
-        ctx.framework_root,
-        source=ctx.repo_dst.name,
-        parent_prefix=upstream_prefix,
-        default_tier="core",
-    )
-    if not ctx.is_split_garden:
-        return up, {}
-    garden = _scan_mixins(
-        ctx.garden_root,
-        source=ctx.garden_repo_name,
-        parent_prefix="../../mixins/",
-        default_tier="garden",
-        upstream=up,
-    )
-    return up, garden
-
+    up = _scan_mixins(ctx.framework_root, source=ctx.repo_dst.name, parent_prefix=(f"{ctx.repo_dst.name}:mixins/" if ctx.is_split_garden else "../../mixins/"), default_tier="core")
+    return (up, _scan_mixins(ctx.garden_root, source=ctx.garden_repo_name, parent_prefix="../../mixins/", default_tier="garden", upstream=up)) if ctx.is_split_garden else (up, {})
 
 def discover_mixins(ctx: Context) -> dict[str, MixinInfo]:
-    """Return {mixin_name: MixinInfo} merging upstream mixins with optional garden mixins."""
     up, garden = discover_mixins_split(ctx)
     return {**up, **garden}
 
-
 def cmd_mixins(ctx: Context, args: argparse.Namespace) -> None:
     up, garden = discover_mixins_split(ctx)
-
-    def _matches(m: MixinInfo, *, force_tier: str | None = None) -> bool:
-        tier = force_tier or m.tier
-        return (
-            (not args.arch or args.arch in m.arches)
-            and (not args.tier or tier == args.tier)
-            and (not args.pure or not m.overlays)
-        )
-
-    up_rows = [m for m in up.values() if _matches(m)]
-    garden_rows = [m for m in garden.values() if _matches(m, force_tier="garden")]
-
-    scope_bits = [b for b in (args.tier, args.arch, "pure" if args.pure else None) if b]
-    suffix = f" [{' · '.join(scope_bits)}]" if scope_bits else ""
-    count_label = f"{len(up_rows)} upstream" + (f" · {len(garden_rows)} garden" if garden_rows else "")
-    ui.banner(f"✿ {ctx.brand} · Mixins ✦ {count_label}{suffix}")
-
-    if not up_rows and not garden_rows:
-        ui.info("No mixins match the requested filter.")
-        return
-
+    match = lambda m, t=None: (not args.arch or args.arch in m.arches) and (not args.tier or (t or m.tier) == args.tier) and (not args.pure or not m.overlays)
+    up_rows, g_rows = [m for m in up.values() if match(m)], [m for m in garden.values() if match(m, "garden")]
+    scope = " · ".join(b for b in (args.tier, args.arch, "pure" if args.pure else None) if b)
+    ui.banner(f"✿ {ctx.brand} · Mixins ✦ {len(up_rows)} upstream{f' · {len(g_rows)} garden' if g_rows else ''}{f' [{scope}]' if scope else ''}")
+    if not up_rows and not g_rows:
+        return ui.info("No mixins match the requested filter.")
     if not args.tier:
+        presets, summaries = config.load_presets(ctx.framework_root, ctx.garden_root)
         ui.heading("Presets (out-of-the-box via 'init --preset <name>')")
-        for pname, pmixins in config.INIT_PRESETS.items():
-            summary = config.PRESET_SUMMARIES.get(pname, "")
-            print(f"  {ui.paint('sakura', f'{pname:<15}')} {ui.paint('star', ' · '.join(pmixins))}")
-            if summary:
-                print(f"  {'':<15} {ui.paint('mist', summary)}")
+        for pname, pmixins in presets.items():
+            print(f"  {ui.paint('sakura', f'{pname:<15}')} {ui.paint('star', ' · '.join(pmixins))}" + (f"\n  {'':<15} {ui.paint('mist', s)}" if (s := summaries.get(pname)) else ""))
         print()
-
     print(ui.paint("mist", f"  {'MIXIN':<15} {'ARCH':<12} {'EXTRA OVERLAY':<20} SUMMARY"))
+    for lbl, group, is_g in (*((l, [m for m in up_rows if m.tier == t], False) for t, l in (("core", "Core (pure ::gentoo)"), ("desktop", "Desktop (pure ::gentoo)"), ("extra", "Extra (requires additional overlay)"))), (f"Garden overrides & custom ({ctx.garden_repo_name})", g_rows, True)):
+        if group:
+            ui.heading(lbl)
+            for m in group:
+                ov = ui.paint("gold", f"{'+' + ','.join(m.overlays):<20}") if m.overlays else ui.paint("mint", f"{'— (gentoo)':<20}")
+                print(f"  {ui.paint('sakura', f'{m.name:<15}')} {ui.paint('mist', f'{",".join(m.arches):<12}')} {ov} {f'↳ extends {m.name}: {m.summary}' if (is_g and m.overrides_upstream) else m.summary}")
 
-    def _print_row(m: MixinInfo, *, is_garden: bool = False) -> None:
-        arch_str = ",".join(m.arches)
-        if m.overlays:
-            ov_col = ui.paint("gold", f"{'+' + ','.join(m.overlays):<20}")
-        else:
-            ov_col = ui.paint("mint", f"{'— (gentoo)':<20}")
-        summary = f"↳ extends {m.name}: {m.summary}" if (is_garden and m.overrides_upstream) else m.summary
-        print(f"  {ui.paint('sakura', f'{m.name:<15}')} {ui.paint('mist', f'{arch_str:<12}')} {ov_col} {summary}")
+def _read_toml(path: Path, rel: str, issues: list[tuple[str, str, str]]) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        issues.append(("ERROR", rel, f"invalid TOML syntax: {exc}"))
+        return None
 
-    tier_labels = {
-        "core": "Core (pure ::gentoo)",
-        "desktop": "Desktop (pure ::gentoo)",
-        "extra": "Extra (requires additional overlay)",
-    }
-    for tier, heading_text in tier_labels.items():
-        group = [m for m in up_rows if m.tier == tier]
-        if not group:
+def _check_net(tbl: dict, loc: str, tcp_k: str, udp_k: str, issues: list[tuple[str, str, str]], *, check_ssh: bool = False) -> None:
+    if check_ssh and "ssh_port" in tbl and not _port_int(tbl["ssh_port"]):
+        issues.append(("ERROR", loc, f"invalid ssh_port {tbl['ssh_port']!r} (expected integer 1-65535)"))
+    issues.extend(("ERROR", loc, f"invalid {k} {tbl[k]!r} (expected list of ports/ranges)") for k in (tcp_k, udp_k) if k in tbl and (not isinstance(tbl[k], list) or any(isinstance(p, bool) or not config.validate_port_spec(str(p)) for p in tbl[k])))
+    if "forward_policy" in tbl and tbl["forward_policy"] not in ("drop", "accept"):
+        issues.append(("ERROR", loc, f"invalid forward_policy {tbl['forward_policy']!r} (expected 'drop' or 'accept')"))
+
+def _iter_tables(tbl: dict, allowed: frozenset[str], loc_fmt: str, issues: list[tuple[str, str, str]], kind: str):
+    for name, val in tbl.items():
+        loc = loc_fmt.format(name)
+        if not isinstance(val, dict):
+            issues.append(("ERROR", loc, f"{kind} must be a TOML table"))
             continue
-        ui.heading(heading_text)
-        for m in group:
-            _print_row(m)
-
-    if garden_rows:
-        ui.heading(f"Garden overrides & custom ({ctx.garden_repo_name})")
-        for m in garden_rows:
-            _print_row(m, is_garden=True)
-
-
-def _lint_make_defaults(path: Path, rel: str) -> list[tuple[str, str, str]]:
-    issues: list[tuple[str, str, str]] = []
-    in_quote: str | None = None
-    for idx, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        line = raw.strip()
-        if not line or (not in_quote and line.startswith("#")):
-            continue
-        if in_quote:
-            if line.count(in_quote) % 2 == 1:
-                in_quote = None
-            continue
-        if not MAKE_VAR_RE.match(line):
-            issues.append(("ERROR", f"{rel}:{idx}", f"invalid make.defaults assignment: {line!r}"))
-            continue
-        rhs = line.split("=", 1)[1]
-        for q in ('"', "'"):
-            if rhs.startswith(q) and rhs.count(q) % 2 == 1:
-                in_quote = q
-                break
-    return issues
-
-
-def _lint_profile_dir(ctx: Context, root: Path, prof_dir: Path) -> list[tuple[str, str, str]]:
-    issues: list[tuple[str, str, str]] = []
-    rel_dir = str(prof_dir.relative_to(root))
-
-    pkgs_path = prof_dir / "packages"
-    if pkgs_path.is_dir():
-        issues.append(("ERROR", f"{rel_dir}/packages", "Portage profile 'packages' must be a single file, not a directory"))
-    elif pkgs_path.is_file():
-        atoms: list[str] = []
-        seen: set[str] = set()
-        for idx, raw in enumerate(pkgs_path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if not ATOM_RE.match(line):
-                issues.append(("ERROR", f"{rel_dir}/packages:{idx}", f"invalid package atom: {line!r}"))
-                continue
-            if line in seen:
-                issues.append(("ERROR", f"{rel_dir}/packages:{idx}", f"duplicate package atom: {line}"))
-            seen.add(line)
-            atoms.append(line)
-        if atoms != sorted(atoms):
-            issues.append(("WARN", f"{rel_dir}/packages", "package list is not alphabetically sorted"))
-
-    for fname in ("package.use", "package.accept_keywords", "package.mask"):
-        fpath = prof_dir / fname
-        if not fpath.is_file():
-            continue
-        rel = f"{rel_dir}/{fname}"
-        has_comment = False
-        has_entry = False
-        for idx, raw in enumerate(fpath.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith("#"):
-                has_comment = True
-                continue
-            has_entry = True
-            if line.startswith("*/*"):
-                issues.append(("ERROR", f"{rel}:{idx}", "Portage profiles forbid '*/*' wildcards (move to hosts/<host>/)"))
-            if fname == "package.use" and USE_EXPAND_COLON_RE.search(line):
-                issues.append(("ERROR", f"{rel}:{idx}", "Portage profile package.use forbids 'USE_EXPAND:' colon syntax (set in make.defaults)"))
-        if fname == "package.accept_keywords" and has_entry and not has_comment:
-            issues.append(("WARN", rel, "add a '#' comment explaining why these keywords are required"))
-
-    md = prof_dir / "make.defaults"
-    if md.is_file():
-        issues.extend(_lint_make_defaults(md, f"{rel_dir}/make.defaults"))
-
-    parent = prof_dir / "parent"
-    if parent.is_file():
-        upstream_prefix = f"{ctx.repo_dst.name}:mixins/"
-        for idx, raw in enumerate(parent.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("../../mixins/"):
-                target = root / "profiles" / "mixins" / line.removeprefix("../../mixins/")
-                if not target.is_dir():
-                    issues.append(("ERROR", f"{rel_dir}/parent:{idx}", f"referenced local mixin does not exist: {line}"))
-            elif line.startswith(upstream_prefix):
-                target = ctx.framework_root / "profiles" / "mixins" / line.removeprefix(upstream_prefix)
-                if not target.is_dir():
-                    issues.append(("ERROR", f"{rel_dir}/parent:{idx}", f"referenced upstream mixin does not exist: {line}"))
-
-    return issues
-
+        issues.extend(("ERROR", loc, f"unknown key {k!r} (allowed: {', '.join(sorted(allowed))})") for k in sorted(set(val) - allowed))
+        yield name, val, loc
 
 def _valid_hw_atom(pred: str) -> bool:
-    p = pred.strip()
-    if p.startswith("not:"):
-        p = p[4:].strip()
+    p = pred.strip().removeprefix("not:").strip()
     if p in HARDWARE_SIMPLE_PREDS:
         return True
     if p.startswith(("ram_le:", "ram_ge:")):
         try:
-            float(p.split(":", 1)[1])
-            return True
+            return math.isfinite(float(p.split(":", 1)[1]))
         except ValueError:
             return False
     return any(p.startswith(pfx) and len(p) > len(pfx) for pfx in HARDWARE_PREFIX_PREDS)
 
-
-def _lint_host_toml(path: Path, rel: str) -> list[tuple[str, str, str]]:
-    issues: list[tuple[str, str, str]] = []
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as exc:
-        return [("ERROR", rel, f"invalid TOML syntax: {exc}")]
-
-    net = data.get("network")
-    if net is None:
-        return issues
-    if not isinstance(net, dict):
-        return [("ERROR", f"{rel}[network]", "'network' must be a TOML table")]
-
-    for k in sorted(set(net) - HOST_NET_KEYS):
-        issues.append(("ERROR", f"{rel}[network]", f"unknown key {k!r} (allowed: {', '.join(sorted(HOST_NET_KEYS))})"))
-    if "ssh_port" in net:
-        sp = net["ssh_port"]
-        if not isinstance(sp, int) or isinstance(sp, bool) or not (1 <= sp <= 65535):
-            issues.append(("ERROR", f"{rel}[network]", f"invalid ssh_port {sp!r} (expected integer 1-65535)"))
-    for key in ("open_tcp_ports", "open_udp_ports"):
-        if key in net:
-            val = net[key]
-            if not isinstance(val, list) or any(not config.validate_port_spec(str(p)) for p in val):
-                issues.append(("ERROR", f"{rel}[network]", f"invalid {key} {val!r} (expected list of ports/ranges)"))
-    if "forward_policy" in net and net["forward_policy"] not in ("drop", "accept"):
-        issues.append(("ERROR", f"{rel}[network]", f"invalid forward_policy {net['forward_policy']!r} (expected 'drop' or 'accept')"))
-    return issues
-
-
-def _lint_garden_toml(path: Path) -> list[tuple[str, str, str]]:
-    issues: list[tuple[str, str, str]] = []
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as exc:
-        return [("ERROR", "garden.toml", f"invalid TOML syntax: {exc}")]
-    hosts = data.get("hosts")
-    if hosts is None:
-        return issues
-    if not isinstance(hosts, dict):
-        return [("ERROR", "garden.toml[hosts]", "'hosts' must be a TOML table")]
-    for hname, cfg in hosts.items():
-        if not isinstance(cfg, dict):
-            issues.append(("ERROR", f"garden.toml[hosts.{hname}]", "host entry must be a TOML table"))
-            continue
-        for k in sorted(set(cfg) - GARDEN_HOST_KEYS):
-            issues.append(("ERROR", f"garden.toml[hosts.{hname}]", f"unknown key {k!r} (allowed: {', '.join(sorted(GARDEN_HOST_KEYS))})"))
-        if "port" in cfg:
-            pt = cfg["port"]
-            if not isinstance(pt, int) or isinstance(pt, bool) or not (1 <= pt <= 65535):
-                issues.append(("ERROR", f"garden.toml[hosts.{hname}]", f"invalid port {pt!r} (expected integer 1-65535)"))
-    return issues
-
+def _lint_profile_dir(ctx: Context, root: Path, prof_dir: Path, issues: list[tuple[str, str, str]]) -> None:
+    rel_dir, add = str(prof_dir.relative_to(root)), issues.append
+    if (pkgs := prof_dir / "packages").is_dir():
+        add(("ERROR", f"{rel_dir}/packages", "Portage profile 'packages' must be a single file, not a directory"))
+    elif pkgs.is_file():
+        atoms, seen = [], set()
+        for idx, ln in ((i, s) for i, s in _enum_lines(pkgs) if not s.startswith("#")):
+            if not ATOM_RE.match(ln):
+                add(("ERROR", f"{rel_dir}/packages:{idx}", f"invalid package atom: {ln!r}"))
+            else:
+                if ln in seen:
+                    add(("ERROR", f"{rel_dir}/packages:{idx}", f"duplicate package atom: {ln}"))
+                seen.add(ln)
+                atoms.append(ln)
+        if atoms != sorted(atoms):
+            add(("WARN", f"{rel_dir}/packages", "package list is not alphabetically sorted"))
+    for fname in ("package.use", "package.accept_keywords", "package.mask"):
+        fp0 = prof_dir / fname
+        for fp in ([fp0] if fp0.is_file() else (sorted(p for p in fp0.rglob("*") if p.is_file()) if fp0.is_dir() else ())):
+            rel, lines = str(fp.relative_to(root)), list(_enum_lines(fp))
+            has_c, entries = any(s.startswith("#") for _, s in lines), [(i, s) for i, s in lines if not s.startswith("#")]
+            issues.extend(("ERROR", f"{rel}:{i}", "Portage profiles forbid '*/*' wildcards (move to hosts/<host>/)" if ln.startswith("*/*") else f"Portage profiles forbid wildcard atoms ({ln.split()[0]!r}; move to hosts/<host>/)") for i, ln in entries if "*" in ln.split()[0])
+            if fname == "package.use":
+                issues.extend(("ERROR", f"{rel}:{i}", "Portage profile package.use forbids 'USE_EXPAND:' colon syntax (set in make.defaults)") for i, ln in entries if USE_EXPAND_COLON_RE.search(ln))
+            if fname == "package.accept_keywords" and entries and not has_c:
+                add(("WARN", rel, "add a '#' comment explaining why these keywords are required"))
+    if (md := prof_dir / "make.defaults").is_file():
+        in_q: str | None = None
+        for idx, ln in _enum_lines(md):
+            if in_q:
+                in_q = None if ln.count(in_q) % 2 == 1 else in_q
+            elif not ln.startswith("#") and not MAKE_VAR_RE.match(ln):
+                add(("ERROR", f"{rel_dir}/make.defaults:{idx}", f"invalid make.defaults assignment: {ln!r}"))
+            elif not ln.startswith("#"):
+                in_q = next((q for q in ('"', "'") if (rhs := ln.split("=", 1)[1]).startswith(q) and rhs.count(q) % 2 == 1), None)
+        if in_q:
+            add(("ERROR", f"{rel_dir}/make.defaults", f"unclosed {in_q} quote in make.defaults"))
+    if (parent := prof_dir / "parent").is_file():
+        checks = (("../../mixins/", root / "profiles/mixins", "local"), (f"{ctx.repo_dst.name}:mixins/", ctx.framework_root / "profiles/mixins", "upstream"))
+        issues.extend(("ERROR", f"{rel_dir}/parent:{idx}", f"referenced {k} mixin does not exist: {ln}") for idx, ln in _enum_lines(parent) if not ln.startswith("#") for pfx, base, k in checks if ln.startswith(pfx) and not (base / ln.removeprefix(pfx)).is_dir())
 
 def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str, str, str]]:
-    issues: list[tuple[str, str, str]] = []
-    manifest_path = root / "profiles" / "mixins.toml"
-    manifest: dict[str, dict] = {}
-    if manifest_path.is_file():
-        try:
-            manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
-            issues.append(("ERROR", "profiles/mixins.toml", f"invalid TOML syntax: {exc}"))
-            return issues
-    elif is_upstream:
+    issues, mp = [], root / "profiles/mixins.toml"
+    manifest = _read_toml(mp, "profiles/mixins.toml", issues)
+    if mp.is_file() and manifest is None:
+        return issues
+    if not mp.is_file() and is_upstream:
         issues.append(("ERROR", "profiles/mixins.toml", "missing upstream mixin manifest"))
-
-    mixins_dir = root / "profiles" / "mixins"
-    actual_mixins = sorted(p.name for p in mixins_dir.iterdir() if p.is_dir()) if mixins_dir.is_dir() else []
-
-    for name, meta in manifest.items():
-        if not isinstance(meta, dict):
-            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", "mixin entry must be a TOML table"))
-            continue
-        if name not in actual_mixins:
-            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"declared mixin has no directory under profiles/mixins/{name}"))
-        for k in sorted(set(meta) - MIXIN_META_KEYS):
-            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"unknown key {k!r} (allowed: {', '.join(sorted(MIXIN_META_KEYS))})"))
-        if "tier" in meta and meta["tier"] not in VALID_TIERS:
-            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid tier {meta['tier']!r} (expected one of {', '.join(VALID_TIERS)})"))
-        if "arches" in meta:
-            arches = meta["arches"]
-            if not isinstance(arches, list) or not arches or any(a not in VALID_ARCHES for a in arches):
-                issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid arches {arches!r} (expected subset of {', '.join(VALID_ARCHES)})"))
-        for pkey in ("open_tcp", "open_udp"):
-            if pkey in meta:
-                pv = meta[pkey]
-                if not isinstance(pv, list) or any(not config.validate_port_spec(str(p)) for p in pv):
-                    issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid {pkey} {pv!r}"))
-        if "forward_policy" in meta and meta["forward_policy"] not in ("drop", "accept"):
-            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", f"invalid forward_policy {meta['forward_policy']!r} (expected 'drop' or 'accept')"))
-        if is_upstream and not str(meta.get("summary", "")).strip():
-            issues.append(("ERROR", f"profiles/mixins.toml[{name}]", "missing non-empty 'summary'"))
-
+    actual = [p.name for p in _dirs(root / "profiles/mixins")]
+    for name, meta, loc in _iter_tables(manifest or {}, _KEYS["mixin"], "profiles/mixins.toml[{}]", issues, "mixin entry"):
+        issues.extend(("ERROR", loc, msg) for cond, msg in (
+            (name not in actual, f"declared mixin has no directory under profiles/mixins/{name}"),
+            ("tier" in meta and meta["tier"] not in VALID_TIERS, f"invalid tier {meta.get('tier')!r} (expected one of {', '.join(VALID_TIERS)})"),
+            ("arches" in meta and (not _str_list(meta["arches"]) or not meta["arches"] or any(a not in VALID_ARCHES for a in meta["arches"])), f"invalid arches {meta.get('arches')!r} (expected subset of {', '.join(VALID_ARCHES)})"),
+            (is_upstream and not str(meta.get("summary", "")).strip(), "missing non-empty 'summary'"),
+        ) if cond)
+        issues.extend(("ERROR", loc, f"invalid {k} {meta[k]!r} (expected list of strings)") for k in ("overlays", "services") if k in meta and not _str_list(meta[k]))
+        _check_net(meta, loc, "open_tcp", "open_udp", issues)
     if is_upstream:
-        for name in actual_mixins:
-            if name not in manifest:
-                issues.append(("ERROR", f"profiles/mixins/{name}", "mixin directory is missing from profiles/mixins.toml"))
-        for preset, preset_mixins in config.INIT_PRESETS.items():
-            for m in preset_mixins:
-                if m not in actual_mixins:
-                    issues.append(("ERROR", f"INIT_PRESETS[{preset}]", f"preset references unknown mixin '{m}'"))
-
-    hw_path = root / "profiles" / "hardware.toml"
-    if hw_path.is_file():
-        try:
-            hw_data = tomllib.loads(hw_path.read_text(encoding="utf-8"))
-            for rname, rule in hw_data.items():
-                if not isinstance(rule, dict) or not isinstance(rule.get("when"), list):
-                    issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", "hardware rule must be a table with a 'when' list"))
-                    continue
-                for k in sorted(set(rule) - HARDWARE_RULE_KEYS):
-                    issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", f"unknown key {k!r} (allowed: {', '.join(sorted(HARDWARE_RULE_KEYS))})"))
-                for clause in rule["when"]:
-                    if not isinstance(clause, str) or not clause.strip():
-                        issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", f"invalid 'when' clause {clause!r}"))
-                        continue
-                    for opt in clause.split("|"):
-                        if not _valid_hw_atom(opt):
-                            issues.append(("ERROR", f"profiles/hardware.toml[{rname}]", f"unknown hardware predicate {opt.strip()!r}"))
-        except tomllib.TOMLDecodeError as exc:
-            issues.append(("ERROR", "profiles/hardware.toml", f"invalid TOML syntax: {exc}"))
-
-    garden_toml = root / "garden.toml"
-    if garden_toml.is_file():
-        issues.extend(_lint_garden_toml(garden_toml))
-
-    hosts_dir = root / "hosts"
-    if hosts_dir.is_dir():
-        for hdir in sorted(hosts_dir.iterdir()):
-            ht = hdir / "host.toml"
-            if hdir.is_dir() and hdir.name != "common" and ht.is_file():
-                issues.extend(_lint_host_toml(ht, f"hosts/{hdir.name}/host.toml"))
-
-    for sub in ("mixins", "hosts"):
-        base = root / "profiles" / sub
-        if not base.is_dir():
+        issues.extend(("ERROR", f"profiles/mixins/{n}", "mixin directory is missing from profiles/mixins.toml") for n in actual if n not in (manifest or {}))
+        issues.extend(("ERROR", f"INIT_PRESETS[{pr}]", f"preset references unknown mixin '{m}'") for pr, ms in config.INIT_PRESETS.items() for m in ms if m not in actual)
+    for _, rule, loc in _iter_tables(_read_toml(root / "profiles/hardware.toml", "profiles/hardware.toml", issues) or {}, _KEYS["hw"], "profiles/hardware.toml[{}]", issues, "hardware rule"):
+        if not isinstance(rule.get("when"), list):
+            issues.append(("ERROR", loc, "hardware rule must be a table with a 'when' list"))
             continue
-        for prof_dir in sorted(base.iterdir()):
-            if prof_dir.is_dir():
-                issues.extend(_lint_profile_dir(ctx, root, prof_dir))
-
+        issues.extend(("ERROR", loc, f"invalid {k} {rule[k]!r} (expected list of strings)") for k in ("mixins", "packages", "package_use", "services") if k in rule and not _str_list(rule[k]))
+        for cl in rule["when"]:
+            issues.extend([("ERROR", loc, f"invalid 'when' clause {cl!r}")] if (not isinstance(cl, str) or not cl.strip()) else (("ERROR", loc, f"unknown hardware predicate {o.strip()!r}") for o in cl.split("|") if not _valid_hw_atom(o)))
+    if (gd := _read_toml(root / "garden.toml", "garden.toml", issues)) is not None and (hosts := gd.get("hosts")) is not None:
+        if not isinstance(hosts, dict):
+            issues.append(("ERROR", "garden.toml[hosts]", "'hosts' must be a TOML table"))
+        else:
+            issues.extend(("ERROR", loc, f"invalid port {cfg['port']!r} (expected integer 1-65535)") for _, cfg, loc in _iter_tables(hosts, _KEYS["garden"], "garden.toml[hosts.{}]", issues, "host entry") if "port" in cfg and not _port_int(cfg["port"]))
+    for hdir in _dirs(root / "hosts"):
+        if hdir.name != "common" and (hd := _read_toml(hdir / "host.toml", f"hosts/{hdir.name}/host.toml", issues)) is not None and (net := hd.get("network")) is not None:
+            for _, ntbl, loc in _iter_tables({"network": net}, _KEYS["net"], f"hosts/{hdir.name}/host.toml[{{}}]", issues, "'network'"):
+                _check_net(ntbl, loc, "open_tcp_ports", "open_udp_ports", issues, check_ssh=True)
+        for fp in ([hdir / "host.toml"] if (hdir / "host.toml").is_file() else []) + ([p for p in sorted((hdir / "etc").rglob("*")) if p.is_file()] if (hdir / "etc").is_dir() else []):
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            issues.extend(("WARN", str(fp.relative_to(root)), f"possible {lbl} in tracked file (public-repo privacy check)") for lbl, rx in PRIVACY_PATTERNS if rx.search(txt))
+    for d in (*_dirs(root / "profiles/mixins"), *_dirs(root / "profiles/hosts")):
+        _lint_profile_dir(ctx, root, d, issues)
     return issues
-
 
 def cmd_lint(ctx: Context, args: argparse.Namespace) -> None:
     ui.banner(f"✿ {ctx.brand} · Lint ✦ checking mixins & profiles")
-    targets: list[tuple[str, Path, bool]] = [(f"upstream ({ctx.repo_dst.name})", ctx.framework_root, True)]
-    if ctx.is_split_garden:
-        targets.append((f"garden ({ctx.garden_repo_name})", ctx.garden_root, False))
-
-    total_errors = 0
-    total_warns = 0
-    for label, root, is_upstream in targets:
-        ui.heading(f"Linting {label}: {root}")
-        issues = lint_repo(ctx, root, is_upstream=is_upstream)
-        if not issues:
+    errs = warns = 0
+    for name, root, is_up in ctx.repo_roots:
+        ui.heading(f"Linting {'upstream' if is_up else 'garden'} ({name}): {root}")
+        if not (issues := lint_repo(ctx, root, is_upstream=is_up)):
             ui.ok("All profiles, mixins & manifests are spotless")
-            continue
         for sev, loc, msg in issues:
-            if sev == "ERROR":
-                total_errors += 1
-                print(f"  {ui.paint('coral', '✖ err ')}  {loc}: {msg}")
-            else:
-                total_warns += 1
-                ui.warn(f"{loc}: {msg}")
-
-    print()
-    if total_errors or (args.strict and total_warns):
-        ui.die(f"lint failed ({total_errors} error(s), {total_warns} warning(s))")
-    if total_warns:
-        print(ui.paint("gold", f"✧ Lint passed with {total_warns} warning(s) (pass --strict to fail on warnings) ✧"))
-    else:
-        print(ui.paint("mint", "✧ All mixins & profiles passed lint cleanly! ✧"))
+            errs, warns = errs + (sev == "ERROR"), warns + (sev != "ERROR")
+            print(f"  {ui.paint('coral', '✖ err ')}  {loc}: {msg}") if sev == "ERROR" else ui.warn(f"{loc}: {msg}")
+    if errs or (args.strict and warns):
+        ui.die(f"lint failed ({errs} error(s), {warns} warning(s))")
+    print("\n" + ui.paint("gold" if warns else "mint", f"✧ Lint passed with {warns} warning(s) (pass --strict to fail on warnings) ✧" if warns else "✧ All mixins & profiles passed lint cleanly! ✧"))

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, config, hardware, init_host, mixins, plugins, portage, system
+from locezos import cli, config, deploy, hardware, init_host, mix_ops, mixins, plugins, portage, system
 from locezos.context import Context
 
 from helpers import DEFAULT_AMD64_VM_HW, make_temp_repo
@@ -312,6 +314,86 @@ class TestHardwareProbeAndSmartInit(unittest.TestCase):
             self.assertIn("# VIDEO_CARDS=", (repo / "profiles" / "hosts" / "generic" / "make.defaults").read_text(encoding="utf-8"))
             self.assertNotIn("nvidia-drivers", (repo / "profiles" / "hosts" / "generic" / "packages").read_text(encoding="utf-8"))
             self.assertEqual(mixins.lint_repo(ctx, repo, is_upstream=True), [])
+
+    def test_custom_presets_clone_from_with_overlays_privacy_lint_and_deploy_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "blooms", repo_name="blooms", with_mixins=False)
+            (garden / "profiles" / "presets.toml").write_text(
+                '[homelab]\nmixins = ["binpkg", "base", "containers"]\nsummary = "Custom homelab"\n',
+                encoding="utf-8",
+            )
+            ctx = Context(fw, garden)
+
+            # 1) Custom garden preset via config.load_presets + cmd_mixins display
+            init_ns = argparse.Namespace(
+                host="node1", init_host="node1", preset="homelab", mixins=None, from_host=None,
+                no_binpkg=False, binhost="official", arch="amd64", ssh_port=2222,
+                v3=False, no_v3=False, probe=False, portable=True, force=False, with_overlays=False,
+            )
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, init_ns)
+            self.assertIn("locezos:mixins/containers", (garden / "profiles/hosts/node1/parent").read_text(encoding="utf-8"))
+            mbuf = io.StringIO()
+            with contextlib.redirect_stdout(mbuf):
+                mixins.cmd_mixins(ctx, argparse.Namespace(arch=None, tier=None, pure=False))
+            self.assertIn("homelab", mbuf.getvalue())
+
+            # 2) --from clones mixin stack & host.toml defaults, and --with-overlays auto-declares overlays
+            clone_ns = argparse.Namespace(**{**vars(init_ns), "host": "node2", "init_host": "node2", "preset": "server", "from_host": "node1", "ssh_port": 22})
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, clone_ns)
+            self.assertIn("locezos:mixins/containers", (garden / "profiles/hosts/node2/parent").read_text(encoding="utf-8"))
+            self.assertIn("ssh_port = 2222", (garden / "hosts/node2/host.toml").read_text(encoding="utf-8"))
+
+            ov_ns = argparse.Namespace(**{**vars(init_ns), "host": "gamer", "init_host": "gamer", "mixins": "binpkg,base,gaming", "ssh_port": 22, "with_overlays": True})
+            with (
+                mock.patch("socket.gethostname", return_value="workstation"),
+                mock.patch.object(mix_ops, "lookup_gentoo_overlay", side_effect=lambda n: ("git", f"https://example.invalid/{n}.git")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                init_host.cmd_init(ctx, ov_ns)
+            self.assertTrue((garden / "hosts/gamer/repos.conf/steam-overlay.conf").is_file())
+
+            # 3) Privacy lint catches RFC1918 IP, UUID, PEM key, and secret token as WARN
+            etc_dir = garden / "hosts/node1/etc"
+            (etc_dir / "leak.conf").write_text("ip = 192.168." + "1.42\n", encoding="utf-8")
+            p_issues = mixins.lint_repo(ctx, garden, is_upstream=False)
+            self.assertTrue(any(sev == "WARN" and "RFC1918 LAN IP" in msg for sev, _, msg in p_issues))
+            (etc_dir / "leak.conf").unlink()
+
+            # 4) deploy resolves garden.toml alias, enforces '--' before SSH target, and blocks invalid host/alias
+            (garden / "garden.toml").write_text(
+                '[hosts.edge]\nssh = "root@edge.example.invalid"\nport = 2222\nalias = "myos"\n',
+                encoding="utf-8",
+            )
+            dep_ns = argparse.Namespace(
+                target="edge", name_host=None, alias=None, preset="server", mixins=None, no_binpkg=False,
+                binhost="official", ssh_port=22, ssh_key="ssh-ed25519 AAAA", reinstall=False,
+                repo_url="https://example.invalid/locezos.git", garden_url=None, skip_weave=True,
+                no_pull_back=True, yes=True, dry_run=True,
+            )
+            seen_cmds: list[list[str]] = []
+            def _fake_run(cmd, **_kw):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "ID=gentoo\nBOOT_ID=1\nHOSTNAME=edge\nARCH=x86_64\nHAS_KEYS=1\n", "")
+            dbuf = io.StringIO()
+            with mock.patch.object(system, "run", side_effect=_fake_run), contextlib.redirect_stdout(dbuf):
+                deploy.cmd_deploy(ctx, dep_ns)
+            self.assertIn("2222", seen_cmds[0])
+            self.assertIn("--", seen_cmds[0])
+            self.assertIn("root@edge.example.invalid", seen_cmds[0])
+            self.assertIn("CLI alias: myos", dbuf.getvalue())
+
+            for bad_kwargs in (
+                {"target": "-oProxyCommand=id"},
+                {"alias": "bad;alias"},
+                {"name_host": "common"},
+            ):
+                bad_ns = argparse.Namespace(**{**vars(dep_ns), **bad_kwargs})
+                with mock.patch.object(system, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    deploy.cmd_deploy(ctx, bad_ns)
 
 
 if __name__ == "__main__":
