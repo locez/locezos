@@ -418,9 +418,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mix_insp = mix_sub.add_parser("inspect", help="Inspect a mixin's packages, USE flags, services & managed /etc files")
     p_mix_insp.add_argument("mixin", help="Mixin name to inspect")
 
-    p_mix_ui = mix_sub.add_parser("ui", help="Interactive fzf workshop to preview & toggle host mixins")
+    p_mix_ui = mix_sub.add_parser("ui", help="Interactive fzf studio: customize mixins, pick/exclude pkgs, USE, services & overlays")
+    p_mix_ui.add_argument("section", nargs="?", help="Optional starting view (find|packages|use|services|overlays) or mixin name")
     p_mix_ui.add_argument("--with-overlays", action="store_true", help="Auto-declare missing overlays for added mixins")
-    p_mix_ui.add_argument("-a", "--apply", action="store_true", help="Immediately bloom & weave/prune after toggling")
+    p_mix_ui.add_argument("-a", "--apply", action="store_true", help="Immediately bloom & weave/prune after exiting studio")
     p_mix_ui.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompts")
 
     p_mix_srch = mix_sub.add_parser("search", help="Fast Portage package search with LocezOS mixin badges")

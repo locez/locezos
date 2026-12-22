@@ -528,6 +528,8 @@ class TestKernelAndLayers(unittest.TestCase):
             (["mix", "adopt", "--all", "-a"], "mix"),
             (["mix", "inspect", "gaming"], "mix"),
             (["mix", "ui", "--with-overlays", "-a", "-y"], "mix"),
+            (["mix", "ui", "gaming"], "mix"),
+            (["mix", "ui", "overlays"], "mix"),
             (["mix", "search", "fastfetch", "--pick", "-a"], "mix"),
             (["mix", "overlay", "add", "guru", "-a"], "mix"),
             (["mix", "overlay", "add", "custom", "https://example.com/ov.git", "--all-keywords"], "mix"),
@@ -774,6 +776,66 @@ class TestMixCommand(unittest.TestCase):
             with mock.patch.object(mix_ui, "search_packages", return_value=[("gui-wm/gamescope", "Micro-compositor")]):
                 srch_out = self._run_mix(ctx, "mybox", ["search", "gamescope"])
             self.assertIn("[mixin: gaming]", srch_out)
+
+    def test_mix_ui_studio_drilldown_pick_exclude_and_badges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._make_host_ctx(Path(tmp), "mybox", arch="amd64")
+            spec = system.resolve_host(ctx, "mybox")
+
+            # 1) Hub -> Enter on inactive 'gaming' -> pick gamescope -> Esc -> Enter on active 'tools' -> exclude telnet-bsd -> Esc -> Esc
+            fzf_seq = iter([
+                ("enter", ["·  gaming            4 pkgs       [extra  ]  +steam-overlay,locez  Gaming"]),
+                ("enter", ["·  gui-wm/gamescope                        [Enter/Tab to cherry-pick + USE/kw]"]),
+                ("", []),
+                ("enter", ["✦  tools             2 pkgs       [core   ]  gentoo            Tools"]),
+                ("enter", ["✦  net-misc/telnet-bsd                     [inherited — Enter to exclude]"]),
+                ("", []),
+                ("", []),
+            ])
+            buf = io.StringIO()
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/fzf"),
+                mock.patch.object(mix_ui, "_run_fzf", side_effect=lambda *a, **kw: next(fzf_seq)),
+                mock.patch("sys.stdin.isatty", return_value=False),
+                contextlib.redirect_stdout(buf),
+            ):
+                mix_ui.cmd_mix_ui(ctx, spec)
+
+            prof = ctx.garden_root / "profiles" / "hosts" / "mybox"
+            pkgs = (prof / "packages").read_text(encoding="utf-8")
+            self.assertIn("gui-wm/gamescope", pkgs)
+            self.assertIn("-net-misc/telnet-bsd", pkgs)
+            self.assertIn("gui-wm/gamescope pipewire", (prof / "package.use").read_text(encoding="utf-8"))
+            self.assertIn("Mix Studio Summary", buf.getvalue())
+
+            # Hub badges reflect ◐ picked and -1 excl live!
+            spec = system.resolve_host(ctx, "mybox")
+            hub_rows = "\n".join(mix_ui._build_mixin_hub_rows(ctx, spec, "amd64"))
+            self.assertIn("◐  gaming", hub_rows)
+            self.assertIn("1/4 picked", hub_rows)
+            self.assertIn("-1 excl", hub_rows)
+
+            # mix inspect reflects picked & excluded status live!
+            insp_gaming = self._run_mix(ctx, "mybox", ["inspect", "gaming"])
+            self.assertIn("(picked)", insp_gaming)
+            insp_tools = self._run_mix(ctx, "mybox", ["inspect", "tools"])
+            self.assertIn("(excluded)", insp_tools)
+
+            # 2) Direct jump into services view toggles docker.service
+            svc_seq = iter([
+                ("enter", ["·  docker.service                            [available — Enter: enable]"]),
+                ("", []),
+            ])
+            buf2 = io.StringIO()
+            with (
+                mock.patch("shutil.which", return_value="/usr/bin/fzf"),
+                mock.patch.object(mix_ui, "_list_installed_system_units", return_value=["docker.service"]),
+                mock.patch.object(mix_ui, "_run_fzf", side_effect=lambda *a, **kw: next(svc_seq)),
+                mock.patch("sys.stdin.isatty", return_value=False),
+                contextlib.redirect_stdout(buf2),
+            ):
+                mix_ui.cmd_mix_ui(ctx, spec, section="services")
+            self.assertIn("docker.service", (ctx.garden_root / "hosts" / "mybox" / "services").read_text(encoding="utf-8"))
 
 
 class TestDoctorFleetAndErgonomics(unittest.TestCase):

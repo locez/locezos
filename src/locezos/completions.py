@@ -580,6 +580,14 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
                         'and __fish_seen_subcommand_from inspect" -a "(__locezos_mixins)" -d "Mixin"'
                     )
                     lines.append(
+                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from ui" -a "find packages use services overlays" -d "Studio view"'
+                    )
+                    lines.append(
+                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from ui" -a "(__locezos_mixins)" -d "Customize mixin"'
+                    )
+                    lines.append(
                         f'complete -c {cmd_name} -k -n "__fish_seen_subcommand_from mix; '
                         'and __fish_seen_subcommand_from use" -a "(__locezos_mix_use)"'
                     )

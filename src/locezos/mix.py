@@ -680,7 +680,7 @@ def cmd_mix(ctx: Context, args: argparse.Namespace) -> None:
         mix_ui.cmd_mix_inspect(ctx, spec, args.mixin)
         return
     if action == "ui":
-        mix_ui.cmd_mix_ui(ctx, spec, with_overlays=args.with_overlays, apply=args.apply, yes=args.yes)
+        mix_ui.cmd_mix_ui(ctx, spec, section=args.section, with_overlays=args.with_overlays, apply=args.apply, yes=args.yes)
         return
     if action == "search":
         mix_ui.cmd_mix_search(ctx, spec, args.query, pick=args.pick, apply=args.apply, yes=args.yes)

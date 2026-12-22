@@ -91,7 +91,8 @@ Start from any preset (or `--preset minimal`) and compose freely—no manual pro
 
 ```bash
 locezos mix                                    # Inspect active mixins, +added/-excluded pkgs & overlays
-locezos mix ui                                 # Interactive fzf workshop: live preview & toggle mixins
+locezos mix ui [gaming|find|use|services|overlays]
+                                               # Full interactive fzf studio (drill into mixins, pick/exclude pkgs, USE, services & overlays)
 locezos mix search fastfetch --pick -a         # Fast eix search with mixin badges -> pick & weave
 locezos mix add containers --with-overlays -a  # Add mixin(s) + auto-declare overlays + bloom & weave
 locezos mix pick gaming gamescope -a           # Cherry-pick 1 package (+ USE & keywords) & weave
