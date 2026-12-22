@@ -77,6 +77,32 @@ function __locezos_plugins
             end
         end
     end
+end
+
+function __locezos_mixins
+    set -l garden (__locezos_garden_dir)
+    set -l cmd (commandline -opc)[1]
+    set -l bin (command -v "$cmd" 2>/dev/null)
+    if test -z "$bin"
+        set bin (command -v locezos 2>/dev/null)
+    end
+    set -l dirs "$garden/profiles/mixins"
+    if test -n "$bin"
+        set -l resolved (realpath "$bin")
+        set -l fw (dirname (dirname "$resolved"))
+        if test -d "$fw/profiles/mixins" -a "$fw" != "$garden"
+            set dirs $dirs "$fw/profiles/mixins"
+        end
+    end
+    for base in $dirs
+        if test -d "$base"
+            for d in "$base"/*
+                if test -d "$d"
+                    basename "$d"
+                end
+            end
+        end
+    end | sort -u
 end"""
 
 
@@ -154,7 +180,18 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
             sub_lines: list[str] = []
             for action in subp._actions:
                 if not action.option_strings:
-                    if action.choices:
+                    if isinstance(action, argparse._SubParsersAction):
+                        var = f"{name}_args"
+                        choices = " ".join(str(c) for c in action.choices)
+                        sub_lines.append(f"set -l {var} {choices}")
+                        nested_helps = {ca.dest: (ca.help or "") for ca in action._choices_actions}
+                        for c in action.choices:
+                            desc = f" -d {_fish_quote(nested_helps[c])}" if nested_helps.get(c) else ""
+                            sub_lines.append(
+                                f'complete -c {cmd_name} -n "__fish_seen_subcommand_from {name}; '
+                                f'and not __fish_seen_subcommand_from ${var}" -a {c}{desc}'
+                            )
+                    elif action.choices:
                         var = f"{name}_args"
                         choices = " ".join(str(c) for c in action.choices)
                         sub_lines.append(f"set -l {var} {choices}")
@@ -172,6 +209,29 @@ def render_fish_completions(parser: argparse.ArgumentParser, cmd_name: str = "lo
                 lines.append("")
                 lines.append(f"# {name}")
                 lines.extend(sub_lines)
+                if name == "mix":
+                    lines.append(
+                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from add rm pick; '
+                        'and not __fish_seen_subcommand_from overlay" -a "(__locezos_mixins)" -d "Mixin"'
+                    )
+                    lines.append(
+                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from overlay; '
+                        'and not __fish_seen_subcommand_from add rm" -a "add rm" -d "Overlay action"'
+                    )
+                    lines.append(
+                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from overlay; '
+                        'and __fish_seen_subcommand_from add" -l all-keywords '
+                        '-d "Unlock */*::<name> ~arch in 00-overlays"'
+                    )
+                    lines.append(
+                        f'complete -c {cmd_name} -n "__fish_seen_subcommand_from mix; '
+                        'and __fish_seen_subcommand_from overlay; '
+                        'and __fish_seen_subcommand_from add" -l sync-type -x '
+                        '-d "Portage sync-type (default: git)"'
+                    )
 
     return "\n".join(lines) + "\n"
 

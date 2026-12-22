@@ -7,7 +7,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
+- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `mix`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
 - **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
   - Mixins may ship `etc/` files and `services` / `user-services` alongside Portage files; `locezos bloom` merges `/etc` across `framework common -> active mixins -> garden common -> host` and excludes non-Portage files when syncing `/var/db/repos/`.
   - Keep `packages` alphabetically sorted, avoid global `USE` flags in core mixins (maximize `binpkg` hits), and document every `package.accept_keywords` entry with a `#` comment.
@@ -31,12 +31,17 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
    - Local on Gentoo: `locezos init [host] --preset server|desktop|minimal [--binhost official|ustc|tuna] [--no-binpkg]`.
    - Remote over SSH (from Debian/Ubuntu/Gentoo): `locezos deploy root@<host> [--preset server] [--reinstall] [--name <alias>]`.
    - Generates `profiles/hosts/<host>/` + `hosts/<host>/` (including `binrepos.conf` for `binpkg`, `sshd`/`nftables`/`fail2ban` for `hardening`, and `locezos bloom` auto-runs `getuto` if `/etc/portage/gnupg` is missing).
-1. **Add or modify a package / USE flag**:
-   - Place shared packages in the matching `profiles/mixins/<domain>/packages` (and USE/keywords alongside it), or host-only packages in `profiles/hosts/<host>/packages`.
+1. **Compose mixins, packages, overlays, or USE flags**:
+   - Interactive/declarative host composition via `locezos mix`:
+     - `locezos mix` (`show`): inspect active mixins, `+added`/`-excluded` host packages, and extra overlays.
+     - `locezos mix add <mixin | cat/pkg | cat/pkg::overlay ...>`: add whole mixin(s) (arch-validated), add single package(s), or add overlay package(s) with single-package keyword (`cat/pkg::<overlay> ~<arch>` in `00-overlays`, never `*/*::<overlay>` by default).
+     - `locezos mix pick <mixin> <pkg...>`: cherry-pick package(s) (atom or unambiguous short name) plus matching `package.use` / `package.accept_keywords` rules from a mixin chain.
+     - `locezos mix overlay add <name> [git-uri] [--all-keywords]` / `rm <name>`: declare or remove custom overlays in `hosts/<host>/repos.conf/` (auto-resolves Gentoo's `repositories.xml` when URI is omitted).
+   - Or edit shared `profiles/mixins/<domain>/packages` directly for fleet-wide changes.
    - Preview without root changes: `locezos bloom portage --dry-run` and `locezos weave --dry-run`.
-   - Apply config & build only new/changed `@profile` packages (fast, avoids full `@world` upgrade): `locezos weave`.
-2. **Remove a package**:
-   - Delete it from `profiles/mixins/.../packages` (or exclude with `-cat/pkg` in `profiles/hosts/<host>/packages`).
+   - Apply config & build only new/changed `@profile` packages (fast, avoids full `@world` upgrade): `locezos weave` (Portage `--autounmask-write` + `locezos gather portage` handles any transitive masked dependencies).
+2. **Remove a package or mixin**:
+   - Run `locezos mix rm <mixin | cat/pkg ...>` (deletes host packages or automatically writes `-cat/pkg` to exclude inherited mixin packages, and cleans single-package `00-overlays` keywords).
    - Run `locezos prune --dry-run`, then `locezos prune` (deselects any redundant `/var/lib/portage/world` overlap and runs interactive `emerge -a --depclean`).
 3. **Full system upgrade**:
    - `locezos weave world --sync` (or `locezos weave world`).

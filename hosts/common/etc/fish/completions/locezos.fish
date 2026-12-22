@@ -69,7 +69,33 @@ function __locezos_plugins
     end
 end
 
-set -l commands bloom weave prune card status diff gather seal crossdev seed init deploy mixins lint completions check
+function __locezos_mixins
+    set -l garden (__locezos_garden_dir)
+    set -l cmd (commandline -opc)[1]
+    set -l bin (command -v "$cmd" 2>/dev/null)
+    if test -z "$bin"
+        set bin (command -v locezos 2>/dev/null)
+    end
+    set -l dirs "$garden/profiles/mixins"
+    if test -n "$bin"
+        set -l resolved (realpath "$bin")
+        set -l fw (dirname (dirname "$resolved"))
+        if test -d "$fw/profiles/mixins" -a "$fw" != "$garden"
+            set dirs $dirs "$fw/profiles/mixins"
+        end
+    end
+    for base in $dirs
+        if test -d "$base"
+            for d in "$base"/*
+                if test -d "$d"
+                    basename "$d"
+                end
+            end
+        end
+    end | sort -u
+end
+
+set -l commands bloom weave prune card status diff gather seal crossdev seed init deploy mix mixins lint completions check
 complete -c locezos -f
 
 # Global options
@@ -90,6 +116,7 @@ complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a crossdev -
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a seed -d "✦ Seed a standalone personal garden repository (with custom mixins support)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a init -d "✦ Scaffold a new LocezOS host profile & config (server/desktop/minimal)"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a deploy -d "✦ Deploy LocezOS to a remote VPS/host over SSH (optional Gentoo reinstall)"
+complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mix -d "✿ Compose host mixins, individual packages, exclusions & overlays"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a mixins -d "✿ List available mixins (upstream + custom garden) with arches & overlays"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a lint -d "✦ Validate Portage profile syntax, mixins.toml & hygiene rules"
 complete -c locezos -n "not __fish_seen_subcommand_from $commands" -a completions -d "✦ Generate shell completions automatically from CLI schema"
@@ -154,6 +181,18 @@ complete -c locezos -n "__fish_seen_subcommand_from deploy" -l garden-url -x -d 
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -l skip-weave -d "Stop after blooming configs without running weave"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -s y -l yes -d "Non-interactive (skip reinstall & emerge prompts)"
 complete -c locezos -n "__fish_seen_subcommand_from deploy" -s n -l dry-run -d "Probe remote and print deployment plan without making changes"
+
+# mix
+set -l mix_args show add rm pick overlay
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a show -d "Show host's active mixins, package overrides & overlays"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a add -d "Add mixin(s), package(s) (cat/pkg), or overlay package(s) (cat/pkg::overlay)"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a rm -d "Remove mixin(s)/host package(s) or exclude inherited mixin package(s)"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a pick -d "Cherry-pick individual package(s) (+ USE/keywords) from a mixin"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a overlay -d "Manage custom third-party Portage overlays for this host"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from add rm pick; and not __fish_seen_subcommand_from overlay" -a "(__locezos_mixins)" -d "Mixin"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and not __fish_seen_subcommand_from add rm" -a "add rm" -d "Overlay action"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -l all-keywords -d "Unlock */*::<name> ~arch in 00-overlays"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from overlay; and __fish_seen_subcommand_from add" -l sync-type -x -d "Portage sync-type (default: git)"
 
 # mixins
 complete -c locezos -n "__fish_seen_subcommand_from mixins" -l arch -x -a "amd64 arm64" -d "Filter by supported architecture"

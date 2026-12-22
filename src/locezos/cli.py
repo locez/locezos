@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import completions, config, deploy, init_host, layers, mixins, packages, plugins, portage, system, ui
+from . import completions, config, deploy, init_host, layers, mix, mixins, packages, plugins, portage, system, ui
 from .context import Context
 
 
@@ -279,11 +279,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("-n", "--dry-run", action="store_true", help="Probe remote and print deployment plan without making changes")
     p_dep.set_defaults(func=deploy.cmd_deploy)
 
-    p_mix = sub.add_parser("mixins", help="✿ List available mixins (upstream + custom garden) with arches & overlays")
-    p_mix.add_argument("--arch", choices=mixins.VALID_ARCHES, help="Filter by supported architecture")
-    p_mix.add_argument("--tier", choices=mixins.VALID_TIERS, help="Filter by tier (core/desktop/extra/garden)")
-    p_mix.add_argument("--pure", action="store_true", help="Only show pure ::gentoo mixins (no external overlays)")
-    p_mix.set_defaults(func=mixins.cmd_mixins)
+    p_mix = sub.add_parser("mix", help="✿ Compose host mixins, individual packages, exclusions & overlays")
+    p_mix.set_defaults(func=mix.cmd_mix, mix_action="show")
+    mix_sub = p_mix.add_subparsers(dest="mix_action")
+    mix_sub.add_parser("show", help="Show host's active mixins, package overrides & overlays")
+    p_mix_add = mix_sub.add_parser("add", help="Add mixin(s), package(s) (cat/pkg), or overlay package(s) (cat/pkg::overlay)")
+    p_mix_add.add_argument("targets", nargs="+", help="Mixin names or package atoms (cat/pkg or cat/pkg::overlay)")
+    p_mix_rm = mix_sub.add_parser("rm", help="Remove mixin(s)/host package(s) or exclude inherited mixin package(s)")
+    p_mix_rm.add_argument("targets", nargs="+", help="Mixin names or package atoms (cat/pkg)")
+    p_mix_pick = mix_sub.add_parser("pick", help="Cherry-pick individual package(s) (+ USE/keywords) from a mixin")
+    p_mix_pick.add_argument("mixin", help="Source mixin name")
+    p_mix_pick.add_argument("packages", nargs="+", help="Package atom(s) or short name(s) inside that mixin")
+    p_mix_ov = mix_sub.add_parser("overlay", help="Manage custom third-party Portage overlays for this host")
+    ov_sub = p_mix_ov.add_subparsers(dest="overlay_action", required=True)
+    p_ov_add = ov_sub.add_parser("add", help="Declare an overlay in hosts/<host>/repos.conf/ (auto-looks up Gentoo registry if URI omitted)")
+    p_ov_add.add_argument("name", help="Overlay repository name (e.g. guru, steam-overlay, my-overlay)")
+    p_ov_add.add_argument("uri", nargs="?", help="Git/sync URI (omit to look up official Gentoo repositories.xml)")
+    p_ov_add.add_argument("--sync-type", default="git", help="Portage sync-type when URI is provided (default: git)")
+    p_ov_add.add_argument("--all-keywords", action="store_true", help="Unlock */*::<name> ~arch in 00-overlays (default: per-package only)")
+    p_ov_rm = ov_sub.add_parser("rm", help="Remove a host-declared overlay & its 00-overlays keyword entries")
+    p_ov_rm.add_argument("name", help="Overlay repository name to remove")
+
+    p_mixins = sub.add_parser("mixins", help="✿ List available mixins (upstream + custom garden) with arches & overlays")
+    p_mixins.add_argument("--arch", choices=mixins.VALID_ARCHES, help="Filter by supported architecture")
+    p_mixins.add_argument("--tier", choices=mixins.VALID_TIERS, help="Filter by tier (core/desktop/extra/garden)")
+    p_mixins.add_argument("--pure", action="store_true", help="Only show pure ::gentoo mixins (no external overlays)")
+    p_mixins.set_defaults(func=mixins.cmd_mixins)
 
     p_lint = sub.add_parser("lint", help="✦ Validate Portage profile syntax, mixins.toml & hygiene rules")
     p_lint.add_argument("--strict", action="store_true", help="Treat warnings as errors")

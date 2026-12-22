@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, completions, config, deploy, init_host, layers, mixins, plugins, portage, system
+from locezos import cli, completions, config, deploy, init_host, layers, mix, mixins, plugins, portage, system
 from locezos.context import Context
 
 
@@ -501,6 +501,14 @@ class TestKernelAndLayers(unittest.TestCase):
             (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
             (["init", "myvps", "--preset", "server", "--no-binpkg"], "init"),
             (["deploy", "root@example.com", "--reinstall", "--dry-run"], "deploy"),
+            (["mix"], "mix"),
+            (["mix", "show"], "mix"),
+            (["mix", "add", "tools", "app-misc/mc"], "mix"),
+            (["mix", "rm", "tools", "net-misc/telnet-bsd"], "mix"),
+            (["mix", "pick", "gaming", "gamescope"], "mix"),
+            (["mix", "overlay", "add", "guru"], "mix"),
+            (["mix", "overlay", "add", "custom", "https://example.com/ov.git", "--all-keywords"], "mix"),
+            (["mix", "overlay", "rm", "guru"], "mix"),
             (["mixins", "--tier", "core", "--pure"], "mixins"),
             (["lint", "--strict"], "lint"),
             (["completions", "fish", "--name", "myos"], "completions"),
@@ -510,6 +518,182 @@ class TestKernelAndLayers(unittest.TestCase):
             ns = parser.parse_args(argv)
             self.assertEqual(ns.command, expected_cmd)
             self.assertTrue(callable(ns.func))
+
+
+class TestMixCommand(unittest.TestCase):
+    def _make_host_ctx(self, base: Path, host: str = "mybox", *, arch: str = "amd64", split: bool = False) -> Context:
+        fw = _make_temp_repo(base / "locezos")
+        (fw / "profiles" / "mixins" / "tools" / "packages").write_text(
+            "app-misc/mc\nnet-misc/telnet-bsd\n",
+            encoding="utf-8",
+        )
+        (fw / "profiles" / "mixins" / "gaming" / "packages").write_text(
+            "app-i18n/librime\napp-i18n/librime-lua\ngames-action/minecraft-launcher\ngui-wm/gamescope\n",
+            encoding="utf-8",
+        )
+        (fw / "profiles" / "mixins" / "gaming" / "package.use").write_text(
+            "games-action/minecraft-launcher bwrap\ngui-wm/gamescope pipewire\n",
+            encoding="utf-8",
+        )
+        (fw / "profiles" / "mixins" / "gaming" / "package.accept_keywords").write_text(
+            "# Gaming unstable\n"
+            "app-i18n/librime ~amd64\n"
+            "app-i18n/librime-lua ~amd64\n"
+            ">=gui-wm/gamescope-3.17 ~amd64\n"
+            "gui-wm/gamescope ~amd64\n",
+            encoding="utf-8",
+        )
+        garden = _make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False) if split else fw
+        ctx = Context(fw, garden)
+        prof_dir = garden / "profiles" / "hosts" / host
+        host_dir = garden / "hosts" / host
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        host_dir.mkdir(parents=True, exist_ok=True)
+        prefix = "locezos:mixins/" if split else "../../mixins/"
+        (prof_dir / "parent").write_text(
+            f"gentoo:default/linux/{arch}/23.0/systemd\n{prefix}base\n{prefix}tools\n",
+            encoding="utf-8",
+        )
+        (garden / "profiles" / "profiles.desc").write_text(f"{arch} hosts/{host} stable\n", encoding="utf-8")
+        return ctx
+
+    def _run_mix(self, ctx: Context, host: str, argv: list[str]) -> str:
+        parser = cli.build_parser()
+        args = parser.parse_args(["--host", host, "mix", *argv])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            mix.cmd_mix(ctx, args)
+        return buf.getvalue()
+
+    def test_mix_add_rm_mixin_and_arch_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._make_host_ctx(Path(tmp), "armbox", arch="arm64", split=True)
+            self._run_mix(ctx, "armbox", ["add", "dev"])
+            parent = (ctx.garden_root / "profiles" / "hosts" / "armbox" / "parent").read_text(encoding="utf-8")
+            self.assertIn("locezos:mixins/dev", parent)
+
+            # Idempotent second add
+            out = self._run_mix(ctx, "armbox", ["add", "dev"])
+            self.assertIn("already active", out)
+
+            # Arch guard rejects amd64-only gaming on arm64 host
+            with self.assertRaises(SystemExit) as err:
+                self._run_mix(ctx, "armbox", ["add", "gaming"])
+            self.assertEqual(err.exception.code, 1)
+
+            self._run_mix(ctx, "armbox", ["rm", "dev"])
+            parent_after = (ctx.garden_root / "profiles" / "hosts" / "armbox" / "parent").read_text(encoding="utf-8")
+            self.assertNotIn("locezos:mixins/dev", parent_after)
+
+    def test_mix_packages_exclusions_and_single_overlay_keyword(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._make_host_ctx(Path(tmp), "mybox", arch="amd64")
+            pkgs_path = ctx.garden_root / "profiles" / "hosts" / "mybox" / "packages"
+            ov_kw_path = ctx.garden_root / "hosts" / "mybox" / "package.accept_keywords" / "00-overlays"
+
+            # Adding an inherited package is a clean no-op
+            out_inh = self._run_mix(ctx, "mybox", ["add", "app-misc/mc"])
+            self.assertIn("already inherited", out_inh)
+            self.assertFalse(pkgs_path.exists())
+
+            # Add host package + exclude inherited package + add single-package overlay atom
+            self._run_mix(ctx, "mybox", ["add", "app-misc/fastfetch", "app-misc/coolpkg::guru"])
+            self._run_mix(ctx, "mybox", ["rm", "net-misc/telnet-bsd"])
+
+            pkgs_text = pkgs_path.read_text(encoding="utf-8")
+            self.assertIn("app-misc/fastfetch", pkgs_text)
+            self.assertIn("app-misc/coolpkg", pkgs_text)
+            self.assertNotIn("::guru", pkgs_text)
+            self.assertIn("-net-misc/telnet-bsd", pkgs_text)
+
+            # Single-package keyword unlocked, NOT wildcard */*::guru
+            kw_text = ov_kw_path.read_text(encoding="utf-8")
+            self.assertIn("app-misc/coolpkg::guru ~amd64", kw_text)
+            self.assertNotIn("*/*::guru", kw_text)
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
+
+            # Restoring excluded inherited package removes '-net-misc/telnet-bsd' cleanly
+            self._run_mix(ctx, "mybox", ["add", "net-misc/telnet-bsd"])
+            restored_text = pkgs_path.read_text(encoding="utf-8")
+            self.assertNotIn("net-misc/telnet-bsd", restored_text)
+
+            # Removing overlay package also cleans its single-package keyword entry
+            self._run_mix(ctx, "mybox", ["rm", "app-misc/coolpkg"])
+            self.assertFalse(ov_kw_path.exists())
+            self.assertNotIn("app-misc/coolpkg", pkgs_path.read_text(encoding="utf-8"))
+
+            # Show output smoke test
+            show_out = self._run_mix(ctx, "mybox", ["show"])
+            self.assertIn("app-misc/fastfetch", show_out)
+            self.assertIn("tools", show_out)
+
+    def test_mix_pick_short_name_and_exact_atom_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._make_host_ctx(Path(tmp), "mybox", arch="amd64")
+            self._run_mix(ctx, "mybox", ["pick", "gaming", "gamescope", "librime"])
+
+            prof = ctx.garden_root / "profiles" / "hosts" / "mybox"
+            pkgs = (prof / "packages").read_text(encoding="utf-8")
+            self.assertIn("gui-wm/gamescope", pkgs)
+            self.assertIn("app-i18n/librime", pkgs)
+            self.assertNotIn("librime-lua", pkgs)
+
+            puse = (prof / "package.use").read_text(encoding="utf-8")
+            self.assertIn("gui-wm/gamescope pipewire", puse)
+            self.assertNotIn("minecraft-launcher", puse)
+
+            pkw = (prof / "package.accept_keywords").read_text(encoding="utf-8")
+            self.assertIn("# Picked from mixin 'gaming'", pkw)
+            self.assertIn("gui-wm/gamescope ~amd64", pkw)
+            self.assertIn(">=gui-wm/gamescope-3.17 ~amd64", pkw)
+            self.assertIn("app-i18n/librime ~amd64", pkw)
+            self.assertNotIn("app-i18n/librime-lua", pkw)
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
+
+    def test_mix_overlay_xml_lookup_add_and_rm(self) -> None:
+        sample_xml = (
+            "<repositories>"
+            "<repo><name>guru</name>"
+            '<source type="mercurial">https://hg.example.org/guru</source>'
+            '<source type="git">https://github.com/gentoo-mirror/guru.git</source>'
+            "</repo>"
+            "</repositories>"
+        )
+        self.assertEqual(
+            mix.parse_overlay_xml(sample_xml, "guru"),
+            ("git", "https://github.com/gentoo-mirror/guru.git"),
+        )
+        self.assertIsNone(mix.parse_overlay_xml(sample_xml, "missing"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cache = base / "repositories.xml"
+            cache.write_text(sample_xml, encoding="utf-8")
+            self.assertEqual(
+                mix.lookup_gentoo_overlay("guru", cache_path=cache),
+                ("git", "https://github.com/gentoo-mirror/guru.git"),
+            )
+
+            ctx = self._make_host_ctx(base, "mybox", arch="amd64")
+            with mock.patch.object(mix, "lookup_gentoo_overlay", return_value=("git", "https://github.com/gentoo-mirror/guru.git")):
+                self._run_mix(ctx, "mybox", ["overlay", "add", "guru"])
+            guru_conf = ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "guru.conf"
+            self.assertTrue(guru_conf.is_file())
+            self.assertIn("[guru]", guru_conf.read_text(encoding="utf-8"))
+            self.assertFalse((ctx.garden_root / "hosts" / "mybox" / "package.accept_keywords" / "00-overlays").exists())
+
+            # --all-keywords unlocks */*::<name> and overlay rm respects overlay name boundaries
+            self._run_mix(ctx, "mybox", ["overlay", "add", "custom", "https://example.com/custom.git", "--all-keywords"])
+            self._run_mix(ctx, "mybox", ["add", "app-misc/bar::custom2"])
+            ov_kw = ctx.garden_root / "hosts" / "mybox" / "package.accept_keywords" / "00-overlays"
+            self.assertIn("*/*::custom ~amd64", ov_kw.read_text(encoding="utf-8"))
+            self.assertIn("app-misc/bar::custom2 ~amd64", ov_kw.read_text(encoding="utf-8"))
+
+            self._run_mix(ctx, "mybox", ["overlay", "rm", "custom"])
+            self.assertFalse((ctx.garden_root / "hosts" / "mybox" / "repos.conf" / "custom.conf").exists())
+            kw_after = ov_kw.read_text(encoding="utf-8")
+            self.assertNotIn("::custom ~amd64", kw_after)
+            self.assertIn("app-misc/bar::custom2 ~amd64", kw_after)
 
 
 if __name__ == "__main__":

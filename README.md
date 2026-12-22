@@ -85,6 +85,19 @@ locezos init --preset server --binhost official
 locezos bloom && locezos weave --sync && locezos bloom services
 ```
 
+### 🪄 Customize Any Host Like Building Blocks (`locezos mix`)
+
+Start from any preset (or `--preset minimal`) and compose freely—no manual profile editing needed:
+
+```bash
+locezos mix                                  # Inspect active mixins, +added/-excluded pkgs & overlays
+locezos mix add containers app-misc/fastfetch # Add whole mixin(s) and/or individual package(s)
+locezos mix pick gaming gamescope            # Cherry-pick 1 package (+ its USE & keywords) from a mixin
+locezos mix rm net-misc/telnet-bsd           # Remove host pkg or write -cat/pkg exclusion for a mixin pkg
+locezos mix overlay add guru                 # Auto-resolve Gentoo overlay registry (or pass any Git URI)
+locezos mix add app-misc/foo::guru           # Unlock single-package keyword only (never */*::guru)
+```
+
 ---
 
 ## 📖 Grimoire of Spells
@@ -92,6 +105,7 @@ locezos bloom && locezos weave --sync && locezos bloom services
 ```bash
 locezos card                               # ✿ Host card & active mixins
 locezos mixins [--arch amd64] [--pure]     # ✿ Browse presets, upstream & garden mixins
+locezos mix [show|add|rm|pick|overlay]     # ✿ Compose mixins, packages, exclusions & overlays
 locezos status                             # ✧ Inspect drift across every layer
 locezos bloom [portage|etc|services|eselect|kernel] [--dry-run]
                                            # ✦ Reconcile configs (<1s)
