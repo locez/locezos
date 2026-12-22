@@ -269,26 +269,40 @@ def collect_bouquet(ctx: Context, spec: HostSpec, *, portage_repos_root: Path = 
     }
 
 def render_bouquet_card(data: dict) -> str:
-    header = f"✿ {data.get('brand', 'LocezOS')} Bouquet · {data['host']} ✿"
-    bar, plines = "─" * max(48, len(header) + 4), []
+    brand, host = str(data.get("brand", "LocezOS")), str(data["host"])
+    header_plain = f"✿ {brand} Bouquet · {host}"
+    header = ui.paint("sakura", f"✿ {brand} Bouquet") + ui.paint("mist", " · ") + ui.paint("star", host)
+    rule = ui.paint("petal", "─" * ui.rule_width(header_plain, min_width=48, margin=2))
+    plines: list[str] = []
     for name in [m["name"] for m in data.get("mixins", ())]:
         if not plines or len(plines[-1]) + 3 + len(name) > 52:
             plines.append(name)
         else:
             plines[-1] = f"{plines[-1]} · {name}"
-    plines, badges = (plines or ["(none)"]), (" ".join(f"✦{b}" for b in data.get("badges", ())) or "(none)")
+    plines, badge_list = (plines or ["(none)"]), list(data.get("badges", ()))
+    badges = ui.paint("mint", " ".join(f"✦{b}" for b in badge_list)) if badge_list else ui.paint("mist", "(none)")
     pk, net, amb = data.get("packages", {}), data.get("network", {}), data.get("amber", {})
     preset_s = f" · preset={data['preset']}" if data.get("preset") else ""
     pkg_s = f"{pk.get('declared', 0)} declared ({pk.get('inherited', 0)} mixin, +{pk.get('host_added', 0)}/-{pk.get('host_excluded', 0)} host)"
-    net_s = f"ssh={net.get('ssh_port', 22)} · tcp={','.join(net.get('tcp_ports', ())) or '-'} · fwd={net.get('forward_policy', 'drop')}"
-    amb_s = f"{str(data.get('digest', ''))[:16]} · {ui.paint('mint' if amb.get('status') == 'locked' else 'gold', str(amb.get('status', 'unlocked')))}"
+    udp_s = f" · udp={','.join(net.get('udp_ports', ()))}" if net.get("udp_ports") else ""
+    net_s = f"ssh={net.get('ssh_port', 22)} · tcp={','.join(net.get('tcp_ports', ())) or '-'}{udp_s} · fwd={net.get('forward_policy', 'drop')}"
+    st = str(amb.get("status", "unlocked"))
+    st_lbl = f"drifted ({amb['drift_count']})" if st == "drifted" and amb.get("drift_count") else st
+    st_col = "mint" if st == "locked" else ("coral" if st == "invalid" else "gold")
+    amb_s = f"{str(data.get('digest', ''))[:16]} · {ui.paint(st_col, st_lbl)}"
+    share_cmd = str(data.get("share", {}).get("clone_cmd", "")).strip()
     return "\n".join([
-        ui.paint("petal", f"╭{bar}╮"), ui.paint("petal", "│ ") + ui.paint("sakura", header), ui.paint("petal", f"├{bar}┤"),
+        f"  {header}",
+        f"  {rule}",
         f"  {ui.paint('sakura', 'Arch    ')} {data.get('arch', 'amd64')}{preset_s}",
-        f"  {ui.paint('sakura', 'Petals  ')} {ui.paint('star', plines[0])}", *(f"           {ui.paint('star', x)}" for x in plines[1:]),
-        f"  {ui.paint('sakura', 'Badges  ')} {ui.paint('mint', badges)}", f"  {ui.paint('sakura', 'Packages')} {pkg_s}",
-        f"  {ui.paint('sakura', 'Network ')} {net_s}", f"  {ui.paint('sakura', 'Amber   ')} {amb_s}",
-        f"  {ui.paint('sakura', 'Share   ')} {ui.paint('mist', data.get('share', {}).get('clone_cmd', ''))}", ui.paint("petal", f"╰{bar}╯"),
+        f"  {ui.paint('sakura', 'Petals  ')} {ui.paint('star', plines[0])}",
+        *(f"           {ui.paint('star', x)}" for x in plines[1:]),
+        f"  {ui.paint('sakura', 'Badges  ')} {badges}",
+        f"  {ui.paint('sakura', 'Packages')} {pkg_s}",
+        f"  {ui.paint('sakura', 'Network ')} {net_s}",
+        f"  {ui.paint('sakura', 'Amber   ')} {amb_s}",
+        f"  {ui.paint('sakura', 'Share')}",
+        f"    {ui.paint('mist', share_cmd)}" if share_cmd else f"    {ui.paint('mist', '(none)')}",
     ])
 
 def _sanitize_host_toml(raw: dict) -> dict:
@@ -384,4 +398,4 @@ def cmd_bouquet(ctx: Context, args: argparse.Namespace) -> None:
     if as_json:
         _jprint(data)
     else:
-        print(render_bouquet_card(data))
+        print(f"\n{render_bouquet_card(data)}\n")

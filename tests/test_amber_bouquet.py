@@ -14,13 +14,14 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from helpers import make_host_ctx
-from locezos import amber, config, system
+from locezos import amber, config, system, ui
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -290,8 +291,8 @@ class TestBouquet(unittest.TestCase):
             self.assertEqual(data["amber"]["status"], "unlocked")
             self.assertIn("https://github.com/locez/my-blooms.git", data["share"]["clone_cmd"])
 
-            card = amber.render_bouquet_card(data)
-            self.assertIn("✿ LocezOS Bouquet · sakura ✿", card)
+            card = ui.strip_ansi(amber.render_bouquet_card(data))
+            self.assertIn("✿ LocezOS Bouquet · sakura", card)
             self.assertIn("✦binpkg", card)
             self.assertIn("✦veil", card)
             self.assertIn(data["digest"][:16], card)
@@ -304,6 +305,61 @@ class TestBouquet(unittest.TestCase):
             )
             locked_data = amber.collect_bouquet(ctx, spec, portage_repos_root=base / "no-repos")
             self.assertEqual(locked_data["amber"]["status"], "locked")
+
+    def test_bouquet_card_and_banners_unbreakable_with_long_url_and_ansi(self) -> None:
+        long_url = "https://github.com/locez/" + ("very-long-declarative-gentoo-garden-repository-" * 2) + "locezos-blooms.git"
+        self.assertGreater(len(long_url), 120)
+        clone_cmd = f"locezos garden clone {long_url} && locezos init --from gentoo"
+        data = {
+            "host": "gentoo",
+            "brand": "LocezOS",
+            "arch": "amd64",
+            "preset": "desktop-niri",
+            "mixins": [{"name": m} for m in ("binpkg", "base", "tools", "hardening", "network", "tsshd", "dev-core", "containers", "desktop-niri", "tailscale")],
+            "packages": {"declared": 142, "inherited": 138, "host_added": 5, "host_excluded": 1},
+            "badges": ["binpkg", "hardening", "boot-uki", "veil"],
+            "digest": "3f9a7c2b1e4d8051deadbeefcafebabe00000000000000000000000000000000",
+            "amber": {"present": True, "status": "locked", "drift_count": 0},
+            "network": {"ssh_port": 2222, "tcp_ports": ["443"], "udp_ports": ["41641", "61001-61999"], "forward_policy": "accept"},
+            "share": {"garden_url": long_url, "clone_cmd": clone_cmd},
+        }
+        closed_box_chars = set("╭╮╰╯├┤│")
+        for ansi_on, term_cols in ((False, 80), (True, 80), (True, 56)):
+            with (
+                mock.patch.object(ui, "IS_TTY", ansi_on),
+                mock.patch.object(ui, "IS_TRUECOLOR", ansi_on),
+                mock.patch.dict(os.environ, {"COLUMNS": str(term_cols)}),
+                mock.patch("os.get_terminal_size", return_value=os.terminal_size((term_cols, 24))),
+            ):
+                card = amber.render_bouquet_card(data)
+                if ansi_on:
+                    self.assertIn("\033[", card)
+                else:
+                    self.assertNotIn("\033[", card)
+                plain = ui.strip_ansi(card)
+                self.assertTrue(closed_box_chars.isdisjoint(plain), f"Fragile box wall found in bouquet card:\n{plain}")
+                lines = plain.splitlines()
+                self.assertEqual(lines[0], "  ✿ LocezOS Bouquet · gentoo")
+                # Rule line is pure '─', strictly fits within terminal width, and never affected by ANSI length
+                rule_line = lines[1]
+                self.assertTrue(rule_line.startswith("  ─") and set(rule_line.strip()) == {"─"})
+                self.assertLessEqual(len(rule_line), term_cols)
+                # Copy-paste Share command lives intact on its own dedicated line with zero clipping/borders
+                self.assertEqual(lines[-2], "  Share")
+                self.assertEqual(lines[-1].strip(), clone_cmd)
+                # ui.banner also uses unbreakable open-right rules with ANSI & wide/arrow glyphs
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    ui.banner("✿ Rewound · Ring #12 → #11 ✦ host: gentoo 🌸 " + "x" * 70)
+                banner_plain = ui.strip_ansi(buf.getvalue())
+                self.assertTrue(closed_box_chars.isdisjoint(banner_plain), f"Fragile box wall in ui.banner:\n{banner_plain}")
+                blines = banner_plain.splitlines()
+                self.assertEqual(len(blines), 2)
+                self.assertEqual(set(blines[1]), {"─"})
+                self.assertEqual(len(blines[1]), term_cols)
+        # Direct visible_len sanity with ANSI and wide emoji
+        self.assertEqual(ui.visible_len("\033[1;35m✿ abc\033[0m"), 5)
+        self.assertEqual(ui.visible_len("🌸"), 2)
 
     def test_export_bouquet_dir_and_targz_sanitizes_sensitive_files_and_host_toml(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -348,7 +348,8 @@ def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
     for m in d["mixins"]:
         ml.append(m) if (not ml or len(ml[-1]) + 3 + len(m) > 46) else ml.__setitem__(-1, f"{ml[-1]} · {m}")
     ml = ml or ["(none)"]
-    lines = [ui.paint("sakura", f"✿ {ctx.brand}") + ui.paint("mist", " · ") + ui.paint("star", d["host"]) + (ui.paint("mist", " (powered by LocezOS)") if ctx.prog != "locezos" else ""), ui.paint("petal", "─" * 48), f"{ui.paint('sakura', 'Kernel  ')} {kv}", f"{ui.paint('sakura', 'Profile ')} {d['profile']}", f"{ui.paint('sakura', 'Packages')} {pkg_v}", f"{ui.paint('sakura', 'Services')} {svc_v}", f"{ui.paint('sakura', 'eselect ')} {', '.join(f'{k}={v}' for k, v in d['eselect'].items()) or 'none'}", f"{ui.paint('sakura', 'Mixins  ')} {ui.paint('star', ml[0])}", *(f"         {ui.paint('star', x)}" for x in ml[1:]), f"{ui.paint('sakura', 'Status  ')} {sm[d['status']]}"]
+    hdr = ui.paint("sakura", f"✿ {ctx.brand}") + ui.paint("mist", " · ") + ui.paint("star", d["host"]) + (ui.paint("mist", " (powered by LocezOS)") if ctx.prog != "locezos" else "")
+    lines = [hdr, ui.paint("petal", "─" * ui.rule_width(hdr, min_width=48, margin=len(art[0]) + 2)), f"{ui.paint('sakura', 'Kernel  ')} {kv}", f"{ui.paint('sakura', 'Profile ')} {d['profile']}", f"{ui.paint('sakura', 'Packages')} {pkg_v}", f"{ui.paint('sakura', 'Services')} {svc_v}", f"{ui.paint('sakura', 'eselect ')} {', '.join(f'{k}={v}' for k, v in d['eselect'].items()) or 'none'}", f"{ui.paint('sakura', 'Mixins  ')} {ui.paint('star', ml[0])}", *(f"         {ui.paint('star', x)}" for x in ml[1:]), f"{ui.paint('sakura', 'Status  ')} {sm[d['status']]}"]
     print("\n" + "\n".join(f"{ui.paint('petal', art[i]) if i < len(art) else ' ' * len(art[0])}  {lines[i] if i < len(lines) else ''}" for i in range(max(len(art), len(lines)))) + "\n")
 
 def _show_diff_scope(ctx: Context, spec: HostSpec, scope: str) -> None:

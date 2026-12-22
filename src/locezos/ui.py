@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .context import Context
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 IS_TTY = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 IS_TRUECOLOR = IS_TTY and (os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit") or os.environ.get("TERM", "") not in ("", "dumb", "linux"))
 PALETTE: dict[str, tuple[str, str]] = {
@@ -19,11 +21,27 @@ PALETTE: dict[str, tuple[str, str]] = {
     "mist":   ("\033[38;2;154;165;206m",   "\033[37m"),   "bold":  ("\033[1m", "\033[1m"),
 }
 
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text) if "\x1b" in text else text
+def visible_len(text: str) -> int:
+    plain = strip_ansi(text)
+    if plain.isascii():
+        return len(plain)
+    import unicodedata
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in plain)
+def rule_width(text: str = "", *, min_width: int = 48, pad: int = 2, margin: int = 0) -> int:
+    cols = 80
+    try:
+        cols = os.get_terminal_size(sys.stdout.fileno()).columns
+    except (OSError, ValueError):
+        if (env_c := os.environ.get("COLUMNS", "").strip()).isdigit() and int(env_c) > 0:
+            cols = int(env_c)
+    target = max(min_width, visible_len(text) + pad) if text else min_width
+    return min(target, max(20, cols - margin)) if cols > 0 else target
 def paint(style: str, text: str) -> str:
     return f"{PALETTE[style][0 if IS_TRUECOLOR else 1]}{text}\033[0m" if IS_TTY and style in PALETTE else text
 def banner(text: str) -> None:
-    inner, bar = f"  {text}  ", "─" * (len(text) + 4)
-    print(f"{paint('petal', f'╭{bar}╮')}\n{paint('petal', '│')}{paint('sakura', inner)}{paint('petal', '│')}\n{paint('petal', f'╰{bar}╯')}")
+    print(f"{paint('sakura', text)}\n{paint('petal', '─' * rule_width(text))}")
 def heading(title: str) -> None:
     print(paint("sakura", f"✦ {title}"))
 def ok(msg: str) -> None:
