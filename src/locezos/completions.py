@@ -10,6 +10,7 @@ FILE_DIRECTIVE = "__file__"
 _PKG_DIR = os.path.dirname(os.path.realpath(__file__))
 _REPO_ROOT = os.path.dirname(os.path.dirname(_PKG_DIR))
 _CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_RING_FILE_RE = re.compile(r"^ring-(\d+)\.json\Z")
 _PVR_RE, _SUF_RE = re.compile(r"^(\d+(?:\.\d+)*)([a-z]?)(.*)"), re.compile(r"_(alpha|beta|pre|rc|p)(\d*)")
 _RANK = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "p": 1}
 _FLAG_RE, _TAG_RE = re.compile(r'<flag\s+name=["\']([^"\']+)["\'][^>]*>(.*?)</flag>', re.S), re.compile(r"<[^>]+>")
@@ -20,6 +21,7 @@ _f = lambda ns, h="", **kw: _o(ns, h, action="store_true", **kw)
 _c = lambda h, handler=None, args=(), **kw: {"help": h, **({"handler": handler} if handler else {}), **({"args": list(args)} if args else {}), **kw}
 
 _DRY, _JSON, _YES = _f(("-n", "--dry-run"), "Preview changes"), _f("--json", "Output JSON"), _f(("-y", "--yes"), "Non-interactive")
+_JSON_S, _FILE_S = _f("--json", "Output JSON", default="_SUPPRESS_"), _o("--file", "Amber lockfile path", default="_SUPPRESS_")
 _APPLY, _STRICT, _WOV = _f(("-a", "--apply"), "Bloom & apply"), _f("--strict", "Warnings fail"), _f("--with-overlays", "Auto-declare overlays")
 _GH = _o("--hosts", "Comma-separated fleet hosts", default=None)
 _PROV = (_o("--preset", "Host preset", default="server"), _o("--mixins", "Comma-separated mixins"), _f("--no-binpkg", "Compile from source"), _o("--binhost", choices=("official", "ustc", "tuna"), default="official"), _o("--ssh-port", type="int", default=22))
@@ -28,7 +30,45 @@ CLI_SCHEMA: dict = {
     "args": [_o(("-H", "--host"), "Target host under hosts/", default=None), _o(("-G", "--garden"), "Host garden repository path")],
     "sub_dest": "command", "sub_req": True,
     "subs": {
-        "bloom": _c("✦ Reconcile declared layers (default: all)", "layers:cmd_bloom", [_o("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel"), default="all"), _DRY, _f("--diff", "Show inline diffs during --dry-run", default=False)]),
+        "awaken": _c("✿ Plan, bloom, weave & record an immutable Ring", "chrono:cmd_awaken", [_DRY, _f("--bloom-only", "Skip package weave"), _f("--world", "Weave full @world"), _f(("-s", "--sync"), "Sync repos first"), _o("--note", "Annotate this Ring", default=None), _YES, _JSON]),
+        "rings": _c("✿ Inspect, diff & prune immutable Ring generations", "chrono:cmd_rings", [_JSON_S], defaults={"rings_action": "list", "json": False}, sub_dest="rings_action", subs={
+            "list": _c("List recorded Rings", args=[_JSON_S]),
+            "diff": _c("Diff two Rings", args=[_o("a", "First ring ID", nargs="?", type="int", default=None), _o("b", "Second ring ID", nargs="?", type="int", default=None), _JSON_S]),
+            "prune": _c("Prune old Rings & unreferenced blobs", args=[_o("--keep", "Rings to retain", type="int", default=10), _DRY, _JSON_S]),
+        }),
+        "rewind": _c("✦ Atomically rewind managed /etc to an earlier Ring", "chrono:cmd_rewind", [_o("target_id", "Target ring ID (default: previous)", nargs="?", type="int", default=None), _DRY, _YES, _JSON]),
+        "veil": _c("✦ Manage age-encrypted host secrets", "veil:cmd_veil", [_JSON_S], defaults={"veil_action": "status", "json": False}, sub_dest="veil_action", subs={
+            "init": _c("Initialize host Veil recipient & key", args=[_o("--ssh", "Existing SSH public key path", default=None), _o("--key", "Identity key path", default=None), _f("--force", "Overwrite existing recipient/key")]),
+            "seal": _c("Encrypt a secret into hosts/<host>/secrets/", args=[_o("name", "Secret name"), _o("src_file", "Plaintext file (default: stdin)", nargs="?", default=None), _o("--recipient", "Explicit age/SSH recipient", default=None)]),
+            "reveal": _c("Decrypt secrets to /run/secrets (0400)", args=[_o("name", "Single secret name", nargs="?", default=None), _o("--out-dir", "Output directory", default=None), _o("--key", "Identity key path", default=None), _DRY]),
+            "status": _c("Show Veil recipients & secret status", args=[_o("--out-dir", "Output directory", default=None), _o("--key", "Identity key path", default=None), _JSON_S]),
+        }),
+        "amber": _c("✦ Lock, verify & sync reproducible garden snapshots", "amber:cmd_amber", [_FILE_S, _JSON_S], defaults={"amber_action": "lock", "file": None, "json": False}, sub_dest="amber_action", subs={
+            "lock": _c("Freeze garden state to locezos.lock", args=[_FILE_S, _JSON_S]),
+            "check": _c("Verify garden against locezos.lock", args=[_STRICT, _FILE_S, _JSON_S]),
+            "sync": _c("Checkout locked git revisions", args=[_DRY, _f("--force", "Allow dirty tree checkout"), _FILE_S, _JSON_S]),
+        }),
+        "bouquet": _c("✿ Render or export a sanitized shareable host bouquet", "amber:cmd_bouquet", [_o("--export", "Export path (dir or .tar.gz)", default=None), _f("--no-lock", "Omit locezos.lock from export"), _JSON]),
+        "wish": _c("✿ Poetic interactive setup wizard for new hosts", "wish:cmd_wish", [
+            _o("wish_host", "Target host name", nargs="?", metavar="host", default=None),
+            _o(("-H", "--host"), "Target host name", dest="host", default="_SUPPRESS_"),
+            _o("--preset", "Host preset", default=None),
+            _o("--arch", "Target architecture", choices=("auto", "amd64", "arm64"), default="auto"),
+            _f("--portable", "Use offline portable defaults"),
+            _o(("--binhost", "--mirror"), "Binary host mirror", choices=("official", "ustc", "tuna"), default="official"),
+            _WOV,
+            _o("--timezone", "IANA timezone", default=None),
+            _o("--locale", "System locale", default=None),
+            _o("--keymap", "Console keymap", default=None),
+            _o("--username", "Primary user account", default=None),
+            _o("--shell", "Primary user login shell", default=None),
+            _o("--sudo", "Primary user sudo mode", choices=("wheel", "nopasswd", "none"), default=None),
+            _o("--ssh-key", "SSH public key or github:<handle>", default=None),
+            _o("--ssh-port", "SSH daemon port", type="int", default=None),
+            _f("--non-interactive", "Skip TUI and cast directly"),
+            _f("--force", "Overwrite existing host config"),
+        ]),
+        "bloom": _c("✦ Reconcile declared layers (default: all)", "layers:cmd_bloom", [_o("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel", "realm", "veil"), default="all"), _DRY, _f("--diff", "Show inline diffs during --dry-run", default=False)]),
         "weave": _c("✦ Sync Portage & weave packages", "packages:cmd_weave", [_o("scope", nargs="?", choices=("profile", "world"), default="profile"), _f(("-s", "--sync"), "Sync repos first"), _YES, _DRY]),
         "prune": _c("✦ Deselect redundant world entries & depclean", "packages:cmd_prune", [_DRY]),
         "card": _c("✿ Display host card & active mixins", "layers:cmd_card", [_JSON]),
@@ -107,6 +147,11 @@ _grepo = lambda g: ls[0] if (ls := _lines(os.path.join(g, "profiles", "repo_name
 _hosts = lambda g: [h for h in _scan(os.path.join(g, "hosts")) if h != "common"]
 _mixins = lambda fw, g: sorted(set(_scan(os.path.join(fw, "profiles", "mixins"))) | (set(_scan(os.path.join(g, "profiles", "mixins"))) if g != fw else set()))
 _active = lambda g, h: [ln.split("mixins/", 1)[1] for ln in _lines(os.path.join(g, "profiles", "hosts", h, "parent")) if "mixins/" in ln]
+_secrets = lambda g, h: [f[:-4] for f in _scan(os.path.join(g, "hosts", h, "secrets"), dirs=False, exts=(".age",))]
+def _rings() -> list[str]:
+    rdir = os.path.expanduser(os.environ.get("LOCEZOS_RINGS_DIR", "").strip() or "/var/lib/locezos/rings")
+    ids = {int(m.group(1)) for fn in _scan(rdir, dirs=False, exts=(".json",)) if (m := _RING_FILE_RE.match(fn)) and int(m.group(1)) >= 1}
+    return [str(i) for i in sorted(ids, reverse=True)]
 _cdir = lambda: os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "locezos")
 _nargs = lambda n: [*n.get("args", ()), *(a for g in n.get("mutex", ()) for a in g)]
 _vopts = lambda n: {s: kw for ns, kw in _nargs(n) if ns[0].startswith("-") and kw.get("action") != "store_true" for s in ns}
@@ -251,7 +296,7 @@ def _walk_state(prev: list[str]) -> tuple[dict, list[str], list[str], str | None
         else:
             pos.append(tok)
     return node, path, pos, pend, hv, gv, used
-def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str) -> list[tuple[str, str]]:
+def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str, path: list[str]) -> list[tuple[str, str]]:
     if opt in ("-H", "--host", "--from"):
         return [(h, "Host") for h in _hosts(g) if h.startswith(cur)]
     if opt in ("--hosts", "--mixins"):
@@ -267,7 +312,7 @@ def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str) -> list[tuple[str
                 elif sec and s.startswith("summary") and "=" in s:
                     out[sec] = s.split("=", 1)[1].strip().strip('"')
         return [(p, d) for p, d in sorted(out.items()) if p.startswith(cur)]
-    if opt in ("-G", "--garden", "--ssh-key"):
+    if opt in ("-G", "--garden", "--ssh", "--key", "--out-dir", "--file", "--export") or (opt == "--ssh-key" and path != ["wish"]):
         return [(FILE_DIRECTIVE, "")]
     return [(str(c), "") for c in kw["choices"] if str(c).startswith(cur)] if (kw := _vopts(node).get(opt)) and kw.get("choices") else []
 def _cats_short(cur: str) -> list[tuple[str, str]]:
@@ -282,18 +327,22 @@ def compute_completions(prev_tokens: list[str], cur: str, *, framework_root=None
     node, path, pos, pend, hv, gv, used = _walk_state(prev_tokens)
     g, host = (os.path.realpath(str(garden_root)) if garden_root is not None else _resolve_garden(gv, fw)), (hv or os.uname().nodename)
     if pend:
-        return _opt_vals(pend, cur, node, fw, g)
+        return _opt_vals(pend, cur, node, fw, g, path)
     if cur.startswith("--") and "=" in cur:
         opt, _, val = cur.partition("=")
-        return [(f"{opt}={v}", d) if v != FILE_DIRECTIVE else (v, d) for v, d in _opt_vals(opt, val, node, fw, g)]
+        return [(f"{opt}={v}", d) if v != FILE_DIRECTIVE else (v, d) for v, d in _opt_vals(opt, val, node, fw, g, path)]
     if cur.startswith("-"):
         fl = [(o, str(kw.get("help", ""))) for ns, kw in _nargs(node) if ns[0].startswith("-") and not any(s in used for s in ns) for o in ns if o.startswith(cur)]
         return [*_use_cands(pos, cur), *fl] if path == ["mix", "use"] and pos and not cur.startswith("--") else fl
     if subs := node.get("subs"):
         pdir = os.path.join(g, "plugins")
         return [(k, v.get("help", "")) for k, v in subs.items() if k.startswith(cur)] + ([(p, "✦ Garden plugin") for p in _scan(pdir, dirs=False, skip_dot=True) if os.access(os.path.join(pdir, p), os.X_OK) and p.startswith(cur)] if not path else [])
-    if (path in (["seed"], ["garden", "link"]) and not pos) or (path == ["garden", "clone"] and len(pos) == 1):
+    if (path in (["seed"], ["garden", "link"]) and not pos) or (path in (["garden", "clone"], ["veil", "seal"]) and len(pos) == 1):
         return [(FILE_DIRECTIVE, "")]
+    if (path == ["rewind"] and not pos) or (path == ["rings", "diff"] and len(pos) < 2):
+        return [(r, "Ring") for r in _rings() if r not in set(pos) and r.startswith(cur)]
+    if path in (["veil", "reveal"], ["veil", "seal"]) and not pos:
+        return [(s, "Veil secret") for s in _secrets(g, host) if s.startswith(cur)]
     if path and path[0] == "mix":
         sub, skip, hp_raw = path[1], {"gentoo", "locezos", _grepo(g)}, lambda: _lines(os.path.join(g, "profiles", "hosts", host, "packages"))
         if sub == "add":

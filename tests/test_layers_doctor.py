@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import ai, cli, config, deploy, doctor, fleet, layers, packages, portage, system
+from locezos import ai, chrono, cli, config, deploy, doctor, fleet, layers, packages, portage, realm, system, veil
 from locezos.context import Context
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
@@ -437,6 +437,75 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 with mock.patch.object(doctor, "run_doctor_checks", return_value=warn_only), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
                     doctor.cmd_doctor(ctx, parser.parse_args(["--host", "box", "doctor", "--strict", *extra]))
                 self.assertEqual(cm.exception.code, 1)
+
+    def test_realm_and_veil_layers_bloom_and_awaken_plan(self) -> None:
+        self.assertIn("realm", layers.LAYER_MAP)
+        self.assertIn("veil", layers.LAYER_MAP)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False)
+            (garden / "hosts" / "plain").mkdir(parents=True)
+            (garden / "profiles" / "hosts" / "plain").mkdir(parents=True)
+            (garden / "profiles" / "hosts" / "plain" / "parent").write_text(
+                "gentoo:default/linux/amd64/23.0/systemd\nlocezos:mixins/base\n", encoding="utf-8"
+            )
+            ctx = Context(fw, garden, etc_manifest_path=base / "managed-etc.json", portage_dst=base / "etc_portage")
+            spec = system.resolve_host(ctx, "plain")
+
+            # Host without [system]/[users]/[storage] or secrets/*.age: zero noise, zero /etc or /run touches!
+            buf = io.StringIO()
+            with (
+                mock.patch.object(realm, "reconcile_realm") as m_realm,
+                mock.patch.object(veil, "reveal_secrets") as m_veil,
+                contextlib.redirect_stdout(buf),
+            ):
+                self.assertFalse(layers.LAYER_MAP["realm"].reconcile(ctx, spec, dry_run=False, explicit=False))
+                self.assertFalse(layers.LAYER_MAP["veil"].reconcile(ctx, spec, dry_run=False, explicit=False))
+            m_realm.assert_not_called()
+            m_veil.assert_not_called()
+            self.assertEqual(buf.getvalue(), "")
+
+            # Host with realm + storage + veil secrets: layers delegate, services include fstrim.timer, awaken plan surfaces both
+            (garden / "hosts" / "plain" / "host.toml").write_text(
+                '[system]\nhostname = "plain"\ntimezone = "UTC"\n\n[storage]\ntrim = true\n', encoding="utf-8"
+            )
+            sdir = garden / "hosts" / "plain" / "secrets"
+            sdir.mkdir()
+            (sdir / "db_pass.age").write_bytes(b"-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n")
+
+            with mock.patch.object(layers, "batch_systemd_query", return_value={"fstrim.timer": ("disabled", False, False)}) as bsq:
+                svcs = layers.inspect_services(spec)
+                self.assertIn("fstrim.timer", [r.unit for r in svcs])
+                bsq.assert_called_once()
+
+            parser = cli.build_parser()
+            with (
+                mock.patch.object(realm, "reconcile_realm", return_value=True) as m_realm,
+                mock.patch.object(veil, "reveal_secrets", return_value=True) as m_veil,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                layers.cmd_bloom(ctx, parser.parse_args(["--host", "plain", "bloom", "realm"]))
+                layers.cmd_bloom(ctx, parser.parse_args(["--host", "plain", "bloom", "veil"]))
+            m_realm.assert_called_once_with(ctx, spec, dry_run=False, explicit=True)
+            m_veil.assert_called_once_with(ctx, spec, dry_run=False, explicit=True)
+
+            etc_root = base / "etc"
+            etc_root.mkdir()
+            with (
+                mock.patch.object(layers, "inspect_services", return_value=[]),
+                mock.patch.object(layers, "inspect_eselect", return_value=[]),
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+            ):
+                plan = chrono.build_awaken_plan(ctx, spec, rings_dir=base / "rings", include_weave=False, etc_root=etc_root)
+            self.assertEqual(plan["veil_secrets_count"], 1)
+            self.assertGreaterEqual(len(plan["realm_changes"]), 1)  # type: ignore[arg-type]
+            json.dumps(plan)  # must be strictly JSON-serializable
+            pbuf = io.StringIO()
+            with contextlib.redirect_stdout(pbuf):
+                chrono.print_awaken_plan(plan, ctx)
+            self.assertIn("realm", pbuf.getvalue())
+            self.assertIn("1 encrypted secret(s)", pbuf.getvalue())
 
 
 if __name__ == "__main__":

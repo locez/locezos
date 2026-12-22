@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from . import config, system, ui
+from . import config, realm, system, ui, veil
 from .context import Context
 
 VALID_TIERS, VALID_ARCHES, ATOM_RE = config.VALID_TIERS, config.VALID_ARCHES, config.ATOM_RE
@@ -19,6 +19,7 @@ HARDWARE_SIMPLE_PREDS = frozenset("bare_metal vm container has_battery has_bluet
 HARDWARE_PREFIX_PREDS = ("arch:", "cpu:", "gpu:", "any_gpu:", "mixin:", "ram_le:", "ram_ge:")
 PRIVACY_PATTERNS = (
     ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("age private key", re.compile(r"AGE-SECRET-KEY-[A-Z0-9]+")),
     ("secret token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github" r"_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})")),
     ("RFC1918 LAN IP", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
     ("UUID", re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")),
@@ -99,6 +100,21 @@ def _iter_tables(tbl: dict, allowed: frozenset[str], loc_fmt: str, issues: list[
             continue
         issues.extend(("ERROR", loc, f"unknown key {k!r} (allowed: {', '.join(sorted(allowed))})") for k in sorted(set(val) - allowed))
         yield name, val, loc
+def _privacy_files(hdir: Path) -> list[Path]:
+    out = [hdir / "host.toml"] if (hdir / "host.toml").is_file() else []
+    if (etc_d := hdir / "etc").is_dir():
+        out.extend(p for p in sorted(etc_d.rglob("*")) if p.is_file())
+    if (sec_d := hdir / "secrets").is_dir() and not sec_d.is_symlink():
+        for p in sorted(sec_d.rglob("*")):
+            if not p.is_file() or p.is_symlink():
+                continue
+            try:
+                if p.suffix == ".age" and veil.is_valid_age_ciphertext(p.read_bytes()):
+                    continue
+            except OSError:
+                continue
+            out.append(p)
+    return out
 def _valid_hw_atom(pred: str) -> bool:
     p = pred.strip().removeprefix("not:").strip()
     if p in HARDWARE_SIMPLE_PREDS:
@@ -191,10 +207,15 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
         else:
             issues.extend(("ERROR", loc, f"invalid port {cfg['port']!r} (expected integer 1-65535)") for _, cfg, loc in _iter_tables(hosts, _KEYS["garden"], "garden.toml[hosts.{}]", issues, "host entry") if "port" in cfg and not _port_int(cfg["port"]))
     for hdir in _dirs(root / "hosts"):
-        if hdir.name != "common" and (hd := _read_toml(hdir / "host.toml", f"hosts/{hdir.name}/host.toml", issues)) is not None and (net := hd.get("network")) is not None:
-            for _, ntbl, loc in _iter_tables({"network": net}, _KEYS["net"], f"hosts/{hdir.name}/host.toml[{{}}]", issues, "'network'"):
-                _check_net(ntbl, loc, "open_tcp_ports", "open_udp_ports", issues, check_ssh=True)
-        for fp in ([hdir / "host.toml"] if (hdir / "host.toml").is_file() else []) + ([p for p in sorted((hdir / "etc").rglob("*")) if p.is_file()] if (hdir / "etc").is_dir() else []):
+        if hdir.name != "common" and (hd := _read_toml(hdir / "host.toml", f"hosts/{hdir.name}/host.toml", issues)) is not None:
+            if (net := hd.get("network")) is not None:
+                for _, ntbl, loc in _iter_tables({"network": net}, _KEYS["net"], f"hosts/{hdir.name}/host.toml[{{}}]", issues, "'network'"):
+                    _check_net(ntbl, loc, "open_tcp_ports", "open_udp_ports", issues, check_ssh=True)
+            issues.extend((sev, f"hosts/{hdir.name}/host.toml", msg) for sev, msg in realm.lint_host_realm(hd))
+        for sev, raw_msg in veil.lint_secrets_dir(hdir):
+            subloc, msg = raw_msg.split(": ", 1) if ": " in raw_msg else ("secrets", raw_msg)
+            issues.append((sev, f"hosts/{hdir.name}/{subloc}", msg))
+        for fp in _privacy_files(hdir):
             txt = fp.read_text(encoding="utf-8", errors="replace")
             issues.extend(("WARN", str(fp.relative_to(root)), f"possible {lbl} in tracked file (public-repo privacy check)") for lbl, rx in PRIVACY_PATTERNS if rx.search(txt))
     for d in (*_dirs(root / "profiles/mixins"), *_dirs(root / "profiles/hosts")):

@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> None:
             resolve_handler(args.handler)(_load_ctx(args.garden), args)
         except subprocess.CalledProcessError as exc:
             sys.exit(exc.returncode)
-    except ValueError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         _mod("ui").die(str(exc))
 def __getattr__(name: str):
     if name == "argparse":

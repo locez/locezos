@@ -11,9 +11,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from typing import Callable
 
-from . import config, portage, system, ui
+from . import config, portage, realm, system, ui, veil
 from .context import Context, EselectStatus, EtcChange, HostSpec, KernelStatus, ServiceStatus
 
 ReloadHook = make_dataclass("ReloadHook", [("name", str), ("label", str), ("apply_cmd", tuple[str, ...]), ("validate_cmd", tuple[str, ...] | None, None), ("require_bin", str | None, None), ("require_active_unit", str | None, None), ("require_enabled_or_active_unit", str | None, None)], frozen=True)
@@ -94,10 +95,21 @@ def batch_systemd_query(units: list[str], *, user: bool) -> dict[str, tuple[str,
     cp = system.run(["systemctl", *(["--user"] if user else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState", "--", *units], check=False, capture=True)
     return _parse_systemctl_show(cp.stdout, units) if cp.returncode == 0 and cp.stdout.strip() else {u: ("not-found", False, False) for u in units}
 
+def _service_entries(spec: HostSpec, is_user: bool) -> list[tuple[str, bool]]:
+    entries = system.collect_service_entries(spec, "user-services" if is_user else "services")
+    if is_user or not (ht := spec.host_dir / "host.toml").is_file():
+        return entries
+    try:
+        cfg = tomllib.loads(ht.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return entries
+    if not cfg.get("storage") or realm.lint_host_realm(cfg):
+        return entries
+    return list(dict([*entries, *realm.realm_services(cfg), *system.read_service_map(spec.host_dir / "services").items()]).items())
 def _svc_rows(entries: list[tuple[str, bool]], is_user: bool, q: dict[str, tuple[str, bool, bool]]) -> list[ServiceStatus]:
     return [ServiceStatus(u, is_user, dis, st, ok := (st not in ("enabled", "enabled-runtime")) if dis else (st in ("enabled", "enabled-runtime", "static")), (rf if ok else False) if not dis else False) for u, dis in entries for st, _, rf in [q[u]]]
 def inspect_services(spec: HostSpec) -> list[ServiceStatus]:
-    return [r for fn, u in (("services", False), ("user-services", True)) if (e := system.collect_service_entries(spec, fn)) for r in _svc_rows(e, u, batch_systemd_query([x for x, _ in e], user=u))]
+    return [r for u in (False, True) if (e := _service_entries(spec, u)) for r in _svc_rows(e, u, batch_systemd_query([x for x, _ in e], user=u))]
 def _eselect_entries(spec: HostSpec) -> list[tuple[str, str]]:
     out = []
     for entry in system.read_entries(spec.host_dir / "eselect"):
@@ -148,8 +160,8 @@ def _popen(cmd: list[str]) -> subprocess.Popen | None:
         return None
 def _spawn_host_probes(spec: HostSpec):
     svcs = []
-    for fn, is_u in (("services", False), ("user-services", True)):
-        if entries := system.collect_service_entries(spec, fn):
+    for is_u in (False, True):
+        if entries := _service_entries(spec, is_u):
             units = [x for x, _ in entries]
             if any(not u or u.startswith("-") for u in units):
                 ui.die(f"invalid systemd unit in query: {units!r}")
@@ -277,6 +289,39 @@ def _reconcile_kernel(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: 
     ui.ok(f"{'Seeded' if ks.state == 'SEED' else 'Deployed'} {ctx.kernel_dotconfig} <- {rel}")
     return True
 
+def _reconcile_realm(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
+    if not ((spec.host_dir / "host.toml").is_file() and any(k in system.load_host_config(spec) for k in ("system", "users", "storage"))):
+        if explicit:
+            ui.heading(f"Host realm ({'preview, ' if dry_run else ''}host={spec.host})")
+            ui.info(f"No host realm declared for host={spec.host}")
+        return False
+    try:
+        return realm.reconcile_realm(ctx, spec, dry_run=dry_run, explicit=explicit)
+    except (PermissionError, RuntimeError) as exc:
+        if dry_run:
+            ui.warn(f"Skipped host realm preview ({exc})")
+            return False
+        raise
+def _reconcile_veil(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
+    sdir = spec.host_dir / "secrets"
+    has_age = sdir.is_dir() and not sdir.is_symlink() and any(sdir.glob("*.age"))
+    if not has_age and not (explicit and (spec.host_dir / "veil.pub").is_file()):
+        if explicit:
+            ui.heading(f"Veil secrets ({'preview, ' if dry_run else ''}host={spec.host})")
+            ui.info(f"No Veil secrets declared for host={spec.host}")
+        return False
+    ui.heading(f"Veil secrets ({'preview, ' if dry_run else ''}host={spec.host})")
+    try:
+        changed = veil.reveal_secrets(ctx, spec, dry_run=dry_run, explicit=explicit)
+    except PermissionError as exc:
+        if dry_run:
+            ui.warn(f"Skipped Veil preview ({exc}; re-run with sudo)")
+            return False
+        raise
+    if not dry_run:
+        ui.ok(f"Reconciled Veil secrets in {veil.DEFAULT_OUT_DIR}" if changed else "Veil secrets are already up to date")
+    return changed
+
 @dataclass(frozen=True)
 class Layer:
     name: str
@@ -284,7 +329,7 @@ class Layer:
     def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
         return self.fn(ctx, spec, dry_run=dry_run, explicit=explicit)
 
-LAYERS: tuple[Layer, ...] = (Layer("portage", lambda ctx, spec, *, dry_run, explicit=False: portage.apply_portage(ctx, spec, dry_run=dry_run)), Layer("etc", _reconcile_etc), Layer("services", _reconcile_services), Layer("eselect", _reconcile_eselect), Layer("kernel", _reconcile_kernel))
+LAYERS: tuple[Layer, ...] = (Layer("portage", lambda ctx, spec, *, dry_run, explicit=False: portage.apply_portage(ctx, spec, dry_run=dry_run)), Layer("etc", _reconcile_etc), Layer("services", _reconcile_services), Layer("eselect", _reconcile_eselect), Layer("kernel", _reconcile_kernel), Layer("realm", _reconcile_realm), Layer("veil", _reconcile_veil))
 LAYER_MAP: dict[str, Layer] = {l.name: l for l in LAYERS}
 
 def cmd_card(ctx: Context, args: argparse.Namespace) -> None:

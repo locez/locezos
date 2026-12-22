@@ -18,7 +18,7 @@ PLACEMENT_CONSTRAINTS: dict[str, str] = {
     "garden_custom_mixin": "<garden>/profiles/mixins/<custom>/: personal stack shared by 2+ hosts in your garden.",
     "host_profile": "<garden>/profiles/hosts/<host>/{parent,make.defaults,packages,package.use,package.mask}: single-host overrides (no '*/*' or 'USE_EXPAND:').",
     "host_portage": "<garden>/hosts/<host>/{make.conf,repos.conf/,binrepos.conf/,package.accept_keywords/00-overlays}: host Portage config & overlay keywords.",
-    "host_toml": "<garden>/hosts/<host>/host.toml: declarative [network] parameters rendered into hardening etc/*.tmpl.",
+    "host_toml": "<garden>/hosts/<host>/host.toml: declarative [system], [users.<name>], [network] (rendered into hardening etc/*.tmpl), and [storage] config.",
     "hardware_toml": "profiles/hardware.toml (upstream or garden override): declarative hardware init tuning rules.",
     "managed_etc": "hosts/common/etc/ -> mixin/etc/ -> garden common/etc/ -> host/etc/: 4-layer merge tracked in managed-etc.json; never overwrite /etc/gitconfig.",
     "privacy_rule": "Public repos must NEVER contain secrets, private keys, tokens, LAN IPs, MAC addresses, or disk UUIDs.",

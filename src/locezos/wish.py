@@ -24,7 +24,7 @@ STEP_MOTIFS = ("共鸣 · Resonance", "花语配方 · Petals", "铭文 · Ident
 MIRRORS, SHELLS, SUDO_MODES = tuple(config.BINHOST_MIRRORS), ("/usr/bin/fish", "/bin/bash", "/bin/zsh"), ("wheel", "nopasswd", "none")
 USER_NAME_RE, TIMEZONE_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z"), re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\Z")
 LOCALE_RE, KEYMAP_RE, SHELL_RE = re.compile(r"^[A-Za-z0-9_.@-]+\Z"), re.compile(r"^[A-Za-z0-9_.-]+\Z"), re.compile(r"^/[A-Za-z0-9_./+-]+\Z")
-SSH_PUBKEY_RE = re.compile(r"^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+(?: [^\r\n]*)?\Z")
+SSH_PUBKEY_RE = re.compile(r"^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+(?:[ \t]+[^\r\n\x00]*)?\Z")
 GITHUB_KEY_RE, _TOML_KEY_RE = re.compile(r"^github:[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9_-]+\Z")
 _TOML_ESC = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
 _CTRL_TRANS, _TIER_ORDER = str.maketrans("\n\r\t", "   "), {"core": 0, "desktop": 1, "extra": 2, "garden": 3}
@@ -53,7 +53,7 @@ def pad(text: str, cols: int) -> str:
     s, w = _fit(text, cols)
     return s + (" " * (cols - w)) if cols > w else s
 def validate_ssh_key(val: str) -> bool:
-    return bool(SSH_PUBKEY_RE.match(val) or GITHUB_KEY_RE.match(val))
+    return not any(c in val for c in "\n\r\x00") and bool(SSH_PUBKEY_RE.match(val) or GITHUB_KEY_RE.match(val))
 def detect_timezone(tz_file: Path = Path("/etc/timezone"), localtime: Path = Path("/etc/localtime")) -> str:
     cands: list[str] = []
     with contextlib.suppress(OSError):
@@ -82,7 +82,7 @@ def _check_field(key: str, raw: object, *, strict: bool = False) -> tuple[bool, 
         "timezone": bool(val) and ".." not in val and bool(TIMEZONE_RE.match(val)),
         "locale": bool(val) and bool(LOCALE_RE.match(val)), "keymap": bool(val) and bool(KEYMAP_RE.match(val)),
         "username": not val or (val != "root" and bool(USER_NAME_RE.match(val))),
-        "user_shell": bool(val) and bool(SHELL_RE.match(val)), "sudo_mode": val in SUDO_MODES, "ssh_pubkey": not val or validate_ssh_key(val),
+        "user_shell": bool(val) and bool(SHELL_RE.match(val)) and not val.endswith("/") and ".." not in val.split("/"), "sudo_mode": val in SUDO_MODES, "ssh_pubkey": not val or validate_ssh_key(val),
     }
     return (False, raw, f"Unknown field '{key}'") if key not in preds else ((True, val, f"{key.replace('_', ' ').title()} updated") if preds[key] else (False, raw, f"Invalid {key.replace('_', ' ')} '{val}'"))
 
@@ -166,7 +166,8 @@ class WishDraft:
         self.mixins.append(name)
         return True, f"Added petal '{name}'"
     def validate(self) -> list[str]:
-        errs = [m for bad, m in ((self.arch not in config.VALID_ARCHES, f"invalid arch '{self.arch}'"), (self.mirror not in MIRRORS, f"invalid mirror '{self.mirror}'"), (self.preset not in self.presets, f"unknown preset '{self.preset}'"), (not self.selected_mixins(), "select at least one mixin")) if bad]
+        bad_arch = [m for m in dict.fromkeys(self.mixins) if m not in self.available_mixins or self.arch not in self.available_mixins[m].arches]
+        errs = [m for bad, m in ((self.arch not in config.VALID_ARCHES, f"invalid arch '{self.arch}'"), (self.mirror not in MIRRORS, f"invalid mirror '{self.mirror}'"), (self.preset not in self.presets, f"unknown preset '{self.preset}'"), (bool(bad_arch), f"mixin(s) unavailable for {self.arch}: {', '.join(bad_arch)}"), (not self.selected_mixins(), "select at least one mixin")) if bad]
         return errs + [res[2] for k in ("host_name", "timezone", "locale", "keymap", "username", "user_shell", "sudo_mode", "ssh_pubkey", "ssh_port") if not (res := _check_field(k, getattr(self, k), strict=True))[0]]
 
 def render_host_toml(draft: WishDraft) -> str:

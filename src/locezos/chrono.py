@@ -15,7 +15,7 @@ import shutil
 import sys
 import tempfile
 
-from . import layers, mixins, packages, portage, system, ui
+from . import layers, mixins, packages, portage, realm, system, ui
 from .context import Context, HostSpec
 
 DEFAULT_RINGS_DIR = Path("/var/lib/locezos/rings")
@@ -94,13 +94,28 @@ def _confirm(prompt: str) -> bool:
     except EOFError:
         return False
 
+def _plan_realm_summary(ctx: Context, spec: HostSpec, cfg: dict, etc_root: Path) -> list[dict[str, str]]:
+    if not any(k in cfg for k in ("system", "users", "storage")):
+        return []
+    out: list[dict[str, str]] = []
+    with contextlib.suppress(OSError, ValueError):
+        for a in realm.plan_realm(ctx, spec, etc_root=etc_root):
+            k = str(a["kind"])
+            s = {"symlink": f"{a.get('dst')} -> {a.get('target')}", "etc": f"[{a.get('action')}] {a.get('dst')} ({int(a.get('mode', 0)):o})", "user_add": f"useradd {a.get('user')}", "user_mod": f"usermod {a.get('user')}", "ssh_keys": f"ssh_keys {a.get('dst')}"}.get(k, k)  # type: ignore[arg-type]
+            out.append({"kind": k, "summary": s})
+    return out
+def _count_veil_secrets(spec: HostSpec) -> int:
+    sdir = spec.host_dir / "secrets"
+    return sum(1 for e in sdir.iterdir() if e.is_file() and not e.is_symlink() and e.name.endswith(".age")) if (sdir.is_dir() and not sdir.is_symlink()) else 0
+
 def build_awaken_plan(ctx: Context, spec: HostSpec, *, rings_dir: Path | str | None = None, include_weave: bool = True, etc_root: Path = Path("/etc")) -> dict[str, object]:
     lint_issues = [{"repo": lbl, "severity": s, "location": loc, "message": m} for lbl, root, up in ctx.repo_roots for s, loc, m in mixins.lint_repo(ctx, root, is_upstream=up)]
     cfg_err = any(i["severity"] == "ERROR" and ("host.toml" in i["location"] or "mixins.toml" in i["location"]) for i in lint_issues)
     etc_diffs = [] if cfg_err else layers.plan_etc(ctx, spec, etc_root=etc_root)
     svcs = [{**asdict(r), "action": "DISABLE" if r.want_disable else ("FAILED" if r.is_failed else ("PENDING" if r.state == "not-found" else "ENABLE"))} for r in layers.inspect_services(spec) if not r.is_ok or r.is_failed]
     prof, world, missing = portage.load_profile_and_world(ctx) if include_weave else (None, set(), [])
-    net_pol = {} if cfg_err else system.resolve_network_policy(ctx, [m.name for m in spec.active_mixins], cfg.get("network", {}) if isinstance((cfg := system.load_host_config(spec)).get("network"), dict) else {})
+    cfg = {} if cfg_err else system.load_host_config(spec)
+    net_pol = {} if cfg_err else system.resolve_network_policy(ctx, [m.name for m in spec.active_mixins], cfg.get("network", {}) if isinstance(cfg.get("network"), dict) else {})
     return {
         "host": spec.host, "include_weave": include_weave, "lint_issues": lint_issues,
         "portage_changes": portage.plan_portage(ctx, spec),
@@ -108,6 +123,8 @@ def build_awaken_plan(ctx: Context, spec: HostSpec, *, rings_dir: Path | str | N
         "etc_hooks": [h.label for h in layers.plan_etc_hooks(layers.etc_changed_rels(etc_diffs, etc_root=etc_root))],
         "services_changes": svcs, "eselect_changes": [asdict(r) for r in layers.inspect_eselect(spec) if not r.is_ok],
         "kernel_status": layers.inspect_kernel(ctx, spec).state,
+        "realm_changes": [] if cfg_err else _plan_realm_summary(ctx, spec, cfg, etc_root),
+        "veil_secrets_count": _count_veil_secrets(spec),
         "packages_missing": list(missing), "packages_adhoc": list(portage.world_breakdown(prof, world)[2]) if include_weave else [],
         "binpkg_enabled": _binpkg_enabled(spec), "network_policy": net_pol,
         "storage_snapshot_mode": "none" if cfg_err else _snap_mode(spec), "next_ring_id": _next_ring_id(resolve_rings_dir(rings_dir)),
@@ -124,7 +141,9 @@ def print_awaken_plan(plan: dict[str, object], ctx: Context) -> None:
         for i in issues:
             (ui.fail if i["severity"] == "ERROR" else ui.warn)(f"[{i['repo']}] {i['location']}: {i['message']}")
     pc, ec, sc, es, ks = plan["portage_changes"], plan["etc_changes"], plan["services_changes"], plan["eselect_changes"], plan["kernel_status"]  # type: ignore[assignment]
-    ui.heading(f"Layer Plan (portage {len(pc)} · /etc {len(ec)} · services {len(sc)} · eselect {len(es)})")  # type: ignore[arg-type]
+    rc, vc = plan.get("realm_changes") or [], int(plan.get("veil_secrets_count") or 0)  # type: ignore[arg-type]
+    extra_hdr = (f" · realm {len(rc)}" if rc else "") + (f" · veil {vc}" if vc else "")  # type: ignore[arg-type]
+    ui.heading(f"Layer Plan (portage {len(pc)} · /etc {len(ec)} · services {len(sc)} · eselect {len(es)}{extra_hdr})")  # type: ignore[arg-type]
     rows = [
         *((ui.warn, f"portage  {ch}") for ch in pc[:12]),  # type: ignore[index]
         *((ui.fail if c["action"] == "CONFLICT_DIR" else ui.warn, f"etc      [{c['action']}] {c['dst']}" + (f" <- {c['src']}" if c.get("src") else "")) for c in ec[:15]),  # type: ignore[index]
@@ -132,6 +151,8 @@ def print_awaken_plan(plan: dict[str, object], ctx: Context) -> None:
         *((ui.fail if s["action"] == "FAILED" else ui.warn, f"service  [{s['action']}] ({'user' if s['is_user'] else 'system'}) {s['unit']} ({s['state']})") for s in sc),  # type: ignore[attr-defined]
         *((ui.warn, f"eselect  {e['module']} {e['current']} -> {e['target']}") for e in es),  # type: ignore[attr-defined]
         *([(ui.warn, f"kernel   .config status: {ks}")] if ks in ("SEED", "DIFF") else ()),
+        *((ui.warn, f"realm    {r['summary']}") for r in rc[:12]),  # type: ignore[index]
+        *([(ui.info, f"veil     {vc} encrypted secret(s)")] if vc else ()),
     ]
     for fn, msg in rows or [(ui.ok, "All configuration layers already in full bloom")]:
         fn(msg)
@@ -187,6 +208,17 @@ def list_rings(rings_dir: Path | str | None = None) -> list[dict[str, object]]:
                 if isinstance(data := json.loads(p.read_text(encoding="utf-8")), dict) and _is_pos_int(data.get("id")):
                     found.append((int(m.group(1)), data))
     return [d for _, d in sorted(found, key=lambda x: x[0])]
+def _validate_ring_data(data: object, label: str) -> dict[str, object]:
+    if not isinstance(data, dict) or not _is_pos_int(data.get("id")):
+        raise ValueError(f"invalid ring metadata in {label}")
+    if "etc_snapshot" in data and not isinstance(data["etc_snapshot"], dict):
+        raise ValueError(f"invalid etc_snapshot in {label} (expected object)")
+    if "services" in data and (not isinstance(data["services"], dict) or any(k in data["services"] and not isinstance(data["services"][k], list) for k in ("system", "user"))):
+        raise ValueError(f"invalid services in {label} (expected object of lists)")
+    for k in ("active_mixins", "profile_packages"):
+        if k in data and not isinstance(data[k], list):
+            raise ValueError(f"invalid {k} in {label} (expected list)")
+    return data
 def load_ring(ring_id: int, *, rings_dir: Path | str | None = None) -> dict[str, object]:
     if not (path := _ring_path(resolve_rings_dir(rings_dir), ring_id)).is_file():
         raise FileNotFoundError(f"Ring #{ring_id} not found ({path})")
@@ -194,9 +226,10 @@ def load_ring(ring_id: int, *, rings_dir: Path | str | None = None) -> dict[str,
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"Ring #{ring_id} JSON is corrupted: {exc}") from exc
-    if not isinstance(data, dict) or not _is_pos_int(data.get("id")) or data.get("id") != ring_id:
+    valid = _validate_ring_data(data, str(path))
+    if valid.get("id") != ring_id:
         raise ValueError(f"Ring #{ring_id} metadata mismatch in {path}")
-    return data
+    return valid
 def record_ring(ctx: Context, spec: HostSpec, *, rings_dir: Path | str | None = None, etc_root: Path = Path("/etc"), note: str | None = None, btrfs_snapshot: str | None = None, sudo: bool | None = None) -> dict[str, object]:
     rdir = resolve_rings_dir(rings_dir)
     ring_id, blobs_dir = _next_ring_id(rdir), rdir / "blobs"
@@ -224,10 +257,8 @@ def record_ring(ctx: Context, spec: HostSpec, *, rings_dir: Path | str | None = 
     _write_bytes_atomic(rdir / "current", f"{ring_id}\n".encode("utf-8"), 0o644, sudo=sudo)
     return ring
 def diff_rings(ring_a: dict[str, object] | int, ring_b: dict[str, object] | int, *, rings_dir: Path | str | None = None) -> dict[str, object]:
-    a = load_ring(ring_a, rings_dir=rings_dir) if _is_pos_int(ring_a) else ring_a
-    b = load_ring(ring_b, rings_dir=rings_dir) if _is_pos_int(ring_b) else ring_b
-    if not isinstance(a, dict) or not isinstance(b, dict):
-        raise ValueError("ring_a and ring_b must be ring dicts or positive integers")
+    a = load_ring(ring_a, rings_dir=rings_dir) if _is_pos_int(ring_a) else _validate_ring_data(ring_a, "ring_a")
+    b = load_ring(ring_b, rings_dir=rings_dir) if _is_pos_int(ring_b) else _validate_ring_data(ring_b, "ring_b")
     sd = lambda xs, ys: {"added": sorted(set(ys) - set(xs)), "removed": sorted(set(xs) - set(ys))}
     ea, eb, sa, sb = a.get("etc_snapshot", {}), b.get("etc_snapshot", {}), a.get("services", {}), b.get("services", {})  # type: ignore[assignment]
     etc_d = {"added": sorted(set(eb) - set(ea)), "removed": sorted(set(ea) - set(eb)), "modified": sorted(k for k in (set(ea) & set(eb)) if ea[k] != eb[k])}
@@ -277,7 +308,7 @@ def rewind_to_ring(ctx: Context, target_id: int, *, rings_dir: Path | str | None
             rec = cm.get("sha256") if isinstance(cm, dict) else None
             (to_remove.append((rel_str, dst)) if isinstance(rec, str) and _sha256_bytes(dst.read_bytes()) == rec else kept_mod.append(rel_str))
     for rel_str, dst, data, _, mode in staged:
-        (unchanged.append(rel_str) if dst.is_file() and not dst.is_symlink() and dst.read_bytes() == data and (system.current_mode(dst) & 0o755) == mode else to_restore.append((rel_str, dst, data, mode)))
+        (unchanged.append(rel_str) if dst.is_file() and not dst.is_symlink() and dst.read_bytes() == data and system.current_mode(dst) == mode else to_restore.append((rel_str, dst, data, mode)))
     r_rels, d_rels = [r for r, _, _, _ in to_restore], [r for r, _ in to_remove]
     hooks = layers.plan_etc_hooks([Path(r) for r in r_rels] + [Path(r) for r in d_rels if Path(r).name != "nftables.conf"])
     if not dry_run:
@@ -401,7 +432,7 @@ def cmd_rewind(ctx: Context, args: argparse.Namespace) -> None:
     ui.banner(f"{'✦ Rewind Preview' if dry_run else '✿ Rewound'} · Ring #{res['from_ring']} → #{res['to_ring']} ✦")
     for fn, tag, items in ((ui.ok, "WOULD RESTORE" if dry_run else "RESTORE", res["restored"]), (ui.warn, "WOULD REMOVE" if dry_run else "REMOVE", res["removed"]), (ui.warn, "KEEP", res["kept_modified"])):
         for p in items:  # type: ignore[attr-defined]
-            fn(f"[{tag}] /{p}" + (" (hand-edited on disk; preserved)" if tag == "KEEP" else ""))
+            fn(f"[{tag}] {etc_root / p}" + (" (hand-edited on disk; preserved)" if tag == "KEEP" else ""))
     if not res["restored"] and not res["removed"]:
         ui.ok(f"Managed /etc files already match Ring #{target_id}")
     if res.get("btrfs_snapshot"):

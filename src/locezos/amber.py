@@ -135,8 +135,16 @@ def _load_lockfile(path: Path) -> dict:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(f"invalid amber lockfile {path}: {exc}") from exc
-    if data.get("schema_version") != LOCK_SCHEMA_VERSION:
-        raise ValueError(f"unsupported amber lockfile schema_version: {data.get('schema_version')!r}")
+    ver = data.get("schema_version")
+    if isinstance(ver, bool) or ver != LOCK_SCHEMA_VERSION:
+        raise ValueError(f"unsupported amber lockfile schema_version: {ver!r}")
+    for sec in ("locezos", "garden", "gentoo", "overlays", "hosts"):
+        if sec in data and not isinstance(data[sec], dict):
+            raise ValueError(f"invalid amber lockfile {path}: [{sec}] must be a table")
+    for sec in ("overlays", "hosts"):
+        for k, v in (data.get(sec) or {}).items():
+            if not isinstance(v, dict):
+                raise ValueError(f"invalid amber lockfile {path}: [{sec}.{k}] must be a table")
     return data
 
 def check_amber_lock(ctx: Context, lock_path: Path | str | None = None, *, portage_repos_root: Path = Path("/var/db/repos")) -> list[dict]:
@@ -222,7 +230,7 @@ def cmd_amber(ctx: Context, args: argparse.Namespace) -> None:
                 (ui.ok if r["action"] in ("up_to_date", "checked_out") else ui.info)(f"{r['repo']:<10} {r['action']} ({r['from'][:12] or '-'} -> {r['to'][:12] or '-'})")
         else:
             ui.die(f"unknown amber action: {act!r} (expected lock, check, or sync)")
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         ui.die(str(exc))
 
 def collect_bouquet(ctx: Context, spec: HostSpec, *, portage_repos_root: Path = Path("/var/db/repos")) -> dict:

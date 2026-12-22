@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -66,9 +67,8 @@ class TestMultiShellCompletions(unittest.TestCase):
 
             # Top-level subcommands + garden plugins
             top = _vals([], "")
-            self.assertIn("bloom", top)
-            self.assertIn("garden", top)
-            self.assertIn("backup", top)
+            for cmd in ("bloom", "garden", "backup", "awaken", "rings", "rewind", "veil", "amber", "bouquet", "wish"):
+                self.assertIn(cmd, top)
 
             # Flags & option values
             self.assertIn("--portable", _vals(["init"], "--p"))
@@ -78,14 +78,44 @@ class TestMultiShellCompletions(unittest.TestCase):
             self.assertEqual(_vals(["seed"], ""), [completions.FILE_DIRECTIVE])
             self.assertIn("binpkg,base", _vals(["init", "--mixins"], "binpkg,b"))
             self.assertIn("server", _vals(["init", "--preset"], ""))
+            self.assertIn("server", _vals(["wish", "--preset"], ""))
+            self.assertIn("tuna", _vals(["wish", "--mirror"], ""))
+            self.assertIn("wheel", _vals(["wish", "--sudo"], ""))
+            self.assertEqual(_vals(["wish", "--ssh-key"], ""), [])
+            self.assertEqual(_vals(["deploy", "--ssh-key"], ""), [completions.FILE_DIRECTIVE])
             self.assertIn("mybox", _vals(["init", "--from"], ""))
             self.assertIn("doctor", _vals(["garden"], ""))
             self.assertIn("clone", _vals(["garden"], ""))
             self.assertIn("link", _vals(["garden"], ""))
             self.assertEqual(_vals(["garden", "link"], ""), [completions.FILE_DIRECTIVE])
             self.assertIn("--diff", _vals(["bloom"], "--d"))
+            self.assertIn("realm", _vals(["bloom"], ""))
+            self.assertIn("veil", _vals(["bloom"], ""))
             self.assertIn("zsh", _vals(["completions"], ""))
             self.assertIn("bash", _vals(["completions"], ""))
+
+            # Phase 4 dynamic completions: rings, rewind, veil secrets, amber & bouquet
+            rings_dir = base / "rings"
+            rings_dir.mkdir()
+            for rname in ("ring-0001.json", "ring-0002.json", "ring-0010.json", "notes.json"):
+                (rings_dir / rname).write_text("{}\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"LOCEZOS_RINGS_DIR": str(rings_dir)}):
+                self.assertEqual(_vals(["rewind"], ""), ["10", "2", "1"])
+                self.assertEqual(_vals(["rewind", "2"], ""), [])
+                self.assertEqual(_vals(["rings", "diff"], ""), ["10", "2", "1"])
+                self.assertEqual(_vals(["rings", "diff", "10"], ""), ["2", "1"])
+                self.assertEqual(_vals(["rings", "diff", "10", "2"], ""), [])
+            sdir = ctx.garden_root / "hosts" / "mybox" / "secrets"
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "api_token.age").write_text("age-encryption.org/v1\nbody\n", encoding="utf-8")
+            (sdir / "wg0.key.age").write_text("age-encryption.org/v1\nbody\n", encoding="utf-8")
+            (sdir / "ignored.txt").write_text("nope\n", encoding="utf-8")
+            self.assertEqual(_vals(["--host", "mybox", "veil", "reveal"], ""), ["api_token", "wg0.key"])
+            self.assertEqual(_vals(["--host", "mybox", "veil", "seal"], ""), ["api_token", "wg0.key"])
+            self.assertEqual(_vals(["--host", "mybox", "veil", "seal", "api_token"], ""), [completions.FILE_DIRECTIVE])
+            self.assertEqual(_vals(["veil", "init", "--ssh"], ""), [completions.FILE_DIRECTIVE])
+            self.assertEqual(_vals(["amber", "check", "--file"], ""), [completions.FILE_DIRECTIVE])
+            self.assertEqual(_vals(["bouquet", "--export"], ""), [completions.FILE_DIRECTIVE])
 
             # mix context-aware completions (add skips active mixins; rm includes active + inherited pkgs)
             add_vals = _vals(["--host", "mybox", "mix", "add"], "")
@@ -121,8 +151,37 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
     def test_parser_all_subcommands_and_lazy_handlers(self) -> None:
         parser = cli.build_parser(prog="locezos", brand="LocezOS")
         cases = [
+            (["awaken"], "awaken"),
+            (["awaken", "--dry-run", "--bloom-only", "--world", "--sync", "--note", "first light", "-y", "--json"], "awaken"),
+            (["rings"], "rings"),
+            (["rings", "--json"], "rings"),
+            (["rings", "list", "--json"], "rings"),
+            (["rings", "diff"], "rings"),
+            (["rings", "diff", "1", "2", "--json"], "rings"),
+            (["rings", "--json", "diff", "1", "2"], "rings"),
+            (["rings", "prune", "--keep", "5", "--dry-run", "--json"], "rings"),
+            (["rewind"], "rewind"),
+            (["rewind", "2", "--dry-run", "-y", "--json"], "rewind"),
+            (["veil"], "veil"),
+            (["veil", "--json"], "veil"),
+            (["veil", "init", "--ssh", "/tmp/id.pub", "--key", "/tmp/veil.key", "--force"], "veil"),
+            (["veil", "seal", "db_pass", "/tmp/plain", "--recipient", "age1testrecipient"], "veil"),
+            (["veil", "reveal", "db_pass", "--out-dir", "/tmp/sec", "--key", "/tmp/veil.key", "--dry-run"], "veil"),
+            (["veil", "status", "--json"], "veil"),
+            (["amber"], "amber"),
+            (["amber", "--json"], "amber"),
+            (["amber", "lock", "--file", "/tmp/a.lock", "--json"], "amber"),
+            (["amber", "--file", "/tmp/a.lock", "check", "--strict", "--json"], "amber"),
+            (["amber", "sync", "--dry-run", "--force", "--file", "/tmp/a.lock", "--json"], "amber"),
+            (["bouquet"], "bouquet"),
+            (["bouquet", "--export", "/tmp/box.tar.gz", "--no-lock", "--json"], "bouquet"),
+            (["wish"], "wish"),
+            (["wish", "newhost", "--preset", "workstation", "--arch", "amd64", "--portable", "--mirror", "tuna", "--with-overlays", "--timezone", "Asia/Tokyo", "--locale", "en_US.UTF-8", "--keymap", "us", "--username", "alice", "--shell", "/usr/bin/fish", "--sudo", "wheel", "--ssh-key", "github:octocat", "--ssh-port", "2222", "--non-interactive", "--force"], "wish"),
+            (["wish", "--host", "newhost", "--binhost", "ustc", "--non-interactive"], "wish"),
             (["bloom"], "bloom"),
             (["bloom", "kernel", "--dry-run", "--diff"], "bloom"),
+            (["bloom", "realm", "--dry-run"], "bloom"),
+            (["bloom", "veil", "--dry-run"], "bloom"),
             (["weave", "world", "--sync", "--yes"], "weave"),
             (["prune", "--dry-run"], "prune"),
             (["card", "--json"], "card"),
@@ -169,6 +228,24 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             ns = cli.parse_cli_args(parser, argv)
             self.assertEqual(ns.command, expected_cmd)
             self.assertTrue(callable(cli.resolve_handler(ns.handler)))
+
+        # Verify exact attribute contracts for Phase 4 CLI handlers
+        ns_aw = cli.parse_cli_args(parser, ["awaken", "--bloom-only", "--world", "--sync", "--note", "v1", "-y", "--json"])
+        self.assertEqual((ns_aw.bloom_only, ns_aw.world, ns_aw.sync, ns_aw.note, ns_aw.yes, ns_aw.json), (True, True, True, "v1", True, True))
+        ns_rg = cli.parse_cli_args(parser, ["rings", "--json", "diff", "1", "2"])
+        self.assertEqual((ns_rg.rings_action, ns_rg.a, ns_rg.b, ns_rg.json), ("diff", 1, 2, True))
+        ns_rw = cli.parse_cli_args(parser, ["rewind", "3", "--dry-run", "-y", "--json"])
+        self.assertEqual((ns_rw.target_id, ns_rw.dry_run, ns_rw.yes, ns_rw.json), (3, True, True, True))
+        ns_vl = cli.parse_cli_args(parser, ["veil", "seal", "tok", "/tmp/in", "--recipient", "age1abc"])
+        self.assertEqual((ns_vl.veil_action, ns_vl.name, ns_vl.src_file, ns_vl.recipient), ("seal", "tok", "/tmp/in", "age1abc"))
+        ns_am = cli.parse_cli_args(parser, ["amber", "--file", "/tmp/x.lock", "check", "--strict", "--json"])
+        self.assertEqual((ns_am.amber_action, ns_am.file, ns_am.strict, ns_am.json), ("check", "/tmp/x.lock", True, True))
+        ns_bq = cli.parse_cli_args(parser, ["bouquet", "--export", "/tmp/out.tar.gz", "--no-lock", "--json"])
+        self.assertEqual((ns_bq.export, ns_bq.no_lock, ns_bq.json), ("/tmp/out.tar.gz", True, True))
+        ns_ws = cli.parse_cli_args(parser, ["wish", "box1", "--preset", "server", "--mirror", "tuna", "--sudo", "wheel", "--ssh-port", "2222", "--non-interactive"])
+        self.assertEqual((ns_ws.wish_host, ns_ws.preset, ns_ws.binhost, ns_ws.sudo, ns_ws.ssh_port, ns_ws.non_interactive), ("box1", "server", "tuna", "wheel", 2222, True))
+        ns_ws2 = cli.parse_cli_args(parser, ["wish", "--host", "box2", "--non-interactive"])
+        self.assertEqual((ns_ws2.host, ns_ws2.wish_host), ("box2", None))
 
     def test_lint_catches_profile_syntax_and_real_repo_is_spotless(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -228,6 +305,44 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
                 ["fish", "-n", str(config.REPO_ROOT / "hosts" / "common" / "etc" / "fish" / "conf.d" / "60-locezos-shell.fish")],
                 check=True,
             )
+
+    def test_lint_host_realm_and_veil_secrets_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_host_ctx(Path(tmp), "box", split=True)
+            hdir = ctx.garden_root / "hosts" / "box"
+            (hdir / "host.toml").write_text(
+                '[network]\nssh_port = 2222\n\n'
+                '[system]\nhostname = "box"\ntimezone = "Asia/Tokyo"\nlocale = "en_US.UTF-8"\nkeymap = "us"\nkernel = "uki"\n\n'
+                '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nssh_keys = ["github:octocat"]\nsudo = "wheel"\n\n'
+                '[storage]\ntrim = true\nbtrfs_snapshots = "snapper"\n',
+                encoding="utf-8",
+            )
+            (hdir / "veil.pub").write_text("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n", encoding="utf-8")
+            sdir = hdir / "secrets"
+            sdir.mkdir()
+            (sdir / "armored.age").write_bytes(b"-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n")
+            (sdir / "binary.age").write_bytes(b"age-encryption.org/v1\n-> X25519 abc\n--- mac\n192.168.1.99\n")
+            # Valid realm + valid .age ciphertext (even with bytes matching IP text) must be spotless!
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
+
+            # Invalid realm + plaintext leaks in secrets/ + secret key in veil.pub must fail lint!
+            (hdir / "host.toml").write_text(
+                '[system]\nkernel = "invalid"\n[users.root]\nsudo = "nopasswd"\n[storage]\ntrim = "yes"\n',
+                encoding="utf-8",
+            )
+            (sdir / "leak.txt").write_text("LAN=192.168.1.50\n", encoding="utf-8")
+            (sdir / "fake.age").write_text("NOT_AGE 10.0.0.1\n", encoding="utf-8")
+            (hdir / "veil.pub").write_text("AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQTESTKEY\n", encoding="utf-8")
+            issues = mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)
+            joined = "\n".join(f"{sev}:{loc}:{msg}" for sev, loc, msg in issues)
+            self.assertIn("ERROR:hosts/box/host.toml:[system] invalid kernel", joined)
+            self.assertIn("ERROR:hosts/box/host.toml:[users.root]", joined)
+            self.assertIn("ERROR:hosts/box/host.toml:[storage] invalid trim", joined)
+            self.assertIn("ERROR:hosts/box/secrets/leak.txt:secret file must end in '.age'", joined)
+            self.assertIn("ERROR:hosts/box/secrets/fake.age:not valid age ciphertext", joined)
+            self.assertIn("ERROR:hosts/box/veil.pub:1:contains private key material", joined)
+            self.assertIn("WARN:hosts/box/secrets/leak.txt:possible RFC1918 LAN IP", joined)
+            self.assertIn("WARN:hosts/box/secrets/fake.age:possible RFC1918 LAN IP", joined)
 
     def test_architecture_acyclic_imports_and_no_cross_module_privates(self) -> None:
         pkg_dir = config.PACKAGE_ROOT

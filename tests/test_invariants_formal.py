@@ -1,9 +1,11 @@
 """Executable formal-verification & bounded-model-checking suite for LocezOS invariants.
 
-Encodes all 49 formal invariants specified in `docs/INVARIANTS.md`:
+Encodes all 64 formal invariants specified in `docs/INVARIANTS.md`:
   - 16 baseline-proved invariants (`TestProvedInvariants`)
   - 33 regression & counterexample invariants (`TestCounterexampleInvariants`, covering
-    `CE-01`..`CE-23` and Wave-2 regressions `NEW-CE-01`..`NEW-CE-06`).
+    `CE-01`..`CE-23` and Wave-2 regressions `NEW-CE-01`..`NEW-CE-06`)
+  - 15 Phase-4 ("Garden Awakening") modern OS invariants (`TestModernOSInvariants`,
+    `INV-M1`..`INV-M15`, including open counterexamples `CE-M1`..`CE-M6`).
 
 Completely hermetic: runs in temporary directories with zero mutations to `/etc` or the repo.
 """
@@ -14,22 +16,28 @@ import argparse
 import ast
 from contextlib import redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
 from unittest import mock
+import urllib.error
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from locezos import (
+    amber,
+    chrono,
     cli,
     completions,
     config,
@@ -44,7 +52,10 @@ from locezos import (
     mixins,
     portage,
     plugins,
+    realm,
     system,
+    veil,
+    wish,
 )
 from locezos.context import Context
 
@@ -1109,6 +1120,713 @@ class TestCounterexampleInvariants(unittest.TestCase):
                     self.assertIsNone(doctor._unread_news_count(t / "portage"))
             finally:
                 unread.chmod(0o644)
+
+
+def _make_modern_ctx(base: Path, host: str = "box") -> tuple[Context, Path, Path]:
+    ctx_base = make_host_ctx(base, host, split=True)
+    etc_root = base / "etc"
+    etc_root.mkdir(parents=True, exist_ok=True)
+    rings_dir = base / "rings"
+    manifest = base / "managed-etc.json"
+    ctx = Context(ctx_base.framework_root, ctx_base.garden_root, etc_manifest_path=manifest)
+    return ctx, etc_root, rings_dir
+
+
+def _make_fake_age(base: Path) -> tuple[Path, Path]:
+    fake_age = base / "fake-age"
+    fake_age.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-d" ]; then\n'
+        '  shift; while [ "$1" != "--" ] && [ $# -gt 0 ]; do shift; done; shift\n'
+        '  sed -n \'2p\' "$1"\n'
+        "  exit 0\n"
+        "fi\n"
+        "printf '%s\\n' '-----BEGIN AGE ENCRYPTED FILE-----'\n"
+        "cat\n"
+        "printf '\\n%s\\n' '-----END AGE ENCRYPTED FILE-----'\n",
+        encoding="utf-8",
+    )
+    fake_age.chmod(0o755)
+    key_path = base / "veil.key"
+    key_path.write_text("AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n", encoding="utf-8")
+    key_path.chmod(0o600)
+    return fake_age, key_path
+
+
+def _init_git_repo(repo_dir: Path) -> tuple[str, str]:
+    git = ["git", "-C", str(repo_dir), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo_dir / "track.txt").write_text("commit-1\n", encoding="utf-8")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "c1"], check=True)
+    rev1 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    (repo_dir / "track.txt").write_text("commit-2\n", encoding="utf-8")
+    subprocess.run([*git, "add", "track.txt"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "c2"], check=True)
+    rev2 = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    return rev1, rev2
+
+
+class TestModernOSInvariants(unittest.TestCase):
+    """15 Phase-4 formal invariants (`INV-M1`..`INV-M15`) covering chrono, realm, veil, amber/bouquet, wish & bootstrap."""
+
+    def test_inv_m1_chrono_ring_immutability_and_monotonic_allocation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, etc_root, rings_dir = _make_modern_ctx(base)
+            etc_src = ctx.garden_root / "hosts/box/etc"
+            etc_src.mkdir(parents=True, exist_ok=True)
+            for name, content, mode in (("motd", "V1\n", 0o644), ("wg0.conf", "SECRET_CFG\n", 0o600)):
+                (etc_src / name).write_text(content, encoding="utf-8")
+                (etc_src / name).chmod(mode)
+                (etc_root / name).write_text(content, encoding="utf-8")
+                (etc_root / name).chmod(mode)
+
+            spec = system.resolve_host(ctx, "box")
+            r1 = chrono.record_ring(ctx, spec, rings_dir=rings_dir, etc_root=etc_root, note="first", sudo=False)
+            self.assertEqual(r1["id"], 1)
+            r1_path = rings_dir / "ring-0001.json"
+            r1_bytes = r1_path.read_bytes()
+            wg_sha = r1["etc_snapshot"]["wg0.conf"]["sha256"]
+            self.assertEqual(stat.S_IMODE((rings_dir / "blobs" / wg_sha).stat().st_mode), 0o600)
+
+            (etc_src / "motd").write_text("V2\n", encoding="utf-8")
+            (etc_root / "motd").write_text("V2\n", encoding="utf-8")
+            r2 = chrono.record_ring(ctx, spec, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+            self.assertEqual(r2["id"], 2)
+            self.assertEqual(r1_path.read_bytes(), r1_bytes, "Ring #1 must remain immutable after recording Ring #2")
+
+            # Rewind to Ring #1 then record again -> monotonic ID 3, Ring #1 & #2 untouched
+            r2_bytes = (rings_dir / "ring-0002.json").read_bytes()
+            chrono.rewind_to_ring(ctx, 1, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+            self.assertEqual(chrono.current_ring_id(rings_dir), 1)
+            r3 = chrono.record_ring(ctx, spec, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+            self.assertEqual(r3["id"], 3)
+            self.assertEqual(r1_path.read_bytes(), r1_bytes)
+            self.assertEqual((rings_dir / "ring-0002.json").read_bytes(), r2_bytes)
+
+            # awaken --dry-run must perform zero mutations
+            snap_rings = _snapshot_tree(rings_dir)
+            snap_etc = _snapshot_tree(etc_root)
+            ns = argparse.Namespace(host="box", dry_run=True, bloom_only=True, world=False, sync=False, yes=False, json=False, note=None, rings_dir=str(rings_dir), etc_root=str(etc_root))
+            _quiet(chrono.cmd_awaken, ctx, ns)
+            self.assertEqual(_snapshot_tree(rings_dir), snap_rings)
+            self.assertEqual(_snapshot_tree(etc_root), snap_etc)
+
+    def test_inv_m2_chrono_rewind_containment_sha256_and_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, etc_root, rings_dir = _make_modern_ctx(base)
+            etc_src = ctx.garden_root / "hosts/box/etc"
+            etc_src.mkdir(parents=True, exist_ok=True)
+            for name, text, mode in (("a.conf", "V1\n", 0o644), ("sec.conf", "S1\n", 0o600)):
+                (etc_src / name).write_text(text, encoding="utf-8")
+                (etc_src / name).chmod(mode)
+                (etc_root / name).write_text(text, encoding="utf-8")
+                (etc_root / name).chmod(mode)
+            r1 = chrono.record_ring(ctx, system.resolve_host(ctx, "box"), rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+
+            # Ring #2 modifies a.conf and adds b.conf (untouched) & c.conf (later hand-edited)
+            (etc_src / "a.conf").write_text("V2\n", encoding="utf-8")
+            (etc_root / "a.conf").write_text("V2\n", encoding="utf-8")
+            for name, text in (("b.conf", "B2\n"), ("c.conf", "C2\n")):
+                (etc_src / name).write_text(text, encoding="utf-8")
+                (etc_root / name).write_text(text, encoding="utf-8")
+                (etc_root / name).chmod(0o644)
+            chrono.record_ring(ctx, system.resolve_host(ctx, "box"), rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+
+            # Unmanaged file, hand-edited c.conf, and in-root symlink at a.conf -> unmanaged.conf
+            (etc_root / "unmanaged.conf").write_text("UNMANAGED\n", encoding="utf-8")
+            (etc_root / "c.conf").write_text("C2_HAND_EDITED\n", encoding="utf-8")
+            (etc_root / "a.conf").unlink()
+            (etc_root / "a.conf").symlink_to(etc_root / "unmanaged.conf")
+
+            # Adversarial rewind failures MUST leave etc_root and current untouched
+            outside = base / "outside"
+            outside.mkdir()
+            (etc_root / "esc_dir").symlink_to(outside)
+            valid_sha = r1["etc_snapshot"]["a.conf"]["sha256"]
+            bad_snaps = [
+                {"../escape.conf": {"sha256": valid_sha, "mode": 0o644}},
+                {"/etc/passwd": {"sha256": valid_sha, "mode": 0o644}},
+                {"esc_dir/pwn.conf": {"sha256": valid_sha, "mode": 0o644}},
+                {"a.conf": {"sha256": "0" * 64, "mode": 0o644}},  # missing blob
+                {"a.conf": {"sha256": valid_sha, "mode": True}},  # bool mode
+                {"a.conf": {"sha256": "../evil", "mode": 0o644}},  # bad sha format
+            ]
+            before_etc = _snapshot_tree(etc_root)
+            for idx, bsnap in enumerate(bad_snaps, 10):
+                (rings_dir / f"ring-{idx:04d}.json").write_text(json.dumps({"id": idx, "etc_snapshot": bsnap}), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"bad snapshot {bsnap!r} must be rejected"):
+                    chrono.rewind_to_ring(ctx, idx, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+                self.assertEqual(_snapshot_tree(etc_root), before_etc)
+                self.assertEqual(chrono.current_ring_id(rings_dir), 2)
+                (rings_dir / f"ring-{idx:04d}.json").unlink()
+
+            # Tampered blob (1 byte flipped) -> rejected with zero partial writes
+            blob_p = rings_dir / "blobs" / valid_sha
+            orig_blob = blob_p.read_bytes()
+            blob_p.write_bytes(b"TAMPERED\n")
+            try:
+                with self.assertRaises(ValueError):
+                    chrono.rewind_to_ring(ctx, 1, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+                self.assertEqual(chrono.current_ring_id(rings_dir), 2)
+                self.assertEqual((etc_root / "unmanaged.conf").read_text(encoding="utf-8"), "UNMANAGED\n")
+            finally:
+                blob_p.write_bytes(orig_blob)
+
+            # Existing directory conflict -> rejected before any write
+            (etc_root / "dir_conflict").mkdir()
+            (rings_dir / "ring-0099.json").write_text(
+                json.dumps({"id": 99, "etc_snapshot": {"dir_conflict": {"sha256": valid_sha, "mode": 0o644}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                chrono.rewind_to_ring(ctx, 99, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+            (rings_dir / "ring-0099.json").unlink()
+
+            # Valid rewind to Ring #1
+            res = chrono.rewind_to_ring(ctx, 1, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+            self.assertFalse((etc_root / "a.conf").is_symlink())
+            self.assertEqual((etc_root / "a.conf").read_text(encoding="utf-8"), "V1\n")
+            self.assertEqual((etc_root / "unmanaged.conf").read_text(encoding="utf-8"), "UNMANAGED\n")
+            self.assertEqual(stat.S_IMODE((etc_root / "sec.conf").stat().st_mode), 0o600)
+            self.assertFalse((etc_root / "b.conf").exists())
+            self.assertEqual((etc_root / "c.conf").read_text(encoding="utf-8"), "C2_HAND_EDITED\n")
+            self.assertIn("c.conf", res["kept_modified"])
+            self.assertEqual(chrono.current_ring_id(rings_dir), 1)
+
+            # Idempotent second rewind
+            res2 = chrono.rewind_to_ring(ctx, 1, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+            self.assertEqual(res2["restored"], [])
+            self.assertEqual(res2["removed"], [])
+
+    def test_inv_m3_chrono_prune_safety_and_corrupt_ring_diff_totality(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, etc_root, rings_dir = _make_modern_ctx(base)
+            etc_src = ctx.garden_root / "hosts/box/etc"
+            etc_src.mkdir(parents=True, exist_ok=True)
+            for ver in ("V1\n", "V2\n", "V1\n"):
+                (etc_src / "a.conf").write_text(ver, encoding="utf-8")
+                (etc_root / "a.conf").write_text(ver, encoding="utf-8")
+                (etc_root / "a.conf").chmod(0o644)
+                chrono.record_ring(ctx, system.resolve_host(ctx, "box"), rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+
+            for bad_keep in (0, -1, True, False):
+                with self.assertRaises(ValueError):
+                    chrono.prune_rings(rings_dir, keep=bad_keep, sudo=False)
+
+            # Rewind to Ring #1 and prune with keep=1: MUST preserve active Ring #1 and its live blob
+            chrono.rewind_to_ring(ctx, 1, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
+            res = chrono.prune_rings(rings_dir, keep=1, sudo=False)
+            self.assertEqual(res["kept_rings"], [1])
+            self.assertEqual(res["removed_rings"], [2, 3])
+            r1 = chrono.load_ring(1, rings_dir=rings_dir)
+            live_sha = r1["etc_snapshot"]["a.conf"]["sha256"]
+            self.assertTrue((rings_dir / "blobs" / live_sha).is_file())
+            self.assertEqual(chrono._sha256_bytes((rings_dir / "blobs" / live_sha).read_bytes()), live_sha)
+            self.assertNotIn(live_sha, res["removed_blobs"])
+
+            # CE-M5: corrupted ring JSON with non-dict etc_snapshot/services must raise ValueError (not TypeError/AttributeError)
+            (rings_dir / "ring-0009.json").write_text('{"id": 9, "etc_snapshot": 123, "services": "bad"}\n', encoding="utf-8")
+            with self.assertRaises(ValueError, msg="CE-M5: diff_rings must reject non-dict etc_snapshot/services with ValueError"):
+                chrono.diff_rings(9, 1, rings_dir=rings_dir)
+
+    def test_inv_m4_realm_strict_schema_root_ban_and_injection_rejection(self) -> None:
+        bad_configs = [
+            {"users": {"root": {"sudo": "nopasswd"}}},
+            {"system": {"unknown_key": "x"}},
+            {"system": {"hostname": "-bad"}},
+            {"system": {"hostname": "box\n"}},
+            {"system": {"timezone": "../etc/passwd"}},
+            {"system": {"timezone": "UTC\n"}},
+            {"system": {"timezone": "/UTC"}},
+            {"system": {"locale": "en_US;id"}},
+            {"system": {"keymap": "us\n"}},
+            {"system": {"kernel": "evil"}},
+            {"users": {"-alice": {"shell": "/bin/sh"}}},
+            {"users": {"alice;id": {"shell": "/bin/sh"}}},
+            {"users": {"alice": {"groups": ["wheel,root"]}}},
+            {"users": {"alice": {"shell": "bin/sh"}}},
+            {"users": {"alice": {"shell": "/usr/bin/../etc/passwd"}}},
+            {"users": {"alice": {"shell": "/usr/bin/fish/"}}},
+            {"users": {"alice": {"shell": "/bin/sh;id"}}},
+            {"users": {"alice": {"shell": "/bin/sh\n"}}},
+            {"users": {"alice": {"sudo": "root"}}},
+            {"users": {"alice": {"ssh_keys": ['command="id" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA']}}},
+            {"users": {"alice": {"ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\nssh-ed25519 BBBB"]}}},
+            {"users": {"alice": {"ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA user\x00evil"]}}},
+            {"users": {"alice": {"ssh_keys": ["github:../evil"]}}},
+            {"users": {"alice": {"ssh_keys": ["github:-bad"]}}},
+            {"storage": {"trim": "yes"}},
+            {"storage": {"btrfs_snapshots": "zfs"}},
+        ]
+        for cfg in bad_configs:
+            issues = realm.lint_host_realm(cfg)
+            self.assertTrue(any(sev == "ERROR" for sev, _ in issues), f"Expected ERROR for {cfg!r}, got {issues}")
+            with self.assertRaises(ValueError):
+                realm.render_realm_etc(cfg)
+
+        # Malicious fetch_github output must be rejected
+        for bad_resp in ('command="pwn" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n', "<html>404</html>\n", "ssh-ed25519 AAAA u\x00x\n"):
+            with self.assertRaises(ValueError):
+                realm.resolve_ssh_keys(["github:alice"], fetch_github=lambda _h, r=bad_resp: r)
+
+    def test_inv_m5_realm_sudoers_visudo_authkeys_and_error_totality(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, etc_root, _ = _make_modern_ctx(base)
+            ht = ctx.garden_root / "hosts/box/host.toml"
+            ht.write_text(
+                '[system]\nhostname = "box"\ntimezone = "UTC"\n\n'
+                '[users.alice]\nsudo = "wheel"\n\n'
+                '[users.bob]\nsudo = "nopasswd"\n\n'
+                '[users.carol]\nsudo = "none"\n',
+                encoding="utf-8",
+            )
+            rendered = realm.render_realm_etc(tomllib.loads(ht.read_text(encoding="utf-8")))
+            self.assertEqual(rendered["sudoers.d/90-locezos-alice"][1], 0o440)
+            self.assertEqual(rendered["sudoers.d/90-locezos-bob"][1], 0o440)
+            self.assertNotIn("sudoers.d/90-locezos-carol", rendered)
+
+            # visudo missing -> RuntimeError, install never called
+            calls: list[list[str]] = []
+            with (
+                mock.patch.object(shutil, "which", return_value=None),
+                mock.patch.object(Path, "is_file", return_value=False),
+                mock.patch.object(system, "run", side_effect=lambda cmd, **kw: calls.append(list(cmd))),
+            ):
+                with self.assertRaises(RuntimeError):
+                    realm._install_file(etc_root / "sudoers.d/90-locezos-alice", b"alice ALL=(ALL:ALL) ALL\n", 0o440, validate_sudoers=True)
+            self.assertEqual(calls, [])
+
+            # visudo -cf fails -> ValueError, install never called
+            def _fail_visudo(cmd, **kw):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="syntax error")
+
+            with mock.patch.object(shutil, "which", return_value="/usr/sbin/visudo"), mock.patch.object(system, "run", side_effect=_fail_visudo):
+                with self.assertRaises(ValueError):
+                    realm._install_file(etc_root / "sudoers.d/90-locezos-alice", b"BAD\n", 0o440, validate_sudoers=True)
+            self.assertFalse(any(c[0] == "install" for c in calls))
+
+            # authorized_keys marker preservation & idempotence
+            k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIManualTop top@box"
+            k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIManualBot bot@box"
+            km = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIManagedNew new@box"
+            existing = f"{k1}\n{realm.AUTH_KEYS_BEGIN}\nssh-ed25519 AAAAOLD old@box\n{realm.AUTH_KEYS_END}\n{k2}\n"
+            merged = realm.merge_authorized_keys(existing, [km])
+            self.assertIn(k1, merged)
+            self.assertIn(k2, merged)
+            self.assertIn(km, merged)
+            self.assertNotIn("AAAAOLD", merged)
+            self.assertEqual(realm.merge_authorized_keys(merged, [km]), merged)
+            cleared = realm.merge_authorized_keys(merged, [])
+            self.assertIn(k1, cleared)
+            self.assertIn(k2, cleared)
+            self.assertNotIn(realm.AUTH_KEYS_BEGIN, cleared)
+
+            # CE-M4a: offline github:<handle> URLError must be wrapped as RuntimeError (caught cleanly by cli.py), never raw URLError
+            with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+                with self.assertRaises(RuntimeError, msg="CE-M4a: offline github: fetch must raise RuntimeError, not raw URLError"):
+                    realm.resolve_ssh_keys(["github:alice"])
+
+            # CE-M4b: plan_realm must not emit UPDATE onto an existing directory target
+            (etc_root / "hostname").mkdir(parents=True)
+            spec = system.resolve_host(ctx, "box")
+            try:
+                acts = realm.plan_realm(ctx, spec, etc_root=etc_root, passwd_entries={"alice": {"home": str(base / "h/a"), "shell": "/bin/sh", "groups": ()}, "bob": {"home": str(base / "h/b"), "shell": "/bin/sh", "groups": ()}, "carol": {"home": str(base / "h/c"), "shell": "/bin/sh", "groups": ()}})
+            except ValueError:
+                acts = []
+            self.assertFalse(
+                any(a["kind"] == "etc" and a.get("action") in ("NEW", "UPDATE") and Path(str(a["dst"])).is_dir() for a in acts),
+                "CE-M4b: plan_realm must not emit NEW/UPDATE onto an existing directory target",
+            )
+
+    def test_inv_m6_realm_storage_services_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, _, _ = _make_modern_ctx(Path(tmp))
+            (ctx.framework_root / "profiles/mixins/base/services").write_text("fstrim.timer\n", encoding="utf-8")
+            ht = ctx.garden_root / "hosts/box/host.toml"
+            ht.write_text('[storage]\ntrim = false\nbtrfs_snapshots = "snapper"\n', encoding="utf-8")
+            spec = system.resolve_host(ctx, "box")
+            entries = dict(layers._service_entries(spec, is_user=False))
+            self.assertTrue(entries["fstrim.timer"], "[storage].trim=false must override base mixin fstrim.timer")
+            self.assertFalse(entries["snapper-timeline.timer"])
+            self.assertFalse(entries["snapper-cleanup.timer"])
+
+            # Host services file still overrides [storage]
+            (ctx.garden_root / "hosts/box/services").write_text("fstrim.timer\n", encoding="utf-8")
+            entries2 = dict(layers._service_entries(system.resolve_host(ctx, "box"), is_user=False))
+            self.assertFalse(entries2["fstrim.timer"], "hosts/<host>/services must take precedence over [storage]")
+
+            # Invalid host.toml must not crash service resolution
+            ht.write_text('[storage]\ntrim = "invalid"\n', encoding="utf-8")
+            self.assertIsInstance(layers._service_entries(system.resolve_host(ctx, "box"), is_user=False), list)
+
+    def test_inv_m7_veil_name_containment_lint_and_inrepo_key_ban(self) -> None:
+        for bad in ("", ".", "..", "a..b", "../evil", "a/b", "-flag", ".hidden", "tok\n", "tok\x00", "a" * 201):
+            self.assertFalse(veil.is_valid_secret_name(bad), f"expected invalid secret name: {bad!r}")
+            with self.assertRaises(ValueError):
+                veil.validate_secret_name(bad)
+        for good in ("wg0.key", "db-pass_1", "a"):
+            self.assertTrue(veil.is_valid_secret_name(good))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _, _ = _make_modern_ctx(base)
+            hdir = ctx.garden_root / "hosts/box"
+            sdir = hdir / "secrets"
+            sdir.mkdir()
+            (hdir / "veil.pub").write_text("AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n", encoding="utf-8")
+            (sdir / "plain.txt").write_text("SECRET=1\n", encoding="utf-8")
+            (sdir / "fake.age").write_text("NOT_AGE_PLAINTEXT\n", encoding="utf-8")
+            (sdir / "empty_armor.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\n   \n-----END AGE ENCRYPTED FILE-----\n", encoding="utf-8")
+            (sdir / "trailing.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\nLEAK\n", encoding="utf-8")
+            (sdir / "sub").mkdir()
+            (sdir / "link.age").symlink_to(base)
+            issues = veil.lint_secrets_dir(hdir)
+            joined = "\n".join(msg for _, msg in issues)
+            for needle in ("veil.pub:1", "plain.txt", "fake.age", "empty_armor.age", "trailing.age", "sub", "link.age"):
+                self.assertIn(needle, joined)
+
+            # Valid veil.pub + valid armored & binary ciphertexts -> spotless
+            shutil.rmtree(sdir)
+            sdir.mkdir()
+            (hdir / "veil.pub").write_text("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n", encoding="utf-8")
+            (sdir / "armored.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n", encoding="utf-8")
+            (sdir / "binary.age").write_bytes(b"age-encryption.org/v1\n-> X25519 abc\n")
+            self.assertEqual(veil.lint_secrets_dir(hdir), [])
+
+            # init_veil refuses in-repo identity keys & SSH private keys
+            spec = system.resolve_host(ctx, "box")
+            for bad_kp in (ctx.garden_root / "veil.key", ctx.framework_root / "veil.key"):
+                with self.assertRaises(ValueError):
+                    veil.init_veil(ctx, spec, key_path=bad_kp, force=True)
+            priv_ssh = base / "id_ed25519"
+            priv_ssh.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                veil.init_veil(ctx, spec, ssh_pub=priv_ssh, force=True)
+
+    def test_inv_m8_veil_reveal_permissions_containment_and_orphans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _, _ = _make_modern_ctx(base)
+            fake_age, key_path = _make_fake_age(base)
+            spec = system.resolve_host(ctx, "box")
+            (spec.host_dir / "veil.pub").write_text("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n", encoding="utf-8")
+            veil.seal_secret(ctx, spec, "alpha", plaintext=b"SECRET_A", age_bin=str(fake_age))
+            veil.seal_secret(ctx, spec, "beta", plaintext=b"SECRET_B", age_bin=str(fake_age))
+
+            out_dir = base / "run_secrets"
+            out_dir.mkdir(mode=0o755)
+            ext_victim = base / "victim.txt"
+            ext_victim.write_text("KEEP_ME\n", encoding="utf-8")
+            (out_dir / "stale_file").write_text("OLD\n", encoding="utf-8")
+            (out_dir / "stale_link").symlink_to(ext_victim)
+
+            c1 = veil.reveal_secrets(ctx, spec, out_dir=out_dir, age_bin=str(fake_age), key_path=key_path)
+            self.assertTrue(c1)
+            self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((out_dir / "alpha").stat().st_mode), 0o400)
+            self.assertEqual((out_dir / "alpha").read_text(encoding="utf-8").strip(), "SECRET_A")
+            self.assertFalse((out_dir / "stale_file").exists())
+            self.assertFalse((out_dir / "stale_link").is_symlink())
+            self.assertEqual(ext_victim.read_text(encoding="utf-8"), "KEEP_ME\n")
+
+            # Idempotent second run & only_name preserves sibling secrets
+            self.assertFalse(veil.reveal_secrets(ctx, spec, out_dir=out_dir, age_bin=str(fake_age), key_path=key_path))
+            self.assertFalse(veil.reveal_secrets(ctx, spec, out_dir=out_dir, age_bin=str(fake_age), key_path=key_path, only_name="alpha"))
+            self.assertTrue((out_dir / "beta").is_file())
+
+            # Symlinked out_dir or symlinked secret target rejected with ValueError
+            sym_out = base / "sym_out"
+            sym_out.symlink_to(out_dir)
+            with self.assertRaises(ValueError):
+                veil.reveal_secrets(ctx, spec, out_dir=sym_out, age_bin=str(fake_age), key_path=key_path)
+            (out_dir / "alpha").unlink()
+            (out_dir / "alpha").symlink_to(ext_victim)
+            with self.assertRaises(ValueError):
+                veil.reveal_secrets(ctx, spec, out_dir=out_dir, age_bin=str(fake_age), key_path=key_path)
+
+            # CE-M6: regular-file out_dir or directory target out_dir/<name> must raise ValueError (never raw OSError)
+            not_a_dir = base / "out_is_file"
+            not_a_dir.write_text("hi", encoding="utf-8")
+            with self.assertRaises(ValueError, msg="CE-M6: regular-file out_dir must raise ValueError"):
+                veil.reveal_secrets(ctx, spec, out_dir=not_a_dir, age_bin=str(fake_age), key_path=key_path)
+            dir_conflict = base / "dir_conflict"
+            (dir_conflict / "alpha").mkdir(parents=True)
+            with self.assertRaises(ValueError, msg="CE-M6: directory target out_dir/<name> must raise ValueError"):
+                veil.reveal_secrets(ctx, spec, out_dir=dir_conflict, age_bin=str(fake_age), key_path=key_path)
+
+    def test_inv_m9_amber_lock_determinism_roundtrip_and_tamper_totality(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _, _ = _make_modern_ctx(base, host="web.01")
+            repos_root = base / "repos"
+            (repos_root / "gentoo/metadata").mkdir(parents=True)
+            (repos_root / "gentoo/metadata/timestamp.chk").write_text("Wed, 01 Jan 2026 00:00:00 +0000\n", encoding="utf-8")
+
+            l1 = amber.build_amber_lock(ctx, portage_repos_root=repos_root)
+            l2 = amber.build_amber_lock(ctx, portage_repos_root=repos_root)
+            self.assertEqual(l1, l2)
+            txt = amber.serialize_amber_lock(l1)
+            self.assertEqual(tomllib.loads(txt), l1)
+
+            lp = amber.default_lock_path(ctx)
+            lp.write_text(txt, encoding="utf-8")
+            self.assertEqual(amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root), [])
+
+            # Single-byte mutation detected
+            (ctx.garden_root / "hosts/web.01/services").write_text("sshd.service\n", encoding="utf-8")
+            drifts = amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root)
+            self.assertTrue(any(d["scope"] == "hosts" and d["key"] == "web.01.digest" for d in drifts))
+
+            # CE-M3a: boolean schema_version = true must NOT bypass schema_version == 1
+            bool_lp = base / "bool.lock"
+            bool_lp.write_text("schema_version = true\n", encoding="utf-8")
+            with self.assertRaises(ValueError, msg="CE-M3a: schema_version = true must be rejected"):
+                amber.check_amber_lock(ctx, bool_lp, portage_repos_root=repos_root)
+
+            # CE-M3b: malformed non-table top-level fields must raise ValueError (not AttributeError/TypeError)
+            bad_lp = base / "bad.lock"
+            bad_lp.write_text('schema_version = 1\nlocezos = "bad"\nhosts = 123\n', encoding="utf-8")
+            with self.assertRaises(ValueError, msg="CE-M3b: check_amber_lock must raise ValueError on non-table fields"):
+                amber.check_amber_lock(ctx, bad_lp, portage_repos_root=repos_root)
+            with self.assertRaises(ValueError, msg="CE-M3b: sync_amber_lock must raise ValueError on non-table fields"):
+                amber.sync_amber_lock(ctx, bad_lp, dry_run=True)
+
+    def test_inv_m10_amber_sync_dirty_tree_and_git_injection_safety(self) -> None:
+        if not shutil.which("git"):
+            self.skipTest("git unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _, _ = _make_modern_ctx(base)
+            fw_r1, fw_r2 = _init_git_repo(ctx.framework_root)
+            gd_r1, gd_r2 = _init_git_repo(ctx.garden_root)
+            lp = base / "locezos.lock"
+
+            # Non-hex / git option injection revs rejected with ValueError
+            for bad_rev in ("--orphan", "-flag", "HEAD;id", "abc123", f"{fw_r1}\n--orphan"):
+                lp.write_text(f'schema_version = 1\n[locezos]\nrev = "{bad_rev.replace(chr(10), "\\n")}"\n', encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"bad_rev {bad_rev!r} must be rejected"):
+                    amber.sync_amber_lock(ctx, lp, dry_run=True)
+
+            # Atomic preflight: dirty garden prevents locezos checkout too
+            lp.write_text(f'schema_version = 1\n[locezos]\nrev = "{fw_r1}"\n[garden]\nrev = "{gd_r1}"\n', encoding="utf-8")
+            (ctx.garden_root / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                amber.sync_amber_lock(ctx, lp, dry_run=False, force=False)
+            self.assertEqual((system.git_out(ctx.framework_root, "rev-parse", "HEAD") or "").strip(), fw_r2)
+            self.assertEqual((system.git_out(ctx.garden_root, "rev-parse", "HEAD") or "").strip(), gd_r2)
+
+            # Clean tree: dry_run makes zero changes, apply checks out locked commits, second run is up_to_date
+            (ctx.garden_root / "dirty.txt").unlink()
+            dry = amber.sync_amber_lock(ctx, lp, dry_run=True)
+            self.assertTrue(all(r["action"] == "would_checkout" for r in dry))
+            self.assertEqual((system.git_out(ctx.framework_root, "rev-parse", "HEAD") or "").strip(), fw_r2)
+            applied = amber.sync_amber_lock(ctx, lp, dry_run=False)
+            self.assertTrue(all(r["action"] == "checked_out" for r in applied))
+            self.assertEqual((system.git_out(ctx.framework_root, "rev-parse", "HEAD") or "").strip(), fw_r1)
+            self.assertEqual((system.git_out(ctx.garden_root, "rev-parse", "HEAD") or "").strip(), gd_r1)
+            again = amber.sync_amber_lock(ctx, lp, dry_run=False)
+            self.assertTrue(all(r["action"] == "up_to_date" for r in again))
+
+    def test_inv_m11_bouquet_privacy_sanitization_and_zero_partial_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _, _ = _make_modern_ctx(base)
+            hdir = ctx.garden_root / "hosts/box"
+            (hdir / "secrets").mkdir()
+            (hdir / "secrets/tok.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n", encoding="utf-8")
+            (hdir / "etc").mkdir(exist_ok=True)
+            (hdir / "etc/wg0.key").write_text("PRIVATE\n", encoding="utf-8")
+            (hdir / "etc/id_ed25519").write_text("KEY\n", encoding="utf-8")
+            (hdir / "etc/link.conf").symlink_to(base)
+            (hdir / "etc/safe.conf").write_text("OK=1\n", encoding="utf-8")
+            (hdir / "host.toml").write_text(
+                '[system]\nhostname = "box"\n\n'
+                '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n'
+                'ssh_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRawKey raw@box", "github:alice"]\n\n'
+                '[private]\nsecret = "strip_me"\n',
+                encoding="utf-8",
+            )
+            spec = system.resolve_host(ctx, "box")
+
+            # Clean export (dir + tar.gz) strips secrets, *.key, id_*, symlinks, raw SSH pubkeys & unknown tables
+            out_dir, out_tar = base / "bq_dir", base / "bq.tar.gz"
+            amber.export_bouquet(ctx, spec, out_dir, include_lock=False)
+            amber.export_bouquet(ctx, spec, out_tar, include_lock=False)
+            self.assertFalse((out_dir / "hosts/box/secrets").exists())
+            self.assertFalse((out_dir / "hosts/box/etc/wg0.key").exists())
+            self.assertFalse((out_dir / "hosts/box/etc/id_ed25519").exists())
+            self.assertFalse((out_dir / "hosts/box/etc/link.conf").exists())
+            sanitized = tomllib.loads((out_dir / "hosts/box/host.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("private", sanitized)
+            self.assertEqual(sanitized["users"]["alice"]["ssh_keys"], ["github:alice"])
+            with tarfile.open(out_tar, "r:gz") as tf:
+                names = tf.getnames()
+            self.assertFalse(any("secrets" in n or "wg0.key" in n or "id_ed25519" in n for n in names))
+
+            # Privacy guard blocks PEM key, token, RFC1918 IP, UUID AND AGE-SECRET-KEY-* with zero partial output
+            leaks = [
+                ("ip", "hosts/box/etc/safe.conf", "server = 192.168.1.42\n"),
+                ("pem", "hosts/box/etc/safe.conf", "-----BEGIN RSA PRIVATE KEY-----\nabc\n"),
+                ("token", "hosts/box/etc/safe.conf", "token = ghp_1234567890abcdefghij1234567890\n"),
+                ("uuid", "hosts/box/etc/safe.conf", "disk = 12345678-1234-1234-1234-123456789abc\n"),
+                ("age_etc", "hosts/box/etc/safe.conf", "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n"),
+                ("age_pub", "hosts/box/veil.pub", "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n"),
+            ]
+            for tag, rel, payload in leaks:
+                target_f = ctx.garden_root / rel
+                target_f.write_text(payload, encoding="utf-8")
+                try:
+                    if tag == "age_etc":
+                        lint_hits = [i for i in mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False) if "safe.conf" in i[1]]
+                        self.assertTrue(lint_hits, "CE-M2: lint_repo privacy guard must flag AGE-SECRET-KEY-* in hosts/*/etc/*")
+                    for dest in (base / f"leak_{tag}_dir", base / f"leak_{tag}.tar.gz"):
+                        with self.assertRaises(ValueError, msg=f"CE-M2/privacy: export_bouquet must block {tag}"):
+                            amber.export_bouquet(ctx, spec, dest, include_lock=False)
+                        self.assertFalse(dest.exists(), f"Zero partial output violated for {dest}")
+                finally:
+                    if rel.endswith("safe.conf"):
+                        target_f.write_text("OK=1\n", encoding="utf-8")
+                    else:
+                        target_f.unlink(missing_ok=True)
+
+    def test_inv_m12_wish_toml_escaping_and_realm_lint_compliance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, _, _ = _make_modern_ctx(Path(tmp))
+            d = wish.WishDraft.create(ctx, host_name="starlight", preset="workstation", arch="amd64", portable=True, probe=False, detect_env=False)
+            self.assertTrue(d.set_field("username", "luna")[0])
+            self.assertTrue(d.set_field("ssh_port", "2222")[0])
+            self.assertTrue(d.set_field("ssh_pubkey", 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKey "quoted" \\slash')[0])
+            self.assertEqual(d.validate(), [])
+            rendered = wish.render_host_toml(d)
+            parsed = tomllib.loads(rendered)
+            self.assertEqual(parsed["system"]["kernel"], "uki")
+            self.assertEqual(parsed["network"]["ssh_port"], 2222)
+            self.assertEqual(realm.lint_host_realm(parsed), [])
+
+            # CE-M1: every shell/ssh_pubkey rejected by realm.lint_host_realm MUST be rejected by WishDraft
+            for bad_shell in ("/usr/bin/../etc/passwd", "/usr/bin/fish/"):
+                d_bad = wish.WishDraft.create(ctx, host_name="starlight", preset="minimal", portable=True, probe=False, detect_env=False)
+                d_bad.set_field("username", "luna")
+                ok, _ = d_bad.set_field("user_shell", bad_shell)
+                self.assertFalse(ok, f"CE-M1: WishDraft.set_field must reject invalid realm shell {bad_shell!r}")
+                d_bad.user_shell = bad_shell
+                self.assertTrue(d_bad.validate(), f"CE-M1: WishDraft.validate must reject invalid realm shell {bad_shell!r}")
+
+            d_nul = wish.WishDraft.create(ctx, host_name="starlight", preset="minimal", portable=True, probe=False, detect_env=False)
+            d_nul.set_field("username", "luna")
+            nul_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA luna\x00evil"
+            self.assertFalse(d_nul.set_field("ssh_pubkey", nul_key)[0], "CE-M1: WishDraft.set_field must reject NUL byte in ssh_pubkey")
+            d_nul.ssh_pubkey = nul_key
+            self.assertTrue(d_nul.validate(), "CE-M1: WishDraft.validate must reject NUL byte in ssh_pubkey")
+
+    def test_inv_m13_wish_cancel_purity_and_existing_host_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, _, _ = _make_modern_ctx(Path(tmp))
+            before_fw, before_gd = _snapshot_tree(ctx.framework_root), _snapshot_tree(ctx.garden_root)
+            d = wish.WishDraft.create(ctx, host_name="newbox", preset="server", portable=True, probe=False, detect_env=False)
+            app = wish.WishWizardApp(None, ctx, d)
+            for key in ("\t", "j", " ", "3", "j", "4", "q"):
+                res = app.step_key(key)
+            self.assertEqual(res, "cancel")
+            self.assertEqual(_snapshot_tree(ctx.framework_root), before_fw)
+            self.assertEqual(_snapshot_tree(ctx.garden_root), before_gd)
+
+            # Non-TTY cmd_wish without --non-interactive performs zero disk writes
+            ns = argparse.Namespace(wish_host="newbox", host="newbox", preset="minimal", arch="amd64", portable=True, binhost="official", with_overlays=False, non_interactive=False, force=False)
+            with mock.patch.object(sys.stdin, "isatty", return_value=False), mock.patch.object(sys.stdout, "isatty", return_value=False):
+                _quiet(wish.cmd_wish, ctx, ns)
+            self.assertEqual(_snapshot_tree(ctx.garden_root), before_gd)
+
+            # Existing host without --force must not overwrite host.toml
+            ht = ctx.garden_root / "hosts/box/host.toml"
+            ht.write_text('[network]\nssh_port = 2222\n', encoding="utf-8")
+            d_ex = wish.WishDraft.create(ctx, host_name="box", preset="minimal", portable=True, probe=False, detect_env=False)
+            with self.assertRaises(SystemExit):
+                _quiet(wish.apply_wish, ctx, d_ex, force=False)
+            self.assertEqual(ht.read_text(encoding="utf-8"), '[network]\nssh_port = 2222\n')
+
+    def test_inv_m14_bootstrap_posix_hygiene_and_injection_rejection(self) -> None:
+        bs = config.SCRIPTS_DIR / "bootstrap.sh"
+        self.assertEqual(subprocess.run(["sh", "-n", str(bs)], capture_output=True).returncode, 0)
+        for bad_args in (
+            ["--host", "../evil", "--dry-run"],
+            ["--host", "common", "--dry-run"],
+            ["--host", "a..b", "--dry-run"],
+            ["--host", "a\nb", "--dry-run"],
+            ["--host", "-flag", "--dry-run"],
+            ["--preset", ";id", "--dry-run"],
+            ["--garden", "-oProxyCommand=id", "--dry-run"],
+            ["--garden", "https://example.com/common.git", "--dry-run"],
+            ["--locezos-url", "-flag", "--dry-run"],
+        ):
+            cp = subprocess.run(["sh", str(bs), *bad_args], capture_output=True, text=True)
+            self.assertNotEqual(cp.returncode, 0, f"bootstrap.sh must reject {bad_args!r}")
+        cp_ok = subprocess.run(
+            ["sh", str(bs), "--dry-run", "--garden", "https://example.com/my-blooms.git", "--host", "starlight", "--preset", "desktop-niri"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
+        self.assertIn("[dry-run]", cp_ok.stdout)
+
+    def test_inv_m15_phase4_closure_28_modules_30_cmds_24_mixins_6_presets(self) -> None:
+        # 1. Exactly 28 Python modules with acyclic DAG and zero encapsulation violations
+        py_mods = sorted(p.stem for p in config.PACKAGE_ROOT.glob("*.py"))
+        self.assertEqual(len(py_mods), 28, f"Expected 28 modules, got {len(py_mods)}: {py_mods}")
+        t_proved = TestProvedInvariants()
+        graph, func_local, priv_from, priv_attr = t_proved._scan_pkg_ast()
+        self.assertEqual(len(graph), 28)
+        self.assertEqual((func_local, priv_from, priv_attr), ([], [], []))
+
+        # 2. Exactly 30 CLI subcommands resolving to callable handlers & dynamic completions for all 7 new commands
+        p = cli.build_parser()
+        sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
+        self.assertEqual(len(sub.choices), 30)
+        for new_cmd in ("awaken", "rings", "rewind", "veil", "amber", "bouquet", "wish"):
+            self.assertIn(new_cmd, sub.choices)
+            self.assertTrue(callable(cli.resolve_handler(sub.choices[new_cmd].get_default("handler"))))
+        bloom_targets = [v for v, _ in completions.compute_completions(["bloom"], "")]
+        self.assertIn("realm", bloom_targets)
+        self.assertIn("veil", bloom_targets)
+
+        # 3. Exactly 24 upstream mixins & 6 presets passing strict lint + tailscale UDP 41641 auto-open
+        real_ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
+        up_mixins = mixins.discover_mixins(real_ctx)
+        self.assertEqual(len(up_mixins), 24)
+        self.assertEqual(sum(m.tier == "core" and not m.overlays for m in up_mixins.values()), 12)
+        self.assertEqual(sum(m.tier == "desktop" and not m.overlays for m in up_mixins.values()), 4)
+        self.assertEqual(sum(m.tier == "extra" and bool(m.overlays) for m in up_mixins.values()), 8)
+        self.assertEqual(mixins.lint_repo(real_ctx, config.REPO_ROOT, is_upstream=True), [])
+
+        presets, _ = config.load_presets(config.REPO_ROOT, config.REPO_ROOT)
+        self.assertEqual(len(presets), 6)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "hosts").mkdir()
+            (t / "profiles/hosts").mkdir(parents=True)
+            (t / "profiles/repo_name").write_text("audit-garden\n", encoding="utf-8")
+            gctx = Context(config.REPO_ROOT, t)
+            for pname in sorted(presets):
+                ns = cli.parse_cli_args(p, ["init", "--host", f"h-{pname}", "--portable", "--arch", "amd64", "--preset", pname, "--with-overlays"])
+                _quiet(init_host.cmd_init, gctx, ns)
+            self.assertEqual(mixins.lint_repo(gctx, t, is_upstream=False), [])
+            # tailscale + hardening auto-opens UDP 41641 in nftables.conf.tmpl
+            (t / "profiles/hosts/h-minimal/parent").write_text(
+                "gentoo:default/linux/amd64/23.0/systemd\nlocezos:mixins/hardening\nlocezos:mixins/tailscale\n",
+                encoding="utf-8",
+            )
+            nft = system.read_etc_content(
+                gctx,
+                system.resolve_host(gctx, "h-minimal"),
+                config.REPO_ROOT / "profiles/mixins/hardening/etc/nftables.conf.tmpl",
+            ).decode("utf-8")
+            self.assertIn("udp dport 41641 accept", nft)
 
 
 if __name__ == "__main__":

@@ -97,8 +97,11 @@ def realm_services(host_cfg: dict) -> list[tuple[str, bool]]:
 
 def _default_fetch_github(handle: str) -> str:
     import urllib.request
-    with urllib.request.urlopen(urllib.request.Request(f"https://github.com/{handle}.keys", headers={"User-Agent": "LocezOS-realm"}), timeout=10) as resp:
-        return resp.read(65536).decode("utf-8", errors="strict")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(f"https://github.com/{handle}.keys", headers={"User-Agent": "LocezOS-realm"}), timeout=10) as resp:
+            return resp.read(65536).decode("utf-8", errors="strict")
+    except OSError as exc:
+        raise RuntimeError(f"failed to fetch GitHub SSH keys for {handle!r}: {exc}") from exc
 
 def resolve_ssh_keys(specs: list[str], *, fetch_github: Callable[[str], str] | None = None) -> list[str]:
     """Expand and strictly validate SSH public keys and github:<handle> references."""
@@ -162,7 +165,9 @@ def plan_realm(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/etc"), p
         if rel_p.is_absolute() or ".." in rel_p.parts or not (etc_root / rel_p.parent).resolve().is_relative_to(er):
             raise ValueError(f"realm /etc path escapes etc_root: {rel!r}")
         dst = etc_root / rel_p
-        if not (dst.is_file() and not dst.is_symlink() and dst.read_bytes() == data and system.current_mode(dst) == mode):
+        if dst.is_dir() and not dst.is_symlink():
+            actions.append({"kind": "etc", "action": "CONFLICT_DIR", "rel": rel, "dst": dst, "content": data, "mode": mode, "validate_sudoers": rel.startswith("sudoers.d/")})
+        elif not (dst.is_file() and not dst.is_symlink() and dst.read_bytes() == data and system.current_mode(dst) == mode):
             actions.append({"kind": "etc", "action": "UPDATE" if (dst.exists() or dst.is_symlink()) else "NEW", "rel": rel, "dst": dst, "content": data, "mode": mode, "validate_sudoers": rel.startswith("sudoers.d/")})
     for uname, ucfg in sorted((host_cfg.get("users") or {}).items()):
         want_groups, want_shell = list(dict.fromkeys(str(g) for g in ucfg.get("groups", ()))), ucfg.get("shell")
@@ -209,19 +214,26 @@ def reconcile_realm(ctx: Context, spec: HostSpec, dry_run: bool = False, *, expl
         return False
     if dry_run:
         for a in actions:
-            ui.warn({"symlink": f"[SYMLINK] {a.get('dst')} -> {a.get('target')}", "etc": f"[{a.get('action')}] {a.get('dst')} ({int(a.get('mode', 0)):o})", "user_add": f"[USERADD] {a.get('user')} (groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'default'})", "user_mod": f"[USERMOD] {a.get('user')} (+groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'keep'})", "ssh_keys": f"[SSH-KEYS] {a.get('dst')} ({int(a.get('file_mode', 0)):o})"}[str(a["kind"])])  # type: ignore[arg-type]
+            (ui.fail if a.get("action") == "CONFLICT_DIR" else ui.warn)({"symlink": f"[SYMLINK] {a.get('dst')} -> {a.get('target')}", "etc": f"[{a.get('action')}] {a.get('dst')} ({int(a.get('mode', 0)):o})", "user_add": f"[USERADD] {a.get('user')} (groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'default'})", "user_mod": f"[USERMOD] {a.get('user')} (+groups={','.join(a.get('groups') or ()) or '-'}, shell={a.get('shell') or 'keep'})", "ssh_keys": f"[SSH-KEYS] {a.get('dst')} ({int(a.get('file_mode', 0)):o})"}[str(a["kind"])])  # type: ignore[arg-type]
         return False
+    applied = 0
     for a in actions:
         k = a["kind"]
         if k == "symlink":
             if (dst := Path(str(a["dst"]))).is_dir() and not dst.is_symlink():
                 raise ValueError(f"refusing to symlink over directory: {dst}")
             system.run(["ln", "-sfn", "--", str(a["target"]), str(dst)], sudo=True)
+            applied += 1
         elif k == "etc":
+            if a.get("action") == "CONFLICT_DIR":
+                ui.fail(f"[CONFLICT] refusing to overwrite existing directory {a['dst']}")
+                continue
             _install_file(a["dst"], a["content"], int(a["mode"]), validate_sudoers=bool(a["validate_sudoers"]))  # type: ignore[arg-type]
+            applied += 1
         elif k in ("user_add", "user_mod"):
             cmd = (["useradd", "-m"] if k == "user_add" else ["usermod"]) + (["-s", str(a["shell"])] if a["shell"] else []) + (["-G" if k == "user_add" else "-aG", ",".join(a["groups"])] if a["groups"] else [])  # type: ignore[arg-type]
             system.run([*cmd, "--", str(a["user"])], sudo=True)
+            applied += 1
         elif k == "ssh_keys":
             uname, ssh_dir = str(a["user"]), a["ssh_dir"]
             if isinstance(ssh_dir, Path) and ssh_dir.is_symlink():
@@ -232,5 +244,7 @@ def reconcile_realm(ctx: Context, spec: HostSpec, dry_run: bool = False, *, expl
                 grp_arg = uname
             system.run(["install", "-d", "-m", f"{int(a['dir_mode']):o}", "-o", uname, "-g", grp_arg, str(ssh_dir)], sudo=True)  # type: ignore[arg-type]
             _install_file(a["dst"], a["content"], int(a["file_mode"]), owner=uname, group=grp_arg)  # type: ignore[arg-type]
-    ui.ok(f"Reconciled {len(actions)} realm action(s)")
-    return True
+            applied += 1
+    if applied:
+        ui.ok(f"Reconciled {applied} realm action(s)")
+    return bool(applied)

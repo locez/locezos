@@ -190,8 +190,11 @@ def reveal_secrets(ctx: Context, spec: HostSpec, *, out_dir: Path = DEFAULT_OUT_
     """Decrypt declared secrets/*.age into out_dir/<name> (0700 dir, 0400 file) and prune orphans."""
     del ctx, explicit
     declared, out_path = _declared_secrets(spec.host_dir, only_name=only_name), Path(out_dir)
-    if out_path.is_symlink():
-        raise ValueError(f"refusing to reveal secrets into symlink directory: {out_path}")
+    if out_path.is_symlink() or (out_path.exists() and not out_path.is_dir()):
+        raise ValueError(f"refusing to reveal secrets into non-directory/symlink path: {out_path}")
+    for name, _ in declared:
+        if (cand := out_path / validate_secret_name(name)).is_dir() and not cand.is_symlink():
+            raise ValueError(f"refusing to overwrite directory target for secret '{name}': {cand}")
     orphans = _list_orphans(out_path, {n for n, _ in declared}) if only_name is None else []
     if not declared and not orphans:
         return False
