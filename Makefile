@@ -48,7 +48,13 @@ _install-skills-auto:
 		echo "Installed AI skills -> $(SKILLSDIR)/{locezos,locezos-garden}"; \
 	else \
 		linked=0; \
-		for pair in "$(HOME)/.gemini:$(HOME)/.gemini/config/skills" "$(HOME)/.agents:$(HOME)/.agents/skills" "$(HOME)/.claude:$(HOME)/.claude/skills" "$(HOME)/.codex:$(HOME)/.codex/skills"; do \
+		for pair in \
+			"$(HOME)/.agents:$(HOME)/.agents/skills" \
+			"$(HOME)/.claude:$(HOME)/.claude/skills" \
+			"$(HOME)/.codex:$(HOME)/.codex/skills" \
+			"$(HOME)/.cursor:$(HOME)/.cursor/skills" \
+			"$(HOME)/.config/opencode:$(HOME)/.config/opencode/skills" \
+			"$(HOME)/.gemini:$(HOME)/.gemini/config/skills"; do \
 			root=$${pair%%:*}; dest=$${pair#*:}; \
 			if [ -d "$$root" ]; then \
 				mkdir -p "$$dest"; \
@@ -59,12 +65,12 @@ _install-skills-auto:
 			fi; \
 		done; \
 		if [ "$$linked" -eq 0 ]; then \
-			echo "No local AI agent dir detected (~/.gemini, ~/.agents, ~/.claude, ~/.codex); run 'make install-skills SKILLSDIR=<dir>' anytime"; \
+			echo "No local AI agent dir detected (~/.agents, ~/.claude, ~/.codex, ~/.cursor, ~/.config/opencode, ~/.gemini); run 'make install-skills' to install into ~/.agents/skills"; \
 		fi; \
 	fi
 
 install-skills:
-	@$(MAKE) --no-print-directory _install-skills-auto SKILLSDIR="$(or $(SKILLSDIR),$(HOME)/.gemini/config/skills)"
+	@$(MAKE) --no-print-directory _install-skills-auto SKILLSDIR="$(or $(SKILLSDIR),$(HOME)/.agents/skills)"
 
 verify:
 	@$(CLI) verify
