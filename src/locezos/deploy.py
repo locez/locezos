@@ -154,7 +154,7 @@ def _print_deploy_plan(
     if local_host_exists:
         ui.ok(f"Using existing local host config: {ctx.rel_display(ctx.garden_root / 'hosts' / host_name)}")
     else:
-        ui.info(f"Will scaffold host on target: {alias} init {host_name} --preset {args.preset} --binhost {args.binhost}")
+        ui.info(f"Will scaffold host on target: {alias} init --host {host_name} --probe --preset {args.preset} --binhost {args.binhost}")
     ui.info(
         f"Will run: {alias} --host {host_name} bloom portage && bloom etc"
         + ("" if args.skip_weave else " && weave --sync (in tmux)")
@@ -239,7 +239,9 @@ def _sync_or_init_host(
 
     ui.heading(f"Scaffolding host '{host_name}' on remote")
     init_cmd = [
-        alias, "init", host_name,
+        alias, "init",
+        "--host", host_name,
+        "--probe",
         "--preset", args.preset,
         "--binhost", args.binhost,
         "--ssh-port", str(args.ssh_port),

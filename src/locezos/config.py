@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
+VERSION = "0.1.0"
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent.parent
 TEMPLATES_DIR = PACKAGE_ROOT / "templates"
 SCRIPTS_DIR = PACKAGE_ROOT / "scripts"
+LAYER_NAMES = ("portage", "etc", "services", "eselect", "kernel")
+VALID_TIERS = ("core", "desktop", "extra", "garden")
+VALID_ARCHES = ("amd64", "arm64")
 
 REPO_DST = Path("/var/db/repos/locezos")
 GARDEN_CONFIG_PATHS = (
@@ -83,6 +89,21 @@ REINSTALL_URLS: dict[str, str] = {
     "ustc": "https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh",
     "tuna": "https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh",
 }
+
+
+def locezos_version(repo_root: Path | None = None) -> str:
+    root = (repo_root or REPO_ROOT).resolve()
+    if (root / ".git").exists() and shutil.which("git"):
+        cp = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        sha = cp.stdout.strip()
+        if cp.returncode == 0 and sha:
+            return f"{VERSION} ({sha})"
+    return VERSION
 
 
 def is_garden_dir(path: Path) -> bool:

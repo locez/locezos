@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import configparser
-import os
 import shutil
 import socket
 from pathlib import Path
@@ -106,9 +105,19 @@ def cmd_seed(ctx: Context, args: argparse.Namespace) -> None:
 
 
 def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
-    name = args.name or args.host
+    local_hn = socket.gethostname()
+    name = getattr(args, "init_host", None) or args.host
     if name == "common" or not config.HOST_NAME_RE.match(name):
         ui.die(f"invalid host name '{name}'")
+
+    want_probe = bool(getattr(args, "probe", False))
+    want_portable = bool(getattr(args, "portable", False))
+    if name != local_hn and not want_probe and not want_portable:
+        ui.die(
+            f"target host '{name}' differs from local hostname '{local_hn}' — "
+            f"pass --probe if running on the target machine (e.g. livecd/chroot), "
+            f"or --portable to generate a portable config offline"
+        )
 
     host_dir = ctx.garden_root / "hosts" / name
     prof_dir = ctx.garden_root / "profiles" / "hosts" / name
@@ -135,7 +144,11 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     arch, is_native = system.detect_arch(args.arch)
     arch_label = "x86_64" if arch == "amd64" else "aarch64"
 
-    hw = hardware.probe_hardware(arch) if (is_native and not getattr(args, "no_probe", False)) else None
+    if want_probe and not is_native:
+        ui.die(f"--probe cannot be used when initializing cross-architecture host (target={arch})")
+
+    do_probe = is_native and not want_portable
+    hw = hardware.probe_hardware(arch) if do_probe else None
 
     # Evaluate declarative profiles/hardware.toml rules (zero hardcoded hardware if/else!)
     hw_tuning = (
@@ -155,7 +168,7 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
 
     if args.v3 and arch != "amd64":
         ui.die("--v3 only applies to amd64 hosts")
-    native_v3 = hw.x86_64_v3 if hw is not None else (arch == "amd64" and is_native and system.detect_x86_64_v3())
+    native_v3 = hw.x86_64_v3 if hw is not None else False
     use_v3 = True if args.v3 else (False if args.no_v3 else native_v3)
 
     binpkg_variant = "arm64" if arch == "arm64" else ("x86-64-v3" if use_v3 else "x86-64")
@@ -173,18 +186,21 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
         jobs, emerge_jobs = hardware.recommend_portage_jobs(hw.cpu_threads, hw.ram_gib)
         cpu_flags_line = hw.cpu_flags_line
     else:
-        jobs = (os.cpu_count() or 2) if is_native else 2
-        emerge_jobs = max(2, min(jobs, 4))
-        cpu_flags_line = system.detect_cpu_flags(is_native)
+        jobs = 2
+        emerge_jobs = 2
+        cpu_flags_line = None
 
     binhost_base, gentoo_mirrors, git_sync_uri = config.BINHOST_MIRRORS[args.binhost]
 
-    ui.banner(f"✿ {ctx.brand} · Init ✦ host: {name} [{args.preset}]")
+    mode_tag = "portable" if not do_probe else "probed"
+    ui.banner(f"✿ {ctx.brand} · Init ✦ host: {name} [{args.preset} · {mode_tag}]")
     if hw is not None:
         ui.heading(f"Hardware probe ({hw.form_factor} · {hw.cpu_threads}T · {hw.ram_gib:.1f} GiB RAM)")
         if hw.video_cards:
             ui.info(f"Detected GPU: {', '.join(hw.gpu_vendors)} -> VIDEO_CARDS=\"-* {' '.join(hw.video_cards)}\"")
         ui.info(f"RAM-safe build budget: MAKEOPTS=\"-j{jobs} -l{jobs}\" · --jobs {emerge_jobs}")
+    else:
+        ui.info(f"Portable mode (skipped local hardware probe — MAKEOPTS=\"-j{jobs} -l{jobs}\", --jobs {emerge_jobs})")
 
     prof_dir.mkdir(parents=True, exist_ok=True)
     host_dir.mkdir(parents=True, exist_ok=True)

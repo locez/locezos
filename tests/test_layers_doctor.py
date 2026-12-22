@@ -1,0 +1,345 @@
+"""Unit tests for layers, Portage planning, /etc GC, hooks, doctor, fleet & deploy helpers."""
+
+from __future__ import annotations
+
+import contextlib
+import gzip
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from locezos import cli, config, deploy, doctor, fleet, layers, packages, portage, system
+from locezos.context import Context
+
+from helpers import make_temp_repo
+
+
+class TestDeployAndScripts(unittest.TestCase):
+    def test_ssh_target_and_opts(self) -> None:
+        self.assertEqual(deploy.ssh_target_user("root@oblivionis.locez.me"), "root")
+        self.assertEqual(deploy.ssh_target_host("root@oblivionis.locez.me"), "oblivionis.locez.me")
+        self.assertEqual(deploy.ssh_target_user("bare.example.com"), "root")
+
+        base = deploy.ssh_opts(22)
+        self.assertIn("BatchMode=yes", base)
+        self.assertNotIn("-t", base)
+        acc = deploy.ssh_opts(2222, accept_new=True)
+        self.assertIn("StrictHostKeyChecking=accept-new", acc)
+        eph = deploy.ssh_opts(22, accept_new=True, ephemeral=True)
+        self.assertIn("StrictHostKeyChecking=no", eph)
+        self.assertNotIn("StrictHostKeyChecking=accept-new", eph)
+        tty = deploy.ssh_opts(22, tty=True)
+        self.assertIn("-t", tty)
+        self.assertNotIn("BatchMode=yes", tty)
+
+    def test_all_posix_scripts_pass_sh_syntax_check(self) -> None:
+        scripts = [
+            *sorted(config.SCRIPTS_DIR.glob("*.sh")),
+            config.REPO_ROOT / "hosts" / "common" / "etc" / "profile.d" / "60-locezos-env.sh",
+        ]
+        self.assertGreaterEqual(len(scripts), 6)
+        for script in scripts:
+            subprocess.run(["sh", "-n", str(script)], check=True)
+
+
+class TestKernelAndLayers(unittest.TestCase):
+    def test_kernel_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            host_dir = base / "host"
+            linux_dir = base / "usr_src_linux"
+            dotconfig = linux_dir / ".config"
+            proc_gz = base / "config.gz"
+            ctx = Context(base, base, kernel_link=linux_dir, kernel_dotconfig=dotconfig, proc_config_gz=proc_gz)
+            spec = system.HostSpec("h", host_dir, base / "prof", ())
+
+            self.assertEqual(layers.inspect_kernel(ctx, spec).state, "NONE")
+            repo_cfg = host_dir / "kernel" / "config"
+            repo_cfg.parent.mkdir(parents=True)
+            repo_cfg.write_text("CONFIG_FOO=y\n", encoding="utf-8")
+            self.assertEqual(layers.inspect_kernel(ctx, spec).state, "NO_LIVE")
+
+            linux_dir.mkdir()
+            self.assertEqual(layers.inspect_kernel(ctx, spec).state, "SEED")
+            dotconfig.write_text("CONFIG_FOO=y\n", encoding="utf-8")
+            self.assertEqual(layers.inspect_kernel(ctx, spec).state, "OK")
+            dotconfig.write_text("CONFIG_FOO=n\n", encoding="utf-8")
+            self.assertEqual(layers.inspect_kernel(ctx, spec).state, "DIFF")
+
+            dotconfig.unlink()
+            linux_dir.rmdir()
+            with gzip.open(proc_gz, "wt", encoding="utf-8") as fh:
+                fh.write("CONFIG_FOO=y\n")
+            self.assertEqual(layers.inspect_kernel(ctx, spec).state, "OK")
+
+    def test_four_layer_etc_and_service_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "garden", repo_name="garden", with_mixins=False)
+            (fw / "hosts" / "common" / "etc" / "a.conf").write_text("fw\n", encoding="utf-8")
+            (fw / "hosts" / "common" / "etc" / "b.conf").write_text("fw\n", encoding="utf-8")
+            (fw / "profiles" / "mixins" / "base" / "etc").mkdir(parents=True)
+            (fw / "profiles" / "mixins" / "base" / "etc" / "a.conf").write_text("mixin\n", encoding="utf-8")
+            (garden / "hosts" / "common" / "etc" / "b.conf").write_text("garden\n", encoding="utf-8")
+
+            (garden / "profiles" / "hosts" / "h").mkdir(parents=True)
+            (garden / "profiles" / "hosts" / "h" / "parent").write_text("locezos:mixins/base\nlocezos:mixins/hardening\n", encoding="utf-8")
+            (garden / "hosts" / "h" / "etc").mkdir(parents=True)
+            (garden / "hosts" / "h" / "etc" / "b.conf").write_text("host\n", encoding="utf-8")
+            (garden / "hosts" / "h" / "services").write_text("sshd.service\n-fail2ban.service\n", encoding="utf-8")
+
+            ctx = Context(fw, garden)
+            spec = system.resolve_host(ctx, "h")
+            etc_map = system.collect_etc_map(spec)
+            self.assertEqual(etc_map[Path("a.conf")].read_text(), "mixin\n")
+            self.assertEqual(etc_map[Path("b.conf")].read_text(), "host\n")
+            self.assertIn(Path("ssh/sshd_config.d/90-locezos-hardening.conf"), etc_map)
+
+            svcs = dict(system.collect_service_entries(spec, "services"))
+            self.assertEqual(svcs["nftables-load.service"], False)
+            self.assertEqual(svcs["fail2ban.service"], True)
+            self.assertEqual(svcs["sshd.service"], False)
+
+    def test_detect_cpu_flags_strips_atom_prefix(self) -> None:
+        cp = mock.Mock(stdout="*/* CPU_FLAGS_X86: aes avx avx2\n")
+        with mock.patch("shutil.which", return_value="/usr/bin/cpuid2cpuflags"), mock.patch.object(system, "run", return_value=cp):
+            self.assertEqual(system.detect_cpu_flags(True), 'CPU_FLAGS_X86="aes avx avx2"')
+        cp_plain = mock.Mock(stdout="CPU_FLAGS_ARM: neon sha1\n")
+        with mock.patch("shutil.which", return_value="/usr/bin/cpuid2cpuflags"), mock.patch.object(system, "run", return_value=cp_plain):
+            self.assertEqual(system.detect_cpu_flags(True), 'CPU_FLAGS_ARM="neon sha1"')
+
+    def test_plan_etc_hooks_ordering_and_validation_guard(self) -> None:
+        hooks = layers.plan_etc_hooks([
+            Path("nftables.conf"),
+            Path("sysctl.d/90-locezos-tuning.conf"),
+            Path("systemd/system/nftables-load.service.d/10-etc-conf.conf"),
+            Path("ssh/sshd_config.d/90-locezos-hardening.conf"),
+            Path("fail2ban/jail.d/10-sshd.local"),
+            Path("udev/rules.d/99-test.rules"),
+            Path("locale.gen"),
+            Path("systemd/journald.conf.d/90-locezos.conf"),
+            Path("fonts/local.conf"),
+            Path("motd"),
+        ])
+        self.assertEqual(
+            [h.name for h in hooks],
+            ["systemd-reload", "sysctl", "udev", "locale-gen", "sshd", "nftables", "fail2ban", "journald", "fontconfig"],
+        )
+
+        sshd_hook = next(h for h in hooks if h.name == "sshd")
+        calls: list[list[str]] = []
+        buf = io.StringIO()
+        with (
+            mock.patch("shutil.which", return_value="/usr/sbin/sshd"),
+            mock.patch.object(layers, "batch_systemd_query", return_value={"sshd.service": ("enabled", True, False)}),
+            mock.patch.object(system, "run", side_effect=lambda cmd, **_kw: calls.append(cmd) or mock.Mock(returncode=1, stdout="", stderr="bad sshd_config")),
+            contextlib.redirect_stdout(buf),
+        ):
+            layers.run_etc_hooks([sshd_hook])
+        self.assertEqual(calls, [["sshd", "-t"]])
+        self.assertIn("Validation failed", buf.getvalue())
+
+    def test_parse_systemctl_show_batch_and_zero_fork_plan_dir_sync(self) -> None:
+        sample = (
+            "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n\n"
+            "LoadState=loaded\nActiveState=failed\nUnitFileState=enabled\n\n"
+            "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n"
+        )
+        parsed = layers._parse_systemctl_show(sample, ["sshd.service", "fail2ban.service", "missing.service"])
+        self.assertEqual(parsed["sshd.service"], ("enabled", True, False))
+        self.assertEqual(parsed["fail2ban.service"], ("enabled", False, True))
+        self.assertEqual(parsed["missing.service"], ("not-found", False, False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_hi, src_lo, dst = base / "hi", base / "lo", base / "dst"
+            for d in (src_hi, src_lo, dst):
+                d.mkdir()
+            (src_hi / "a.conf").write_text("hi\n", encoding="utf-8")
+            (src_lo / "a.conf").write_text("lo\n", encoding="utf-8")
+            (src_lo / "b.conf").write_text("same\n", encoding="utf-8")
+            (src_lo / "etc").mkdir()
+            (src_lo / "etc" / "ignored.conf").write_text("x\n", encoding="utf-8")
+            (dst / "a.conf").write_text("old\n", encoding="utf-8")
+            (dst / "b.conf").write_text("same\n", encoding="utf-8")
+            (dst / "stale.conf").write_text("bye\n", encoding="utf-8")
+            (dst / "cross-aarch64").write_text("keep\n", encoding="utf-8")
+
+            changes = portage._plan_dir_sync("repos", [src_hi, src_lo], dst, excludes=("etc/", "cross-*"))
+            self.assertEqual(changes, ["repos: [DELETE] stale.conf", "repos: [UPDATE] a.conf"])
+
+    def test_etc_ownership_manifest_prunes_orphans_and_preserves_hand_edited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = make_temp_repo(base / "locezos")
+            etc_root = base / "etc"
+            manifest = base / "managed-etc.json"
+            etc_root.mkdir()
+            (etc_root / "fstab").write_text("# unmanaged\n", encoding="utf-8")
+
+            prof = repo / "profiles" / "hosts" / "box"
+            host = repo / "hosts" / "box"
+            prof.mkdir(parents=True)
+            host.mkdir(parents=True)
+            (prof / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n../../mixins/hardening\n", encoding="utf-8")
+
+            ctx = Context(repo, repo, etc_manifest_path=manifest)
+            spec = system.resolve_host(ctx, "box")
+
+            etc_map = system.collect_etc_map(spec)
+            hashes: dict[str, str] = {}
+            for rel, src in etc_map.items():
+                data = system.read_etc_content(ctx, spec, src)
+                dst = etc_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+                hashes[rel.as_posix()] = layers._sha256_bytes(data)
+            layers.save_etc_manifest(manifest, hashes, sudo=False)
+            self.assertEqual(layers.plan_etc(ctx, spec, etc_root=etc_root), [])
+
+            (etc_root / "nftables.conf").write_text("# hand edited\n", encoding="utf-8")
+            (prof / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n", encoding="utf-8")
+            diffs = {
+                ch.dst.relative_to(etc_root).as_posix(): ch.action
+                for ch in layers.plan_etc(ctx, system.resolve_host(ctx, "box"), etc_root=etc_root)
+            }
+            self.assertEqual(diffs.get("fail2ban/jail.d/10-sshd.local"), "PRUNE")
+            self.assertEqual(diffs.get("ssh/sshd_config.d/90-locezos-hardening.conf"), "PRUNE")
+            self.assertEqual(diffs.get("nftables.conf"), "KEEP_MODIFIED")
+            self.assertNotIn("fstab", diffs)
+
+
+class TestDoctorFleetAndServices(unittest.TestCase):
+    def test_doctor_checks_cfg_protect_binpkg_gpg_and_git_parser(self) -> None:
+        self.assertEqual(
+            doctor._parse_git_porcelain_v2("# branch.oid abc\n# branch.ab +2 -3\n1 .M N... foo\n? untracked\n"),
+            (2, 2, 3),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = make_temp_repo(base / "locezos")
+            etc_dir = base / "etc"
+            portage_dir = etc_dir / "portage"
+            portage_dir.mkdir(parents=True)
+            (etc_dir / "._cfg0000_fstab").write_text("# pending\n", encoding="utf-8")
+
+            host_dir = repo / "hosts" / "box"
+            prof_dir = repo / "profiles" / "hosts" / "box"
+            (host_dir / "binrepos.conf").mkdir(parents=True)
+            prof_dir.mkdir(parents=True)
+            (prof_dir / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n../../mixins/base\n", encoding="utf-8")
+
+            ctx = Context(repo, repo, portage_dst=portage_dir)
+            spec = system.resolve_host(ctx, "box")
+            with (
+                mock.patch.object(portage, "preserved_rebuild_atoms", return_value=["app-misc/broken"]),
+                mock.patch("shutil.which", return_value=None),
+            ):
+                checks = {c.name: c for c in doctor.run_doctor_checks(ctx, spec, etc_root=etc_dir)}
+            self.assertEqual(checks["config-protect"].status, "warn")
+            self.assertEqual(checks["binpkg-gpg"].status, "fail")
+            self.assertEqual(checks["preserved-rebuild"].status, "warn")
+            self.assertEqual(checks["profile-lint"].status, "ok")
+
+    def test_fleet_status_doctor_and_json_card_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False)
+            for h in ("alpha", "beta"):
+                (garden / "hosts" / h).mkdir(parents=True)
+                (garden / "profiles" / "hosts" / h).mkdir(parents=True)
+                (garden / "profiles" / "hosts" / h / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\nlocezos:mixins/base\n", encoding="utf-8")
+            (garden / "garden.toml").write_text(
+                '[hosts.alpha]\nlocal = true\n\n[hosts.beta]\nssh = "root@beta.example.com"\nport = 2222\nalias = "myos"\n',
+                encoding="utf-8",
+            )
+
+            ctx = Context(fw, garden, portage_dst=base / "etc_portage")
+            hosts = {h.name: h for h in fleet.load_fleet_hosts(ctx)}
+            self.assertTrue(hosts["alpha"].local)
+            self.assertEqual((hosts["beta"].ssh, hosts["beta"].port, hosts["beta"].alias), ("root@beta.example.com", 2222, "myos"))
+
+            parser = cli.build_parser()
+            buf = io.StringIO()
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(buf),
+            ):
+                cli.cmd_card(ctx, parser.parse_args(["--host", "alpha", "card", "--json"]))
+            self.assertEqual(json.loads(buf.getvalue())["host"], "alpha")
+
+            buf2 = io.StringIO()
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(buf2),
+            ):
+                cli.cmd_status(ctx, parser.parse_args(["--host", "alpha", "status", "--json"]))
+            self.assertIn("portage_changes", json.loads(buf2.getvalue()))
+
+            # garden doctor --hosts alpha --json runs locally cleanly
+            buf3 = io.StringIO()
+            with (
+                mock.patch.object(doctor, "run_doctor_checks", return_value=[doctor.DoctorCheck("profile-lint", "ok", "clean")]),
+                contextlib.redirect_stdout(buf3),
+            ):
+                fleet.cmd_garden(ctx, parser.parse_args(["garden", "doctor", "--hosts", "alpha", "--json"]))
+            doc_data = json.loads(buf3.getvalue())
+            self.assertTrue(doc_data["ok"])
+            self.assertEqual(doc_data["hosts"][0]["host"], "alpha")
+
+    def test_services_layer_batches_systemctl_and_weave_autounmask_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = make_temp_repo(base / "locezos")
+            host_dir = repo / "hosts" / "box"
+            prof_dir = repo / "profiles" / "hosts" / "box"
+            host_dir.mkdir(parents=True)
+            prof_dir.mkdir(parents=True)
+            (prof_dir / "parent").write_text("gentoo:default/linux/amd64/23.0/systemd\n../../mixins/base\n", encoding="utf-8")
+            (host_dir / "services").write_text("a.service\nb.service\n-c.service\n", encoding="utf-8")
+
+            portage_dst = base / "etc_portage"
+            (portage_dst / "package.accept_keywords").mkdir(parents=True)
+            (portage_dst / "package.accept_keywords" / "._cfg0000_zz-autounmask").write_text("app-misc/x ~amd64\n", encoding="utf-8")
+
+            ctx = Context(repo, repo, portage_dst=portage_dst)
+            spec = system.resolve_host(ctx, "box")
+
+            calls: list[list[str]] = []
+            buf = io.StringIO()
+            with (
+                mock.patch.object(
+                    layers,
+                    "batch_systemd_query",
+                    return_value={
+                        "a.service": ("disabled", False, False),
+                        "b.service": ("disabled", False, False),
+                        "c.service": ("enabled", True, False),
+                    },
+                ),
+                mock.patch.object(system, "run", side_effect=lambda cmd, **kw: calls.append(cmd)),
+                contextlib.redirect_stdout(buf),
+            ):
+                layers.ServicesLayer().reconcile(ctx, spec, dry_run=False)
+            self.assertIn(["systemctl", "disable", "--now", "c.service"], calls)
+            self.assertIn(["systemctl", "enable", "a.service", "b.service"], calls)
+
+            wbuf = io.StringIO()
+            with (
+                mock.patch.object(portage, "apply_portage", return_value=False),
+                mock.patch.object(system, "run", return_value=subprocess.CompletedProcess(["emerge"], 1, "", "")),
+                contextlib.redirect_stdout(wbuf),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                packages.run_weave(ctx, spec, scope="profile", dry_run=False)
+            self.assertIn("sudo dispatch-conf", wbuf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -27,7 +27,15 @@ install:
 		$(SUDO) mkdir -p /etc/fish/completions; \
 		./bin/locezos completions fish --name "$(NAME)" | $(SUDO) tee "/etc/fish/completions/$(NAME).fish" >/dev/null; \
 	fi
-	@echo "Installed $(BINDIR)/$(NAME) -> $(CURDIR)/bin/locezos"
+	@if [ -d /usr/share/bash-completion/completions ] || command -v bash >/dev/null 2>&1; then \
+		$(SUDO) mkdir -p /usr/share/bash-completion/completions; \
+		./bin/locezos completions bash --name "$(NAME)" | $(SUDO) tee "/usr/share/bash-completion/completions/$(NAME)" >/dev/null; \
+	fi
+	@if [ -d /usr/share/zsh/site-functions ] || command -v zsh >/dev/null 2>&1; then \
+		$(SUDO) mkdir -p /usr/share/zsh/site-functions; \
+		./bin/locezos completions zsh --name "$(NAME)" | $(SUDO) tee "/usr/share/zsh/site-functions/_$(NAME)" >/dev/null; \
+	fi
+	@echo "Installed $(BINDIR)/$(NAME) -> $(CURDIR)/bin/locezos (with fish/bash/zsh completions)"
 
 card:
 	@$(CLI) card

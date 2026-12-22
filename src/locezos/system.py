@@ -40,10 +40,14 @@ def load_script(name: str) -> str:
 
 
 def load_toml(path: Path) -> dict:
-    """Load a UTF-8 TOML file if it exists, otherwise return an empty dict."""
+    """Load a UTF-8 TOML file if it exists, exiting cleanly on syntax errors."""
     if not path.is_file():
         return {}
-    return tomllib.loads(path.read_text(encoding="utf-8"))
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        ui.die(f"{path}: invalid TOML syntax ({exc})")
+        raise AssertionError
 
 
 def scan_cfg_protect(root: Path, *, limit: int | None = None) -> list[Path]:

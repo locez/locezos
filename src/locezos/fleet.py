@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
+import os
 import shlex
 import shutil
 import socket
 import sys
 from pathlib import Path
 
-from . import deploy, layers, system, ui
+from . import deploy, doctor, layers, system, ui
 from .context import Context
 
 
@@ -123,14 +124,8 @@ def run_update(ctx: Context, args: argparse.Namespace) -> None:
             layer.reconcile(ctx, spec, dry_run=args.dry_run, explicit=False)
 
 
-def _probe_fleet_host(ctx: Context, fh: FleetHost) -> dict:
-    if fh.local:
-        try:
-            return {"reachable": True, "local": True, **layers.collect_card_data(ctx, fh.name)}
-        except (SystemExit, Exception) as exc:
-            return {"host": fh.name, "reachable": False, "local": True, "error": str(exc) or "host config not found"}
-
-    remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} card --json')}"
+def _ssh_json_probe(fh: FleetHost, subcmd_args: str) -> dict:
+    remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} {subcmd_args}')}"
     try:
         cp = system.run(
             ["ssh", *deploy.ssh_opts(fh.port), fh.ssh or fh.name, remote_cmd],
@@ -149,7 +144,33 @@ def _probe_fleet_host(ctx: Context, fh: FleetHost) -> dict:
         return {"host": fh.name, "reachable": False, "local": False, "error": "invalid JSON (upgrade remote locezos)"}
 
 
-def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool) -> tuple[str, int, str]:
+def _probe_fleet_host(ctx: Context, fh: FleetHost) -> dict:
+    if fh.local:
+        try:
+            return {"reachable": True, "local": True, **layers.collect_card_data(ctx, fh.name)}
+        except (SystemExit, Exception) as exc:
+            return {"host": fh.name, "reachable": False, "local": True, "error": str(exc) or "host config not found"}
+    return _ssh_json_probe(fh, "card --json")
+
+
+def _probe_fleet_doctor(ctx: Context, fh: FleetHost) -> dict:
+    if fh.local:
+        try:
+            spec = system.resolve_host(ctx, fh.name)
+            checks = doctor.run_doctor_checks(ctx, spec)
+            return {
+                "host": fh.name,
+                "reachable": True,
+                "local": True,
+                "ok": all(c.status == "ok" for c in checks),
+                "checks": [asdict(c) for c in checks],
+            }
+        except (SystemExit, Exception) as exc:
+            return {"host": fh.name, "reachable": False, "local": True, "error": str(exc) or "host config not found"}
+    return _ssh_json_probe(fh, "doctor --json")
+
+
+def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool, interactive: bool = False) -> tuple[str, int, str]:
     extra = " --dry-run" if dry_run else ""
     try:
         if fh.local:
@@ -160,8 +181,9 @@ def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool
                 subcmd,
                 *(["--dry-run"] if dry_run else []),
             ]
-            cp = system.run(argv, check=False, capture=True)
-            return fh.name, cp.returncode, (cp.stdout + cp.stderr).strip()
+            cp = system.run(argv, check=False, capture=not interactive)
+            out = "" if interactive else (cp.stdout + cp.stderr).strip()
+            return fh.name, cp.returncode, out
 
         remote_cmd = f"sh -c {shlex.quote(f'{fh.alias} --host {fh.name} {subcmd}{extra}')}"
         cp = system.run(
@@ -174,6 +196,43 @@ def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool
         return fh.name, 1, str(exc)
 
 
+def _cmd_garden_doctor(ctx: Context, fleet: list[FleetHost], args: argparse.Namespace) -> None:
+    with ThreadPoolExecutor(max_workers=min(8, len(fleet))) as pool:
+        rows = list(pool.map(lambda fh: _probe_fleet_doctor(ctx, fh), fleet))
+
+    all_ok = all(r.get("reachable") and r.get("ok") for r in rows)
+    if args.json:
+        print(json.dumps({"garden": ctx.garden_repo_name, "ok": all_ok, "hosts": rows}, indent=2, ensure_ascii=False))
+        if getattr(args, "strict", False) and not all_ok:
+            raise SystemExit(1)
+        return
+
+    ui.banner(f"✿ {ctx.brand} · Garden Doctor ✦ {ctx.garden_repo_name} ({len(rows)} host(s))")
+    print(ui.paint("mist", f"  {'HOST':<14} {'HEALTH':<20} {'ISSUES':<18} TOP FIX"))
+    for row in rows:
+        hname = row.get("host", "?")
+        loc_tag = "*" if row.get("local") else " "
+        if not row.get("reachable"):
+            err = row.get("error", "unreachable")
+            print(f"  {ui.paint('sakura', f'{hname + loc_tag:<14}')} {ui.paint('coral', f'✖ offline ({err})')}")
+            continue
+        checks = row.get("checks", [])
+        n_fail = sum(1 for c in checks if c.get("status") == "fail")
+        n_warn = sum(1 for c in checks if c.get("status") == "warn")
+        if n_fail:
+            health = ui.paint("coral", f"{'✖ ' + str(n_fail) + ' fail':<20}")
+        elif n_warn:
+            health = ui.paint("gold", f"{'✿ ' + str(n_warn) + ' warn':<20}")
+        else:
+            health = ui.paint("mint", f"{'✦ healthy':<20}")
+        issues_lbl = f"{n_fail} err · {n_warn} warn" if (n_fail or n_warn) else "0 issues"
+        top_fix = next((c.get("fix") for c in checks if c.get("fix")), "—")
+        print(f"  {ui.paint('sakura', f'{hname + loc_tag:<14}')} {health} {issues_lbl:<18} {top_fix}")
+
+    if getattr(args, "strict", False) and not all_ok:
+        raise SystemExit(1)
+
+
 def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:
     filter_hosts = [h.strip() for h in args.hosts.split(",") if h.strip()] if args.hosts else None
     fleet = load_fleet_hosts(ctx, filter_hosts)
@@ -181,6 +240,10 @@ def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:
         ui.die(f"no hosts found in {ctx.garden_root} (run '{ctx.prog} init' first)")
 
     action = args.garden_action or "status"
+
+    if action == "doctor":
+        _cmd_garden_doctor(ctx, fleet, args)
+        return
 
     if action == "status":
         with ThreadPoolExecutor(max_workers=min(8, len(fleet))) as pool:
@@ -222,16 +285,27 @@ def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:
         return
 
     ui.banner(f"✿ {ctx.brand} · Garden {action.title()} ✦ {len(fleet)} host(s){' [preview]' if args.dry_run else ''}")
-    with ThreadPoolExecutor(max_workers=min(4, len(fleet))) as pool:
-        results = list(pool.map(lambda fh: _run_fleet_action(ctx, fh, action, dry_run=args.dry_run), fleet))
+    # Run local non-root mutating action on foreground TTY so sudo password prompts never hang in a pipe
+    local_interactive = [fh for fh in fleet if fh.local and not args.dry_run and os.geteuid() != 0 and sys.stdin.isatty()]
+    pooled = [fh for fh in fleet if fh not in local_interactive]
 
     failures = 0
-    for name, rc, output in results:
-        ui.heading(f"{name} ({'ok' if rc == 0 else f'exit {rc}'})")
+    for fh in local_interactive:
+        ui.heading(f"{fh.name} (local interactive)")
+        _, rc, _ = _run_fleet_action(ctx, fh, action, dry_run=args.dry_run, interactive=True)
         if rc != 0:
             failures += 1
-        if output:
-            for line in output.splitlines():
-                print(f"  {line}")
+
+    if pooled:
+        with ThreadPoolExecutor(max_workers=min(4, len(pooled))) as pool:
+            results = list(pool.map(lambda fh: _run_fleet_action(ctx, fh, action, dry_run=args.dry_run), pooled))
+        for name, rc, output in results:
+            ui.heading(f"{name} ({'ok' if rc == 0 else f'exit {rc}'})")
+            if rc != 0:
+                failures += 1
+            if output:
+                for line in output.splitlines():
+                    print(f"  {line}")
+
     if failures:
         ui.die(f"garden {action} failed on {failures}/{len(fleet)} host(s)")

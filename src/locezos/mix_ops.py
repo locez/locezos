@@ -172,9 +172,14 @@ def package_to_mixins_map(ctx: Context) -> dict[str, list[str]]:
     return mapping
 
 
-def list_installed_system_units() -> list[str]:
+def list_installed_units(*, user: bool = False) -> list[str]:
+    bases = (
+        (Path("/usr/lib/systemd/user"), Path("/etc/systemd/user"))
+        if user
+        else (Path("/usr/lib/systemd/system"), Path("/etc/systemd/system"))
+    )
     units: set[str] = set()
-    for base in (Path("/usr/lib/systemd/system"), Path("/etc/systemd/system")):
+    for base in bases:
         if not base.is_dir():
             continue
         for pat in ("*.service", "*.socket", "*.timer"):
@@ -182,6 +187,76 @@ def list_installed_system_units() -> list[str]:
                 if "@" not in p.name:
                     units.add(p.name)
     return sorted(units)
+
+
+def validate_port_spec(token: str) -> bool:
+    """Validate a single port ('443') or range ('61001-61999') for nftables/host.toml."""
+    if "-" in token:
+        parts = token.split("-", 1)
+        if not (parts[0].isdigit() and parts[1].isdigit()):
+            return False
+        lo, hi = int(parts[0]), int(parts[1])
+        return 1 <= lo <= hi <= 65535
+    return token.isdigit() and 1 <= int(token) <= 65535
+
+
+def _format_toml_value(val: object) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    if isinstance(val, list):
+        return "[" + ", ".join(_format_toml_value(v) for v in val) + "]"
+    return f'"{val}"'
+
+
+def write_host_network_config(
+    ctx: Context,
+    spec: HostSpec,
+    *,
+    ssh_port: int,
+    open_tcp_ports: list[str],
+    open_udp_ports: list[str],
+    forward_policy: str,
+) -> None:
+    """Persist declarative `[network]` settings into `hosts/<host>/host.toml` (removes file if all defaults)."""
+    cfg_path = spec.host_dir / "host.toml"
+    existing = system.load_host_config(spec)
+    other_sections = {k: v for k, v in existing.items() if k != "network"}
+
+    net: dict[str, object] = {}
+    if ssh_port != 22:
+        net["ssh_port"] = ssh_port
+    if open_tcp_ports:
+        net["open_tcp_ports"] = [int(p) if p.isdigit() else p for p in open_tcp_ports]
+    if open_udp_ports:
+        net["open_udp_ports"] = [int(p) if p.isdigit() else p for p in open_udp_ports]
+    if forward_policy != "drop":
+        net["forward_policy"] = forward_policy
+
+    if not net and not other_sections:
+        if cfg_path.is_file():
+            cfg_path.unlink()
+            ui.ok(f"Reset network defaults and removed {ctx.rel_display(cfg_path)}")
+        return
+
+    lines = ["# Declarative host parameters (cross-module wiring for hardening/nftables/fail2ban/sshd)"]
+    if net:
+        lines.append("[network]")
+        for k, v in net.items():
+            lines.append(f"{k} = {_format_toml_value(v)}")
+    for sec, tbl in other_sections.items():
+        if isinstance(tbl, dict):
+            lines.append("")
+            lines.append(f"[{sec}]")
+            for k, v in tbl.items():
+                lines.append(f"{k} = {_format_toml_value(v)}")
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ui.ok(f"Updated host network config -> {ctx.rel_display(cfg_path)}")
 
 
 # ---------------------------------------------------------------------------

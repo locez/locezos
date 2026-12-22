@@ -11,8 +11,8 @@ import tomllib
 from . import config, system, ui
 from .context import Context
 
-VALID_TIERS = ("core", "desktop", "extra", "garden")
-VALID_ARCHES = ("amd64", "arm64")
+VALID_TIERS = config.VALID_TIERS
+VALID_ARCHES = config.VALID_ARCHES
 ATOM_RE = config.ATOM_RE
 USE_EXPAND_COLON_RE = re.compile(r"(?:^|\s)[A-Z][A-Z0-9_]+:")
 MAKE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")

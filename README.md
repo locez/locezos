@@ -91,7 +91,7 @@ Start from any preset (or `--preset minimal`) and compose freely—no manual pro
 
 ```bash
 locezos mix                                    # Inspect active mixins, +added/-excluded pkgs & overlays
-locezos mix ui [gaming|find|use|services|overlays]
+locezos mix ui [gaming|find|use|services|network|overlays]
                                                # Zero-dep full-screen TUI studio (draft mode, review & save/discard)
 locezos mix search fastfetch --pick -a         # Fast eix search with mixin badges -> pick & weave
 locezos mix add containers --with-overlays -a  # Add mixin(s) + auto-declare overlays + bloom & weave
@@ -117,17 +117,18 @@ locezos status [--json]                    # ✧ Inspect drift across every laye
 locezos doctor [--json] [--strict]         # ✦ Health check (dispatch-conf, news, preserved-rebuild, git, lint)
 locezos probe [--json]                     # ✧ Hardware probe (CPU, RAM jobs, GPU VIDEO_CARDS, laptop/BT/Wi-Fi)
 locezos update [--no-bloom] [--dry-run]    # ✦ Git-pull LocezOS & garden repos, then bloom configs
-locezos garden [status|bloom|update]       # ✿ Parallel multi-host fleet orchestration across your garden
+locezos garden [status|doctor|bloom|update] # ✿ Parallel multi-host fleet orchestration & health checks
 locezos bloom [portage|etc|services|eselect|kernel] [--dry-run]
                                            # ✦ Reconcile configs (<1s)
 locezos weave [profile|world] [--sync] [--dry-run]
                                            # ✦ Sync & install @profile (fast) or full @world
 locezos prune [--dry-run]                  # ✦ Deselect redundant world entries & depclean
 locezos seed [~/my-blooms]                 # ✦ Seed a personal garden repo (with custom mixins)
-locezos init [host] [--preset server]      # ✦ Scaffold a new host profile & /etc/portage
+locezos init [--host name --probe|--portable] [--preset server]
+                                           # ✦ Scaffold a new host profile & /etc/portage
 locezos deploy root@host [--reinstall]     # ✦ Remote Gentoo reinstall + LocezOS deploy
 locezos lint [--strict]                    # ✦ Validate Portage profile syntax & mixins.toml
-locezos completions fish [--write]         # ✦ Auto-generate Fish completions from CLI schema
+locezos completions [fish|zsh|bash]        # ✦ Thin multi-shell completions powered by '__complete'
 locezos diff [all|portage|etc|kernel]      #   Unified color diff
 locezos gather [all|portage|kernel]        # ✦ Gather autounmask & kernel .config (--running)
 locezos seal                               # ✦ Backup /etc/portage & world to /root/
