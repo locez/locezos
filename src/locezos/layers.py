@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 from typing import Callable
 
@@ -52,14 +53,12 @@ def _install_bytes(dst: Path, data: bytes, mode: int, *, sudo: bool = True) -> N
             os.replace(tmp, dst)
     finally:
         Path(tmp).unlink(missing_ok=True)
-
 def load_etc_manifest(path: Path) -> dict[str, str]:
     try:
         f = json.loads(path.read_text(encoding="utf-8")).get("files", {}) if path.is_file() else {}
         return {str(k): str(v) for k, v in f.items()} if isinstance(f, dict) else {}
     except Exception:
         return {}
-
 def _plan_etc_full(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc")) -> tuple[list[EtcChange], dict[str, str]]:
     er, (etc_map, tvars), diffs, wanted = etc_root.resolve(), system.render_etc_map(ctx, spec), [], {}
     for rel, src in etc_map.items():
@@ -80,7 +79,6 @@ def _plan_etc_full(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc")) 
         except OSError:
             continue
     return diffs, wanted
-
 def _parse_systemctl_show(output: str, units: list[str]) -> dict[str, tuple[str, bool, bool]]:
     res = {}
     for u, blk in zip(units, [b for b in output.strip().split("\n\n") if b.strip()]):
@@ -88,7 +86,6 @@ def _parse_systemctl_show(output: str, units: list[str]) -> dict[str, tuple[str,
         ls, ufs, act = p.get("LoadState", "not-found").strip(), p.get("UnitFileState", "").strip(), p.get("ActiveState", "").strip()
         res[u] = ("not-found" if (ls == "not-found" or not ufs) else ufs, act == "active", act == "failed")
     return {u: res.get(u, ("not-found", False, False)) for u in units}
-
 def batch_systemd_query(units: list[str], *, user: bool) -> dict[str, tuple[str, bool, bool]]:
     if not units:
         return {}
@@ -97,26 +94,19 @@ def batch_systemd_query(units: list[str], *, user: bool) -> dict[str, tuple[str,
     cp = system.run(["systemctl", *(["--user"] if user else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState", "--", *units], check=False, capture=True)
     return _parse_systemctl_show(cp.stdout, units) if cp.returncode == 0 and cp.stdout.strip() else {u: ("not-found", False, False) for u in units}
 
+def _svc_rows(entries: list[tuple[str, bool]], is_user: bool, q: dict[str, tuple[str, bool, bool]]) -> list[ServiceStatus]:
+    return [ServiceStatus(u, is_user, dis, st, ok := (st not in ("enabled", "enabled-runtime")) if dis else (st in ("enabled", "enabled-runtime", "static")), (rf if ok else False) if not dis else False) for u, dis in entries for st, _, rf in [q[u]]]
 def inspect_services(spec: HostSpec) -> list[ServiceStatus]:
-    rows: list[ServiceStatus] = []
-    for fname, is_user in (("services", False), ("user-services", True)):
-        if entries := system.collect_service_entries(spec, fname):
-            q = batch_systemd_query([u for u, _ in entries], user=is_user)
-            for u, dis in entries:
-                st, _, rf = q[u]
-                ok = (st not in ("enabled", "enabled-runtime")) if dis else (st in ("enabled", "enabled-runtime", "static"))
-                rows.append(ServiceStatus(u, is_user, dis, st, ok, (rf if ok else False) if not dis else False))
-    return rows
-
-def inspect_eselect(spec: HostSpec) -> list[EselectStatus]:
-    rows: list[EselectStatus] = []
+    return [r for fn, u in (("services", False), ("user-services", True)) if (e := system.collect_service_entries(spec, fn)) for r in _svc_rows(e, u, batch_systemd_query([x for x, _ in e], user=u))]
+def _eselect_entries(spec: HostSpec) -> list[tuple[str, str]]:
+    out = []
     for entry in system.read_entries(spec.host_dir / "eselect"):
         if len(p := entry.split(None, 1)) != 2:
             ui.die(f"invalid eselect entry in {spec.host_dir / 'eselect'}: {entry!r}")
-        cur = "".join(system.run(["eselect", "--brief", p[0], "show"], check=False, capture=True).stdout.split()) or "unset"
-        rows.append(EselectStatus(p[0], cur, p[1], cur == p[1]))
-    return rows
-
+        out.append((p[0], p[1]))
+    return out
+def inspect_eselect(spec: HostSpec) -> list[EselectStatus]:
+    return [EselectStatus(m, cur := "".join(system.run(["eselect", "--brief", m, "show"], check=False, capture=True).stdout.split()) or "unset", t, cur == t) for m, t in _eselect_entries(spec)]
 def read_live_kernel_config(ctx: Context, *, prefer_running: bool = False) -> tuple[str | None, str | None]:
     if not prefer_running and ctx.kernel_dotconfig.is_file():
         return ctx.kernel_dotconfig.read_text(errors="replace"), str(ctx.kernel_dotconfig)
@@ -124,7 +114,6 @@ def read_live_kernel_config(ctx: Context, *, prefer_running: bool = False) -> tu
         import gzip
         return gzip.decompress(ctx.proc_config_gz.read_bytes()).decode("utf-8", "replace"), str(ctx.proc_config_gz)
     return None, None
-
 def inspect_kernel(ctx: Context, spec: HostSpec) -> KernelStatus:
     if not (rcfg := kernel_config_path(spec)).is_file():
         return KernelStatus("NONE", None, None, None)
@@ -133,7 +122,6 @@ def inspect_kernel(ctx: Context, spec: HostSpec) -> KernelStatus:
         return KernelStatus("SEED", None, None, rtxt)
     ltxt, lsrc = read_live_kernel_config(ctx)
     return KernelStatus("NO_LIVE", None, None, rtxt) if ltxt is None else KernelStatus("OK" if ltxt == rtxt else "DIFF", lsrc, ltxt, rtxt)
-
 def run_etc_hooks(hooks: list[ReloadHook]) -> None:
     if not hooks:
         return
@@ -153,14 +141,49 @@ def run_etc_hooks(hooks: list[ReloadHook]) -> None:
             ui.info(f"Running hook: {h.label}")
             system.run(list(h.apply_cmd), sudo=True)
             ui.ok(f"Applied hook '{h.name}'")
-
-def inspect_host_state(ctx: Context, spec: HostSpec) -> dict[str, object]:
-    ec = plan_etc(ctx, spec)
-    return {"portage": portage.plan_portage(ctx, spec), "etc": ec, "etc_hooks": plan_etc_hooks(etc_changed_rels(ec)), "services": inspect_services(spec), "eselect": inspect_eselect(spec), "kernel": inspect_kernel(ctx, spec)}
+def _popen(cmd: list[str]) -> subprocess.Popen | None:
+    try:
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError:
+        return None
+def _spawn_host_probes(spec: HostSpec):
+    svcs = []
+    for fn, is_u in (("services", False), ("user-services", True)):
+        if entries := system.collect_service_entries(spec, fn):
+            units = [x for x, _ in entries]
+            if any(not u or u.startswith("-") for u in units):
+                ui.die(f"invalid systemd unit in query: {units!r}")
+            svcs.append((entries, is_u, units, _popen(["systemctl", *(["--user"] if is_u else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState", "--", *units])))
+    return svcs, [(m, t, _popen(["eselect", "--brief", m, "show"])) for m, t in _eselect_entries(spec)]
+def _drain_host_probes(svcs, es) -> tuple[list[ServiceStatus], list[EselectStatus]]:
+    srows = [r for entries, is_u, units, p in svcs for out, rc in [(p.communicate()[0], p.returncode) if p else ("", 1)] for r in _svc_rows(entries, is_u, _parse_systemctl_show(out, units) if rc == 0 and out.strip() else {u: ("not-found", False, False) for u in units})]
+    erows = [EselectStatus(m, cur := ("".join(p.communicate()[0].split()) or "unset") if p else "unset", t, cur == t) for m, t, p in es]
+    return srows, erows
+def _abort_probes(probes) -> None:
+    for p in (*(x[3] for x in probes[0]), *(x[2] for x in probes[1])):
+        if p is not None and p.poll() is None:
+            p.terminate()
+            p.communicate()
+def inspect_host_state(ctx: Context, spec: HostSpec, *, _probes=None) -> dict[str, object]:
+    probes = _spawn_host_probes(spec) if _probes is None else _probes
+    try:
+        ec, pdiff, kern = plan_etc(ctx, spec), portage.plan_portage(ctx, spec), inspect_kernel(ctx, spec)
+    except BaseException:
+        if _probes is None:
+            _abort_probes(probes)
+        raise
+    svcs, es = _drain_host_probes(*probes)
+    return {"portage": pdiff, "etc": ec, "etc_hooks": plan_etc_hooks(etc_changed_rels(ec)), "services": svcs, "eselect": es, "kernel": kern}
 
 def collect_card_data(ctx: Context, host: str) -> dict:
-    spec, (prof, world, missing) = system.resolve_host(ctx, host), portage.load_profile_and_world(ctx)
-    st = inspect_host_state(ctx, spec)
+    spec = system.resolve_host(ctx, host)
+    probes = _spawn_host_probes(spec)
+    try:
+        prof, world, missing = portage.load_profile_and_world(ctx)
+        st = inspect_host_state(ctx, spec, _probes=probes)
+    except BaseException:
+        _abort_probes(probes)
+        raise
     svcs, es, ks = st["services"], st["eselect"], st["kernel"]  # type: ignore[assignment]
     pd, ed, sd, esd, kseed = len(st["portage"]), sum(1 for c in st["etc"] if c.action in ("NEW", "UPDATE", "PRUNE")), sum(1 for r in svcs if not r.is_ok), sum(1 for r in es if not r.is_ok), int(ks.state == "SEED")  # type: ignore[arg-type]
     tot, cur_p = (pd + ed + sd + esd + kseed), (os.readlink(pl) if (pl := ctx.portage_dst / "make.profile").is_symlink() else "unset")
@@ -169,17 +192,23 @@ def collect_card_data(ctx: Context, host: str) -> dict:
     code = "drift" if tot else ("service_failed" if sfail else ("weave_pending" if missing else ("kernel_diff" if ks.state == "DIFF" else "in_full_bloom")))
     return {"host": spec.host, "brand": ctx.brand, "arch": u.machine, "kernel": u.release, "kernel_state": ks.state, "profile": f"{prepo}:{plbl}", "profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing_packages": len(missing), "services_ok": sok, "services_total": len(svcs), "services_failed": sfail, "eselect": {r.module: r.current for r in es}, "mixins": system.active_mixin_names(spec), "drift": {"portage": pd, "etc": ed, "services": sd, "eselect": esd, "kernel_seed": kseed}, "drift_total": tot, "status": code}
 
+def _declared_etc_hashes(ctx: Context, spec: HostSpec, *, skip: set[str] | frozenset[str] = frozenset()) -> dict[str, str]:
+    etc_map, tvars = system.render_etc_map(ctx, spec)
+    return {r: _sha256_bytes(system.read_etc_content(ctx, spec, src, tvars)) for rel, src in etc_map.items() if (r := rel.as_posix()) not in skip and not rel.is_absolute() and ".." not in rel.parts}
+
 def _reconcile_etc(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
     ui.heading(f"/etc whitelisted configs ({'preview, ' if dry_run else ''}host={spec.host})")
     if not (diffs := plan_etc(ctx, spec)):
-        if not dry_run and not ctx.etc_manifest_path.is_file() and (wh := _plan_etc_full(ctx, spec)[1]):
+        if not dry_run and not ctx.etc_manifest_path.is_file() and (wh := _declared_etc_hashes(ctx, spec)):
             save_etc_manifest(ctx.etc_manifest_path, wh, sudo=True)
         ui.ok("All managed /etc files are already in bloom")
         return False
-    hooks, manifest, mutated = plan_etc_hooks(etc_changed_rels(diffs)), ({} if dry_run else load_etc_manifest(ctx.etc_manifest_path)), False
+    hooks, manifest, mutated, conflicts = plan_etc_hooks(etc_changed_rels(diffs)), ({} if dry_run else load_etc_manifest(ctx.etc_manifest_path)), False, set()
     for ch in diffs:
         rstr = ch.dst.relative_to(Path("/etc")).as_posix() if ch.dst.is_relative_to(Path("/etc")) else ch.dst.name
         if ch.action in ("KEEP_MODIFIED", "CONFLICT_DIR"):
+            if ch.action == "CONFLICT_DIR":
+                conflicts.add(rstr)
             (ui.warn if ch.action == "KEEP_MODIFIED" else ui.fail)(f"[{'KEEP] ' if ch.action == 'KEEP_MODIFIED' else 'CONFLICT]'} {ch.dst}")
         elif dry_run:
             ui.warn(f"[PRUNE] {ch.dst}" if ch.action == "PRUNE" else f"[{ch.action}] {ch.dst} ({ch.mode:o}) <- {ctx.rel_display(ch.src)}")  # type: ignore[arg-type]
@@ -197,11 +226,10 @@ def _reconcile_etc(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: boo
             ui.info(f"[HOOK] {h.label}")
         return any(c.action in ("NEW", "UPDATE", "PRUNE") for c in diffs)
     if mutated:
-        save_etc_manifest(ctx.etc_manifest_path, manifest, sudo=True)
+        save_etc_manifest(ctx.etc_manifest_path, {**_declared_etc_hashes(ctx, spec, skip=conflicts), **manifest}, sudo=True)
         run_etc_hooks(hooks)
         ui.ok("Applied managed /etc files")
     return mutated
-
 def _reconcile_services(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
     ui.heading(f"Systemd services ({'check' if dry_run else 'bloom'}, host={spec.host})")
     if not (rows := inspect_services(spec)):
@@ -224,7 +252,6 @@ def _reconcile_services(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit
         if en[u]:
             system.run([*base, "enable", *(["--now"] if u else []), "--", *en[u]], sudo=not u)
     return changed
-
 def _reconcile_eselect(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
     ui.heading(f"eselect defaults ({'check' if dry_run else 'bloom'}, host={spec.host})")
     if not (rows := inspect_eselect(spec)):
@@ -233,7 +260,6 @@ def _reconcile_eselect(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit:
     for r in rows:
         ui.ok(f"{r.module:<14} {r.current}") if r.is_ok else (ui.warn(f"[SET] {r.module:<10} {r.current} -> {r.target}") if dry_run else system.run(["eselect", r.module, "set", r.target], sudo=True))
     return any(not r.is_ok for r in rows)
-
 def _reconcile_kernel(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
     ui.heading(f"Kernel .config ({'preview, ' if dry_run else ''}host={spec.host})")
     rcfg, ks = kernel_config_path(spec), inspect_kernel(ctx, spec)
@@ -260,7 +286,6 @@ class Layer:
 
 LAYERS: tuple[Layer, ...] = (Layer("portage", lambda ctx, spec, *, dry_run, explicit=False: portage.apply_portage(ctx, spec, dry_run=dry_run)), Layer("etc", _reconcile_etc), Layer("services", _reconcile_services), Layer("eselect", _reconcile_eselect), Layer("kernel", _reconcile_kernel))
 LAYER_MAP: dict[str, Layer] = {l.name: l for l in LAYERS}
-EtcLayer, ServicesLayer = (lambda: LAYER_MAP["etc"]), (lambda: LAYER_MAP["services"])
 
 def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
     d = collect_card_data(ctx, args.host)

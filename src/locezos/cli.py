@@ -2,29 +2,23 @@
 
 from __future__ import annotations
 
-import argparse
 import importlib
 import os
 import sys
 
 from . import completions
 
-_COMPAT = {"cmd_card": "layers", "cmd_diff": "layers", "cmd_status": "layers", "cmd_bloom": "layers", "cmd_update": "fleet"}
 _mod = lambda name: importlib.import_module(f".{name}", __package__)
 
-class _LazyVersionAction(argparse.Action):
-    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, brand="LocezOS", help=None):
-        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
-        self._brand = brand
-    def __call__(self, parser, namespace, values, option_string=None):
-        print(f"✿ {self._brand} {_mod('config').locezos_version()}")
-        parser.exit()
-
-def _populate(parser: argparse.ArgumentParser, node: dict, *, host_default: str | None = None) -> None:
+def _argparse():
+    import argparse as ap
+    globals()["argparse"] = ap
+    return ap
+def _populate(ap, parser, node: dict, *, host_default: str | None = None, only_sub: str | None = None) -> None:
     if "handler" in node or "defaults" in node:
         parser.set_defaults(**node.get("defaults", {}), **({"handler": node["handler"]} if "handler" in node else {}))
     def _add(tgt, names: tuple[str, ...], raw: dict) -> None:
-        kw = {k: (int if k == "type" and v == "int" else (argparse.SUPPRESS if k == "default" and v == "_SUPPRESS_" else v)) for k, v in raw.items()}
+        kw = {k: (int if k == "type" and v == "int" else (ap.SUPPRESS if k == "default" and v == "_SUPPRESS_" else v)) for k, v in raw.items()}
         if host_default is not None and names == ("-H", "--host") and kw.get("default") is None:
             kw["default"] = host_default
         tgt.add_argument(*names, **kw)
@@ -36,16 +30,25 @@ def _populate(parser: argparse.ArgumentParser, node: dict, *, host_default: str 
             _add(grp, names, kw)
     if subs := node.get("subs"):
         sp = parser.add_subparsers(dest=node["sub_dest"], required=bool(node.get("sub_req")))
-        for name, child in subs.items():
-            _populate(sp.add_parser(name, help=child.get("help")), child)
+        chosen = {only_sub: subs[only_sub]} if (only_sub and only_sub in subs) else subs
+        for name, child in chosen.items():
+            _populate(ap, sp.add_parser(name, help=child.get("help")), child)
 
-def build_parser(*, prog: str | None = None, brand: str | None = None) -> argparse.ArgumentParser:
+def build_parser(*, prog: str | None = None, brand: str | None = None, only_sub: str | None = None):
+    ap = _argparse()
+    class _LazyVersionAction(ap.Action):
+        def __init__(self, option_strings, dest=ap.SUPPRESS, default=ap.SUPPRESS, brand="LocezOS", help=None):
+            super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+            self._brand = brand
+        def __call__(self, parser, namespace, values, option_string=None):
+            print(f"✿ {self._brand} {_mod('config').locezos_version()}")
+            parser.exit()
     rp = prog or os.path.basename(sys.argv[0]) or "locezos"
     rb = brand or ("LocezOS" if rp == "locezos" else rp)
     desc = "✿ LocezOS — Declarative multi-host Gentoo system manager ✦" if rp == "locezos" else f"✿ {rb} — Declarative Gentoo system manager (powered by LocezOS) ✦"
-    p = argparse.ArgumentParser(prog=rp, description=desc)
+    p = ap.ArgumentParser(prog=rp, description=desc)
     p.add_argument("-V", "--version", action=_LazyVersionAction, brand=rb, help="Show LocezOS version and exit")
-    _populate(p, completions.CLI_SCHEMA, host_default=os.uname().nodename)
+    _populate(ap, p, completions.CLI_SCHEMA, host_default=os.uname().nodename, only_sub=only_sub)
     return p
 
 def _scan_globals(argv: list[str]) -> tuple[int | None, str, str | None]:
@@ -61,7 +64,7 @@ def _scan_globals(argv: list[str]) -> tuple[int | None, str, str | None]:
             return (None if t.startswith("-") else i), h, g
     return None, h, g
 
-def parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+def parse_cli_args(parser, argv: list[str]):
     norm, (idx, _, _) = list(argv), _scan_globals(argv)
     if idx is not None and norm[idx : idx + 2] == ["mix", "use"] and not any(t in ("-h", "--help") for t in norm[idx + 2 :]):
         opts, pos, sep = [], [], False
@@ -80,38 +83,43 @@ def parse_cli_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse
 def resolve_handler(handler_spec: str):
     mod, fn = handler_spec.split(":", 1)
     return globals()[fn] if mod == "cli" else getattr(_mod(mod), fn)
-
 def _load_ctx(garden: str | None):
     ctx = _mod("context").Context.from_cli(garden)
     if garden and not ctx.garden_root.is_dir():
         _mod("ui").die(f"garden directory not found: {ctx.garden_root}")
     return ctx
-
-def _try_dispatch_plugin(parser: argparse.ArgumentParser, argv: list[str]) -> int | None:
-    sub = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
+def _try_dispatch_plugin(parser, argv: list[str]) -> int | None:
     idx, host, garden = _scan_globals(argv)
-    if idx is None or (sub is not None and argv[idx] in sub.choices):
+    if idx is None:
+        return None
+    sub = next((a for a in parser._actions if isinstance(a, _argparse()._SubParsersAction)), None) if parser is not None else None
+    if argv[idx] in (sub.choices if sub is not None else completions.CLI_SCHEMA["subs"]):
         return None
     ctx, plugs = _load_ctx(garden), _mod("plugins")
     return plugs.run_plugin(ctx, host, p, argv[idx + 1 :]) if (p := plugs.find_plugin(ctx, argv[idx])) is not None else None
-
 def main(argv: list[str] | None = None) -> None:
     raw = sys.argv[1:] if argv is None else argv
     if raw in (["-V"], ["--version"]):
         cfg = _mod("config")
         print(f"✿ {cfg.BRAND} {cfg.locezos_version()}")
         return
-    parser = build_parser()
-    if (rc := _try_dispatch_plugin(parser, raw)) is not None:
-        sys.exit(rc)
-    args = parse_cli_args(parser, raw)
-    import subprocess
     try:
-        resolve_handler(args.handler)(_load_ctx(args.garden), args)
-    except subprocess.CalledProcessError as exc:
-        sys.exit(exc.returncode)
-
+        idx, _, _ = _scan_globals(raw)
+        if idx is not None and raw[idx] not in completions.CLI_SCHEMA["subs"]:
+            if (rc := _try_dispatch_plugin(None, raw)) is not None:
+                sys.exit(rc)
+            prog = os.path.basename(sys.argv[0]) or "locezos"
+            print(f"{prog}: error: unknown command '{raw[idx]}' (run '{prog} --help' for built-in commands)", file=sys.stderr)
+            sys.exit(2)
+        args = parse_cli_args(build_parser(only_sub=(raw[idx] if idx is not None else None)), raw)
+        import subprocess
+        try:
+            resolve_handler(args.handler)(_load_ctx(args.garden), args)
+        except subprocess.CalledProcessError as exc:
+            sys.exit(exc.returncode)
+    except ValueError as exc:
+        _mod("ui").die(str(exc))
 def __getattr__(name: str):
-    if mod := _COMPAT.get(name):
-        return getattr(_mod(mod), name)
+    if name == "argparse":
+        return _argparse()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

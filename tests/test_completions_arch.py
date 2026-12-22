@@ -98,7 +98,7 @@ class TestMultiShellCompletions(unittest.TestCase):
             self.assertIn("network", _vals(["--host", "mybox", "mix", "ui"], ""))
             self.assertEqual(_vals(["--host", "mybox", "mix", "overlay", "rm"], ""), ["guru"])
 
-            # mix use <atom> completes real supported USE flags (both positive and -negated!)
+            # mix use <atom> completes real supported USE flags (both positive and -negated!) + cat/pkg prefix!
             with mock.patch.object(
                 portage,
                 "query_package_use_flags",
@@ -106,6 +106,9 @@ class TestMultiShellCompletions(unittest.TestCase):
             ):
                 self.assertEqual(_vals(["mix", "use", "media-video/mpv"], "va"), ["vaapi"])
                 self.assertIn("-dvd", _vals(["mix", "use", "media-video/mpv"], "-dv"))
+            with mock.patch.object(completions, "_pkg_prefix", return_value=[("media-video/mpv", "MPV")]) as mp_mock:
+                self.assertEqual(_vals(["mix", "use"], "media-video/mp"), ["media-video/mpv"])
+                mp_mock.assert_called_once_with("mp", cat="media-video", limit=0)
 
             # Formatter: bash strips descriptions, fish/zsh preserve tab-separated descriptions
             sample = [("bloom", "Transform layers"), ("card", "Show card")]
@@ -189,6 +192,10 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
                 '[bad_rule]\nwhen = ["unknown_pred"]\nunknown_field = 1\n',
                 encoding="utf-8",
             )
+            (repo / "profiles" / "presets.toml").write_text(
+                '[broken]\nmixins = ["base", "no-such-mixin"]\nextra = 1\n',
+                encoding="utf-8",
+            )
 
             msgs = "\n".join(f"{sev}:{msg}" for sev, _, msg in mixins.lint_repo(ctx, repo, is_upstream=True))
             self.assertIn("ERROR:Portage profiles forbid '*/*' wildcards", msgs)
@@ -201,6 +208,8 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             self.assertIn("ERROR:unknown key 'unknown_key'", msgs)
             self.assertIn("ERROR:unknown hardware predicate 'unknown_pred'", msgs)
             self.assertIn("ERROR:unknown key 'unknown_field'", msgs)
+            self.assertIn("ERROR:preset references unknown mixin 'no-such-mixin'", msgs)
+            self.assertIn("ERROR:unknown key 'extra'", msgs)
 
         real_ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
         self.assertEqual(mixins.lint_repo(real_ctx, config.REPO_ROOT, is_upstream=True), [])

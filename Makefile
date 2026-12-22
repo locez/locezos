@@ -5,7 +5,7 @@ SKILLSDIR ?=
 SUDO      := $(shell [ $$(id -u) -eq 0 ] || echo sudo)
 CLI       := ./bin/locezos --host $(HOST)
 
-.PHONY: help install install-skills _install-skills-auto completions test lint mixins card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check verify context
+.PHONY: help install install-skills _install-skills-auto completions test bench lint mixins card status bloom bloom-dry bloom-diff weave weave-world prune diff gather seal crossdev crossdev-dry check verify context
 
 help:
 	@$(CLI) --help
@@ -15,6 +15,9 @@ completions:
 
 test:
 	@PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+bench:
+	@PYTHONPATH=src python3 tests/bench_perf.py
 
 lint:
 	@$(CLI) lint --strict
@@ -90,6 +93,9 @@ bloom:
 
 bloom-dry:
 	@$(CLI) bloom --dry-run
+
+bloom-diff:
+	@$(CLI) bloom --dry-run --diff
 
 weave:
 	@$(CLI) weave

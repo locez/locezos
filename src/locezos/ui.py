@@ -21,11 +21,9 @@ PALETTE: dict[str, tuple[str, str]] = {
 
 def paint(style: str, text: str) -> str:
     return f"{PALETTE[style][0 if IS_TRUECOLOR else 1]}{text}\033[0m" if IS_TTY and style in PALETTE else text
-
 def banner(text: str) -> None:
     inner, bar = f"  {text}  ", "─" * (len(text) + 4)
     print(f"{paint('petal', f'╭{bar}╮')}\n{paint('petal', '│')}{paint('sakura', inner)}{paint('petal', '│')}\n{paint('petal', f'╰{bar}╯')}")
-
 def heading(title: str) -> None:
     print(paint("sakura", f"✦ {title}"))
 def ok(msg: str) -> None:
@@ -39,13 +37,11 @@ def info(msg: str) -> None:
 def die(msg: str, code: int = 1) -> None:
     print(paint("coral", f"✖ Error: {msg}"), file=sys.stderr)
     sys.exit(code)
-
 def print_unified_diff(from_lines: list[str], to_lines: list[str], fromfile: str, tofile: str) -> None:
     import difflib
     for line in difflib.unified_diff(from_lines, to_lines, fromfile=fromfile, tofile=tofile):
         st = "bold" if line.startswith(("+++", "---")) else ("mint" if line.startswith("+") else ("coral" if line.startswith("-") else ("star" if line.startswith("@@") else "")))
         print(paint(st, line) if st else line, end="")
-
 def show_unified_diff(ctx: Context, src: Path, dst: Path) -> None:
     src_l = src.read_text(errors="replace").splitlines(keepends=True)
     dst_l, ff = (dst.read_text(errors="replace").splitlines(keepends=True), str(dst)) if dst.is_file() else ([], f"{dst} (missing)")

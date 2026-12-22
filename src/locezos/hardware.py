@@ -41,14 +41,12 @@ def _read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-
 def _scandir_entries(path: Path) -> list[os.DirEntry[str]]:
     try:
         with os.scandir(path) as it:
             return sorted(it, key=lambda e: e.name)
     except OSError:
         return []
-
 def cpu_flags_from_procinfo(arch: str, cpuinfo_text: str) -> str | None:
     if not (spec := {"amd64": ("flags", _X86_ID, _X86_ALIAS, "CPU_FLAGS_X86"), "arm64": ("Features", _ARM_ID, _ARM_ALIAS, "CPU_FLAGS_ARM")}.get(arch)):
         return None
@@ -60,7 +58,6 @@ def cpu_flags_from_procinfo(arch: str, cpuinfo_text: str) -> str | None:
                 mapped.add("mmxext")
             return f'{var}="{" ".join(sorted(mapped))}"' if mapped else None
     return None
-
 def recommend_portage_jobs(cpu_threads: int, ram_gib: float) -> tuple[int, int]:
     threads = max(1, cpu_threads)
     if ram_gib <= 0:
@@ -68,7 +65,6 @@ def recommend_portage_jobs(cpu_threads: int, ram_gib: float) -> tuple[int, int]:
         return mj, min(mj, 2)
     mj = max(1, min(threads, max(1, int(ram_gib // 2))))
     return mj, (1 if ram_gib < 4.0 else min(mj, 4))
-
 def _detect_container() -> bool:
     return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
 
@@ -114,7 +110,6 @@ def probe_hardware(arch: str, *, proc_root: Path = Path("/proc"), sys_root: Path
 
 def load_hardware_rules(ctx: Context) -> dict[str, dict]:
     return system.load_merged_toml(ctx, "profiles/hardware.toml")
-
 def _eval_atom_pred(pred: str, hw: HardwareProfile, selected: set[str], preset_mode: bool) -> bool:
     p = pred.strip()
     if p.startswith("not:"):
@@ -133,7 +128,6 @@ def _eval_atom_pred(pred: str, hw: HardwareProfile, selected: set[str], preset_m
         return math.isfinite(num) and (0 < hw.ram_gib <= num if key == "ram_le" else hw.ram_gib >= num)
     ops = {"arch": lambda v: hw.arch == v, "cpu": lambda v: hw.cpu_vendor == v, "gpu": lambda v: v in hw.gpu_vendors, "any_gpu": lambda v: bool({x.strip() for x in v.split(",") if x.strip()} & set(hw.gpu_vendors)), "mixin": lambda v: v in selected}
     return ops[key](val) if key in ops else False
-
 def evaluate_hardware_rules(ctx: Context, hw: HardwareProfile, *, selected_mixins: list[str], preset_mode: bool) -> HardwareTuning:
     selected, add_m, add_p, add_u, add_s, notes = set(selected_mixins), [], [], [], [], []
     for name, rule in load_hardware_rules(ctx).items():

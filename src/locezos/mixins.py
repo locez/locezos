@@ -23,7 +23,7 @@ PRIVACY_PATTERNS = (
     ("RFC1918 LAN IP", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
     ("UUID", re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")),
 )
-_KEYS = {k: frozenset(v.split()) for k, v in (("mixin", "tier arches overlays binpkg_friendly services open_tcp open_udp forward_policy summary"), ("hw", "when mixins packages package_use services note"), ("net", "ssh_port open_tcp_ports open_udp_ports forward_policy"), ("garden", "ssh port alias local"))}
+_KEYS = {k: frozenset(v.split()) for k, v in (("mixin", "tier arches overlays binpkg_friendly services open_tcp open_udp forward_policy summary"), ("hw", "when mixins packages package_use services note"), ("net", "ssh_port open_tcp_ports open_udp_ports forward_policy"), ("garden", "ssh port alias local"), ("preset", "mixins summary"))}
 MixinInfo = make_dataclass("MixinInfo", [("name", str), ("path", Path), ("source", str), ("parent_ref", str), ("tier", str), ("arches", tuple[str, ...]), ("overlays", tuple[str, ...]), ("binpkg_friendly", bool), ("services", tuple[str, ...]), ("summary", str), ("overrides_upstream", bool, False)], frozen=True)
 
 def load_manifest(root: Path) -> dict[str, dict]:
@@ -85,14 +85,12 @@ def _read_toml(path: Path, rel: str, issues: list[tuple[str, str, str]]) -> dict
     except tomllib.TOMLDecodeError as exc:
         issues.append(("ERROR", rel, f"invalid TOML syntax: {exc}"))
         return None
-
 def _check_net(tbl: dict, loc: str, tcp_k: str, udp_k: str, issues: list[tuple[str, str, str]], *, check_ssh: bool = False) -> None:
     if check_ssh and "ssh_port" in tbl and not _port_int(tbl["ssh_port"]):
         issues.append(("ERROR", loc, f"invalid ssh_port {tbl['ssh_port']!r} (expected integer 1-65535)"))
     issues.extend(("ERROR", loc, f"invalid {k} {tbl[k]!r} (expected list of ports/ranges)") for k in (tcp_k, udp_k) if k in tbl and (not isinstance(tbl[k], list) or any(isinstance(p, bool) or not config.validate_port_spec(str(p)) for p in tbl[k])))
     if "forward_policy" in tbl and tbl["forward_policy"] not in ("drop", "accept"):
         issues.append(("ERROR", loc, f"invalid forward_policy {tbl['forward_policy']!r} (expected 'drop' or 'accept')"))
-
 def _iter_tables(tbl: dict, allowed: frozenset[str], loc_fmt: str, issues: list[tuple[str, str, str]], kind: str):
     for name, val in tbl.items():
         loc = loc_fmt.format(name)
@@ -101,7 +99,6 @@ def _iter_tables(tbl: dict, allowed: frozenset[str], loc_fmt: str, issues: list[
             continue
         issues.extend(("ERROR", loc, f"unknown key {k!r} (allowed: {', '.join(sorted(allowed))})") for k in sorted(set(val) - allowed))
         yield name, val, loc
-
 def _valid_hw_atom(pred: str) -> bool:
     p = pred.strip().removeprefix("not:").strip()
     if p in HARDWARE_SIMPLE_PREDS:
@@ -173,7 +170,14 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
         _check_net(meta, loc, "open_tcp", "open_udp", issues)
     if is_upstream:
         issues.extend(("ERROR", f"profiles/mixins/{n}", "mixin directory is missing from profiles/mixins.toml") for n in actual if n not in (manifest or {}))
-        issues.extend(("ERROR", f"INIT_PRESETS[{pr}]", f"preset references unknown mixin '{m}'") for pr, ms in config.INIT_PRESETS.items() for m in ms if m not in actual)
+    known_mixins = set(actual) | ({p.name for p in _dirs(ctx.framework_root / "profiles/mixins")} if not is_upstream else set())
+    for _, pcfg, loc in _iter_tables(_read_toml(root / "profiles/presets.toml", "profiles/presets.toml", issues) or {}, _KEYS["preset"], "profiles/presets.toml[{}]", issues, "preset entry"):
+        if not (_str_list(pcfg.get("mixins")) and pcfg["mixins"]):
+            issues.append(("ERROR", loc, "preset must declare a non-empty 'mixins' list of strings"))
+        else:
+            issues.extend(("ERROR", loc, f"preset references unknown mixin '{m}'") for m in pcfg["mixins"] if m not in known_mixins)
+        if "summary" in pcfg and not isinstance(pcfg["summary"], str):
+            issues.append(("ERROR", loc, f"invalid summary {pcfg['summary']!r} (expected string)"))
     for _, rule, loc in _iter_tables(_read_toml(root / "profiles/hardware.toml", "profiles/hardware.toml", issues) or {}, _KEYS["hw"], "profiles/hardware.toml[{}]", issues, "hardware rule"):
         if not isinstance(rule.get("when"), list):
             issues.append(("ERROR", loc, "hardware rule must be a table with a 'when' list"))

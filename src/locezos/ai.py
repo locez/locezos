@@ -29,10 +29,8 @@ def _git_summary(repo_dir: Path, v2: str | None) -> dict[str, object]:
         return {"is_git": False, "dirty_files": [], "diff_stat": ""}
     dirty = [f"{p[0] if p[0] == '?' else p[1]} {p[-1]}" if len(p := ln.split()) > 1 else ln for ln in v2.splitlines() if ln and not ln.startswith("#")]
     return {"is_git": True, "dirty_files": dirty, "diff_stat": (system.git_out(repo_dir, "diff", "--stat") or "").strip() if dirty else ""}
-
 _git_block = lambda ctx, v2: {"garden": _git_summary(ctx.garden_root, v2.get(ctx.garden_root)), **({"framework": _git_summary(ctx.framework_root, v2.get(ctx.framework_root))} if ctx.is_split_garden else {})}
 _drift_dict = lambda ctx, st, *, hooks=False: {"portage": st["portage"], "etc": layers.etc_change_dicts(ctx, st["etc"]), **({"etc_hooks": [h.label for h in st["etc_hooks"]]} if hooks else {}), "services_pending": [asdict(r) for r in st["services"] if not r.is_ok], "eselect_pending": [asdict(r) for r in st["eselect"] if not r.is_ok], "kernel_state": st["kernel"].state}
-
 def collect_context_snapshot(ctx: Context, spec: HostSpec, *, include_doctor: bool = True, probe_local: bool = True) -> dict[str, object]:
     gprocs, fproc = doctor.spawn_probes(ctx, want_git=True, want_failed=include_doctor)
     host_arch, is_local = mix_ops.detect_host_arch(ctx, spec), spec.host == os.uname().nodename
@@ -73,7 +71,6 @@ def run_verify(ctx: Context, spec: HostSpec, *, check_weave: bool = False, stric
             weave_res = {"ran": True, "ok": weave_ok, "returncode": cp.returncode, "command": " ".join(cmd), "output_tail": [l for l in (cp.stdout + "\n" + cp.stderr).splitlines() if l.strip()][-25:], "note": "Reflects currently synced /etc/portage; run 'bloom portage' first if profile changed" if st["portage"] else None}
     git_v2, _ = doctor.drain_probes(gprocs, None)
     return {"ok": lint_ok and weave_ok, "host": spec.host, "lint": {"ok": lint_ok, "strict": strict_lint, "errors": le, "warnings": lw, "issues": issues}, "bloom_plan": _drift_dict(ctx, st, hooks=True), "weave_check": weave_res, "git": _git_block(ctx, git_v2)}
-
 def cmd_context(ctx: Context, args: argparse.Namespace) -> None:
     snap = collect_context_snapshot(ctx, spec := system.resolve_host(ctx, args.host), include_doctor=not args.no_doctor, probe_local=not args.no_probe)
     if args.json:
@@ -85,7 +82,6 @@ def cmd_context(ctx: Context, args: argparse.Namespace) -> None:
     ui.ok(f"Mixins     {', '.join(snap['active_mixins']) or '(none)'}\n  Packages   +{len(pkgs['host_added'])} host · -{len(pkgs['host_excluded'])} excl · @profile {pkgs['profile_count']} · world {pkgs['world_count']}")  # type: ignore[arg-type]
     ui.ok(f"Network    ssh={net['effective_ssh_port']} · tcp={','.join(net['effective_tcp_ports'])} · fwd={net['effective_forward_policy']}")
     ui.info("Tip: pass '--json' to emit the complete structured snapshot for AI agents.")
-
 def cmd_verify(ctx: Context, args: argparse.Namespace) -> None:
     rep = run_verify(ctx, spec := system.resolve_host(ctx, args.host), check_weave=args.weave, strict_lint=not args.no_strict)
     if args.json:
@@ -100,7 +96,12 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> None:
             for i in li["issues"]:
                 (ui.fail if i["severity"] == "ERROR" else ui.warn)(f"[{i['repo']}] {i['location']}: {i['message']}")
         ui.heading("2. Dry-Run Bloom Impact")
-        rows = [(ui.warn, f"portage  {c}") for c in bp["portage"][:12]] + [(ui.warn, f"etc      [{c['action']}] {c['dst']}" + (f" <- {c['src']}" if c["src"] else "")) for c in bp["etc"][:15]] + [(ui.info, f"hook     {h}") for h in bp["etc_hooks"]] + [(ui.warn, f"service  [{'DISABLE' if s['want_disable'] else 'ENABLE'}] ({'user' if s['is_user'] else 'system'}) {s['unit']} ({s['state']})") for s in bp["services_pending"]]
+        rows = [
+            *((ui.warn, f"portage  {c}") for c in bp["portage"][:12]),
+            *((ui.warn, f"etc      [{c['action']}] {c['dst']}" + (f" <- {c['src']}" if c["src"] else "")) for c in bp["etc"][:15]),
+            *((ui.info, f"hook     {h}") for h in bp["etc_hooks"]),
+            *((ui.warn, f"service  [{'DISABLE' if s['want_disable'] else 'ENABLE'}] ({'user' if s['is_user'] else 'system'}) {s['unit']} ({s['state']})") for s in bp["services_pending"]),
+        ]
         if not rows and not bp["eselect_pending"] and bp["kernel_state"] != "SEED":
             ui.ok("No pending config changes (already in full bloom)")
         else:

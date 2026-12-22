@@ -340,12 +340,19 @@ class TestHardwareProbeAndSmartInit(unittest.TestCase):
                 mixins.cmd_mixins(ctx, argparse.Namespace(arch=None, tier=None, pure=False))
             self.assertIn("homelab", mbuf.getvalue())
 
-            # 2) --from clones mixin stack & host.toml defaults, and --with-overlays auto-declares overlays
-            clone_ns = argparse.Namespace(**{**vars(init_ns), "host": "node2", "init_host": "node2", "preset": "server", "from_host": "node1", "ssh_port": 22})
+            # 2) --from clones mixin stack & host.toml defaults (preserving explicit forward_policy & self-clone --force)
+            (garden / "hosts/node1/host.toml").write_text('[network]\nssh_port = 2222\nforward_policy = "drop"\n', encoding="utf-8")
+            clone_ns = argparse.Namespace(**{**vars(init_ns), "host": "node2", "init_host": "node2", "preset": "server", "from_host": "node1", "ssh_port": 2200})
             with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
                 init_host.cmd_init(ctx, clone_ns)
             self.assertIn("locezos:mixins/containers", (garden / "profiles/hosts/node2/parent").read_text(encoding="utf-8"))
-            self.assertIn("ssh_port = 2222", (garden / "hosts/node2/host.toml").read_text(encoding="utf-8"))
+            n2_toml = (garden / "hosts/node2/host.toml").read_text(encoding="utf-8")
+            self.assertIn("ssh_port = 2200", n2_toml)
+            self.assertIn('forward_policy = "drop"', n2_toml)
+            self_ns = argparse.Namespace(**{**vars(init_ns), "host": "node1", "init_host": "node1", "from_host": "node1", "ssh_port": 22, "force": True})
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, self_ns)
+            self.assertIn('forward_policy = "drop"', (garden / "hosts/node1/host.toml").read_text(encoding="utf-8"))
 
             ov_ns = argparse.Namespace(**{**vars(init_ns), "host": "gamer", "init_host": "gamer", "mixins": "binpkg,base,gaming", "ssh_port": 22, "with_overlays": True})
             with (

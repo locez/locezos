@@ -77,21 +77,18 @@ CLI_SCHEMA: dict = {
 def _die(msg: str) -> None:
     print(f"✖ Error: {msg}", file=sys.stderr)
     raise SystemExit(1)
-
 def _read(path: str) -> str:
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read()
     except OSError:
         return ""
-
 def _scan(path: str, *, dirs: bool = True, exts: tuple[str, ...] | None = None, skip_dot: bool = False) -> list[str]:
     try:
         with os.scandir(path) as it:
             return sorted(e.name for e in it if (not skip_dot or not e.name.startswith(".")) and (e.is_dir() if dirs else e.is_file()) and (exts is None or e.name.endswith(exts)))
     except OSError:
         return []
-
 def _resolve_garden(explicit: str | None, fw: str) -> str:
     if explicit or (explicit := os.environ.get("LOCEZOS_GARDEN", "").strip()):
         return os.path.realpath(os.path.expanduser(explicit))
@@ -116,25 +113,35 @@ _vopts = lambda n: {s: kw for ns, kw in _nargs(n) if ns[0].startswith("-") and k
 
 def _mixin_pkgs(fw: str, g: str, name: str) -> list[str]:
     mroots = {r: os.path.realpath(os.path.join(r, "profiles", "mixins")) for r in (fw, g)}
-    start, srepo = next(((p, r) for r in ((g, fw) if g != fw else (fw,)) if os.path.isdir(p := os.path.join(mroots[r], name))), ("", ""))
+    start = next((p for r in ((g, fw) if g != fw else (fw,)) if os.path.isdir(p := os.path.join(mroots[r], name))), "")
     if not start:
         return []
-    up, gp, rev, seen = "locezos:mixins/", (f"{_grepo(g)}:mixins/" if g != fw else None), [], set()
-    def _walk(cur: str, repo: str) -> None:
-        if cur in seen:
-            return
-        seen.add(cur)
-        rev.append(cur)
-        refs = []
+    up, gp, sreal = "locezos:mixins/", (f"{_grepo(g)}:mixins/" if g != fw else None), os.path.realpath(start)
+    order, visited = [], {sreal}
+    def _parents(cur: str) -> list[str]:
+        repo = fw if cur.startswith(mroots[fw] + os.sep) else g
+        out = []
         for ln in _lines(os.path.join(cur, "parent")):
             tr, raw = (fw, os.path.join(mroots[fw], ln[len(up):])) if ln.startswith(up) else ((g, os.path.join(mroots[g], ln[len(gp):])) if (gp and ln.startswith(gp)) else ((repo, os.path.join(mroots[repo], ln[13:])) if ln.startswith("../../mixins/") else ((repo, os.path.join(cur, ln)) if (ln.startswith("../") and not ln.startswith("../../")) else ("", ""))))
             if tr and os.path.isdir(tgt := os.path.realpath(raw)) and tgt.startswith(mroots[tr] + os.sep):
-                refs.append((tgt, tr))
-        for tgt, tr in reversed(refs):
-            _walk(tgt, tr)
-    _walk(os.path.realpath(start), srepo)
+                out.append(tgt)
+        return out
+    def _walk(cur: str) -> None:
+        if cur in visited:
+            return
+        visited.add(cur)
+        for tgt in _parents(cur):
+            _walk(tgt)
+        order.append(cur)
+    for tgt in _parents(sreal):
+        if tgt in visited:
+            if tgt in order:
+                order.remove(tgt)
+                order.append(tgt)
+        else:
+            _walk(tgt)
     pkgs: list[str] = []
-    for d in reversed(rev):
+    for d in (*order, sreal):
         for ln in _lines(os.path.join(d, "packages")):
             pkgs = [p for p in pkgs if p != ln[1:]] if ln.startswith("-") else ([*pkgs, ln] if ln not in pkgs else pkgs)
     return pkgs
@@ -158,8 +165,34 @@ def _overlays() -> list[str]:
 def _portage():
     import importlib
     return importlib.import_module(".portage", __package__)
-
 def _pkg_prefix(query: str, *, cat: str | None = None, limit: int = 80) -> list[tuple[str, str]]:
+    try:
+        st = os.stat("/var/cache/eix/portage.eix")
+        hdr, key = f"# {st.st_mtime_ns}:{st.st_size}\n".encode(), (f"{cat}/{query}" if cat else query).encode("utf-8")
+        path = os.path.join(_cdir(), "pkg-by-cat.tsv" if cat else "pkg-by-name.tsv")
+        import mmap
+        with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            if mm[: (hl := len(hdr))] == hdr:
+                lo, hi, sz = hl, len(mm), len(mm)
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    pos = sz if (nl := mm.find(b"\n", mid)) < 0 else nl + 1
+                    end = mm.find(b"\n", pos) if pos < sz else -1
+                    lo, hi = (pos, hi) if (pos < sz and mm[pos : sz if end < 0 else end] < key) else (lo, mid)
+                pos, out = (hl if (p := mm.rfind(b"\n", hl, lo)) < 0 else p + 1), []
+                while pos < sz:
+                    end = mm.find(b"\n", pos)
+                    line, pos = mm[pos : sz if end < 0 else end], (sz if end < 0 else end + 1)
+                    if line >= key:
+                        if not line.startswith(key):
+                            break
+                        p = line.decode("utf-8", "replace").split("\t", 1 if cat else 2)
+                        out.append((p[-2], p[-1]))
+                        if limit and len(out) >= limit:
+                            break
+                return out
+    except (OSError, ValueError):
+        pass
     return _portage().pkg_index_search(query, cat=cat, prefix=True, limit=limit)
 
 def _use_flags(atom: str) -> list[tuple[str, bool, str]]:
@@ -188,7 +221,7 @@ def _use_flags(atom: str) -> list[tuple[str, bool, str]]:
             kv = dict(ln.split("=", 1) for ln in txt.splitlines() if ln.startswith(("IUSE=", "KEYWORDS=")))
             ver, rev = (rp[0], int(rp[1])) if ("-r" in (v := fn[len(pfx):-7]) and (rp := v.rsplit("-r", 1))[1].isdigit()) else (v, 0)
             m = _PVR_RE.match(ver)
-            vk = (tuple(int(x) for x in m.group(1).split(".")), m.group(2), tuple((_RANK[k], int(n) if n else 0) for k, n in _SUF_RE.findall(m.group(3))), rev) if m else ((0,), "", (), rev)
+            vk = (tuple(int(x) for x in m.group(1).split(".")), m.group(2), (*((_RANK[k], int(n) if n else 0) for k, n in _SUF_RE.findall(m.group(3))), (0, 0)), rev) if m else ((0,), "", ((0, 0),), rev)
             cand = (vk, kv.get("IUSE", ""), rloc)
             ba = cand if (ba is None or vk > ba[0]) else ba
             bv = cand if (arch in kv.get("KEYWORDS", "").split() and (bv is None or vk > bv[0])) else bv
@@ -218,7 +251,6 @@ def _walk_state(prev: list[str]) -> tuple[dict, list[str], list[str], str | None
         else:
             pos.append(tok)
     return node, path, pos, pend, hv, gv, used
-
 def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str) -> list[tuple[str, str]]:
     if opt in ("-H", "--host", "--from"):
         return [(h, "Host") for h in _hosts(g) if h.startswith(cur)]
@@ -238,11 +270,9 @@ def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str) -> list[tuple[str
     if opt in ("-G", "--garden", "--ssh-key"):
         return [(FILE_DIRECTIVE, "")]
     return [(str(c), "") for c in kw["choices"] if str(c).startswith(cur)] if (kw := _vopts(node).get(opt)) and kw.get("choices") else []
-
 def _cats_short(cur: str) -> list[tuple[str, str]]:
     cats = {c for r in _scan("/var/db/repos") for c in _lines(os.path.join("/var/db/repos", r, "profiles", "categories"))}
     return [(f"{c}/", "Category") for c in sorted(cats) if f"{c}/".startswith(cur)] + (_pkg_prefix(cur, limit=80) if len(cur) >= 2 else [])
-
 def _use_cands(pos: list[str], cur: str) -> list[tuple[str, str]]:
     used_b, neg, bp = {f.lstrip("-") for f in pos[1:]}, cur.startswith("-"), cur.lstrip("-")
     return [(f"-{fl}" if neg else fl, f"{d} ({'default:on' if on else 'default:off'})" if d else ("default:on" if on else "default:off")) for fl, on, d in _use_flags(pos[0]) if fl not in used_b and fl.startswith(bp)]
@@ -285,7 +315,12 @@ def compute_completions(prev_tokens: list[str], cur: str, *, framework_root=None
         if sub == "ui" and not pos:
             return [(v, d) for v, d in (("find", "Search & add"), ("packages", "Host overrides"), ("use", "package.use"), ("services", "Systemd units"), ("network", "Firewall & SSH"), ("overlays", "Overlays")) if v.startswith(cur)] + [(m, "Customize mixin") for m in _mixins(fw, g) if m.startswith(cur)]
         if sub == "use":
-            return (_pkg_prefix(*reversed(cur.split("/", 1)), limit=0) if "/" in cur else _cats_short(cur)) if not pos else _use_cands(pos, cur)
+            if pos:
+                return _use_cands(pos, cur)
+            if "/" in cur:
+                cat, pkg = cur.split("/", 1)
+                return _pkg_prefix(pkg, cat=cat, limit=0)
+            return _cats_short(cur)
         if sub == "service":
             dirs = ("/usr/lib/systemd/user", "/etc/systemd/user") if "--user" in used else ("/usr/lib/systemd/system", "/etc/systemd/system")
             return [(v, d) for v, d in (("enable", "Enable unit"), ("disable", "Disable unit"), ("rm", "Remove override")) if v.startswith(cur)] if not pos else [(u, "Systemd unit") for u in sorted({u for d in dirs for u in _scan(d, dirs=False, exts=(".service", ".socket", ".timer", ".target"))}) if u not in set(pos[1:]) and u.startswith(cur)]

@@ -23,17 +23,14 @@ def _parse_git_porcelain_v2(output: str) -> tuple[int, int, int]:
         elif ln and not ln.startswith("#"):
             dirty += 1
     return dirty, ahead, behind
-
 def spawn_probes(ctx: Context, *, want_git: bool = True, want_failed: bool = True) -> tuple[dict[Path, subprocess.Popen], subprocess.Popen | None]:
     gp = {r: subprocess.Popen(["git", "-C", str(r), "status", "--porcelain=v2", "--branch"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _, r, _ in ctx.repo_roots if (r / ".git").exists()} if want_git and shutil.which("git") else {}
     fp = subprocess.Popen(["systemctl", "--failed", "--no-legend", "--plain"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) if want_failed and shutil.which("systemctl") else None
     return gp, fp
-
 def drain_probes(gprocs: dict[Path, subprocess.Popen], fproc: subprocess.Popen | None) -> tuple[dict[Path, str | None], list[str] | None]:
     gmap = {r: (out if p.returncode == 0 else None) for r, p in gprocs.items() for out, _ in [p.communicate()]}
     failed = [l.split()[0] for l in fproc.communicate()[0].splitlines() if l.strip()] if fproc is not None else None
     return gmap, (failed if (fproc is not None and fproc.returncode == 0) else None)
-
 def _check_git(label: str, repo_dir: Path, prog: str, raw: str | None, precomputed: bool) -> DoctorCheck:
     if not (repo_dir / ".git").exists() or not shutil.which("git"):
         return DoctorCheck(f"git:{label}", "ok", f"{label} ({repo_dir}) — not a git checkout")
@@ -42,7 +39,6 @@ def _check_git(label: str, repo_dir: Path, prog: str, raw: str | None, precomput
     dirty, ahead, behind = _parse_git_porcelain_v2(out)
     notes = [s for n, s in ((dirty, f"{dirty} uncommitted change(s)"), (ahead, f"{ahead} commit(s) ahead"), (behind, f"{behind} commit(s) behind origin")) if n]
     return DoctorCheck(f"git:{label}", "warn", f"{label}: {', '.join(notes)}", f"{prog} update" if behind and not dirty else f"git -C {repo_dir} status") if notes else DoctorCheck(f"git:{label}", "ok", f"{label} is clean and up to date")
-
 def _unread_news_count(portage_dst: Path) -> int | None:
     if not (nd := Path("/var/lib/gentoo/news")).is_dir():
         return None
@@ -54,7 +50,14 @@ def _unread_news_count(portage_dst: Path) -> int | None:
             repos = {e.name[5:-7] for e in os.scandir(nd) if e.name.startswith("news-") and e.name.endswith(".unread")}
         except OSError:
             return None
-    return sum(len(p.read_text(encoding="utf-8", errors="replace").split()) for r in repos if (p := nd / f"news-{r}.unread").is_file())
+    total = 0
+    try:
+        for r in repos:
+            if (p := nd / f"news-{r}.unread").is_file():
+                total += len(p.read_text(encoding="utf-8", errors="replace").split())
+    except OSError:
+        return None
+    return total
 
 def run_doctor_checks(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/etc"), git_outputs: dict[Path, str | None] | None = None, failed_units: list[str] | None = None) -> list[DoctorCheck]:
     gprocs, fproc = spawn_probes(ctx, want_git=git_outputs is None, want_failed=failed_units is None)

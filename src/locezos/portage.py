@@ -27,15 +27,10 @@ def _dir_names(path: Path) -> list[str]:
         return [e.name for e in os.scandir(path) if e.is_dir()]
     except OSError:
         return []
-
 def _excluded(name: str, rel_px: str, is_dir: bool, excludes: tuple[str, ...]) -> bool:
     return any((is_dir and name == p[:-1]) if p.endswith("/") else (fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_px, p)) for p in excludes)
-
 def _walk_entries(root: Path, excludes: tuple[str, ...], prefix: Path | None = None) -> dict[Path, tuple[bool, str | int, Path]]:
-    out: dict[Path, tuple[bool, str | int, Path]] = {}
-    if not root.is_dir():
-        return out
-    stack = [(str(root), prefix or Path())]
+    out, stack = {}, [(str(root), prefix or Path())] if root.is_dir() else []
     while stack:
         cur, rbase = stack.pop()
         try:
@@ -54,7 +49,6 @@ def _walk_entries(root: Path, excludes: tuple[str, ...], prefix: Path | None = N
         except OSError:
             continue
     return out
-
 def _plan_file_sync(label: str, src: Path, dst: Path) -> list[str]:
     if not dst.is_file():
         return [f"{label}: [NEW]    {src.name}"]
@@ -62,7 +56,6 @@ def _plan_file_sync(label: str, src: Path, dst: Path) -> list[str]:
         return [] if src.stat().st_size == dst.stat().st_size and filecmp.cmp(src, dst, shallow=False) else [f"{label}: [UPDATE] {src.name}"]
     except OSError:
         return [f"{label}: [CHECK]  {src.name}"]
-
 def _plan_dir_sync(label: str, srcs: list[Path], dst: Path, *, excludes: tuple[str, ...] = (), prefix_name: bool = False) -> list[str]:
     if not dst.is_dir():
         return [] if not srcs else [f"[NEW]    {dst}/"]
@@ -85,10 +78,8 @@ def _plan_dir_sync(label: str, srcs: list[Path], dst: Path, *, excludes: tuple[s
             except OSError:
                 changes.append(f"{label}: [CHECK]  {rel.as_posix()}")
     return changes
-
 def managed_repos(ctx: Context) -> list[tuple[str, Path, Path]]:
     return [(ctx.repo_dst.name, ctx.framework_root, ctx.repo_dst), *([(ctx.garden_repo_name, ctx.garden_root, ctx.garden_repo_dst)] if ctx.is_split_garden else [])]
-
 def repos_conf_dirs(spec: HostSpec) -> list[Path]:
     return [b / "repos.conf" for b in (spec.host_dir, *reversed(spec.common_dirs[1:]), *reversed(spec.active_mixins), *spec.common_dirs[:1]) if (b / "repos.conf").is_dir()]
 
@@ -120,13 +111,11 @@ def _plan_portage_ops(ctx: Context, spec: HostSpec) -> tuple[list[str], list[tup
 
 def plan_portage(ctx: Context, spec: HostSpec) -> list[str]:
     return _plan_portage_ops(ctx, spec)[0]
-
 def _rsync(srcs: list[str], dst: Path, *, excludes: tuple[str, ...] = (), is_file: bool = False) -> None:
     if not is_file:
         system.run(["mkdir", "-p", str(dst)], sudo=True)
     excl = [a for p in excludes for a in ("--exclude", p)]
     system.run(["rsync", "-rlpci", *([] if is_file else ["--delete"]), *excl, "--chown=root:root", "--chmod=" + ("F644" if is_file else "D755,F644"), *srcs, str(dst) if is_file else f"{dst}/"], sudo=True)
-
 def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool) -> bool:
     ui.heading(f"Portage ({'preview, ' if dry_run else ''}host={spec.host})")
     changes, ops = _plan_portage_ops(ctx, spec)
@@ -166,23 +155,20 @@ def _portage_set_query(set_name: str):
         return load_default_config(portage_api.config(), trees["/"]).getSetAtoms(set_name), trees["/"]["vartree"].dbapi
     except Exception:
         return None
-
 def preserved_rebuild_atoms() -> list[str]:
     reg = Path("/var/lib/portage/preserved_libs_registry")
     try:
         if reg.stat().st_size <= 2:
             return []
-    except OSError:
-        return []
-    try:
         import json
         if not json.loads(reg.read_text(encoding="utf-8", errors="replace")):
             return []
+    except OSError:
+        return []
     except Exception:
         pass
     res = _portage_set_query("preserved-rebuild")
     return sorted(str(a) for a in res[0]) if res is not None else []
-
 def _parse_repos_locations(portage_dst: Path) -> dict[str, Path]:
     rc = portage_dst / "repos.conf"
     files = [rc] if rc.is_file() else (sorted(rc.glob("*.conf")) if rc.is_dir() else [])
@@ -197,36 +183,34 @@ def _parse_repos_locations(portage_dst: Path) -> dict[str, Path]:
                 if k == "location" and v:
                     repos[sec] = Path(v)
     return repos
-
 def _fast_load_profile(portage_dst: Path) -> tuple[set[str], list[str]] | None:
     mp, vdb = (portage_dst / "make.profile").resolve(), Path("/var/db/pkg")
     if not (mp.is_dir() and vdb.is_dir()):
         return None
-    repos, rev_order, seen, ok = _parse_repos_locations(portage_dst), [], set(), True
-    def _walk(d: Path) -> None:
+    repos, ok = _parse_repos_locations(portage_dst), True
+    def _parents(d: Path) -> list[Path]:
         nonlocal ok
-        if d in seen or not d.is_dir():
-            return
-        seen.add(d)
-        rev_order.append(d)
-        parents = []
+        if not ok or not d.is_dir():
+            return []
+        out = []
         for ln in config.read_entries(d / "parent"):
             if ":" in ln:
                 rn, rel = ln.split(":", 1)
                 if rn not in repos:
                     ok = False
-                    return
-                parents.append((repos[rn] / "profiles" / rel).resolve())
+                    return []
+                p = (repos[rn] / "profiles" / rel).resolve()
             else:
-                parents.append((d / ln).resolve())
-        for p in reversed(parents):
-            _walk(p)
-    _walk(mp)
+                p = (d / ln).resolve()
+            if p.is_dir():
+                out.append(p)
+        return out
+    order = [*system.walk_profile_dag(mp, _parents), mp]
     if not ok:
         return None
     lcache: dict[Path, bool] = {}
     prof: set[str] = set()
-    for d in reversed(rev_order):
+    for d in order:
         if not (rr := next((p for p in (d, *d.parents) if (p / "metadata" / "layout.conf").is_file()), None)):
             continue
         if rr not in lcache:
@@ -247,24 +231,22 @@ def load_profile_and_world(ctx: Context) -> tuple[set[str] | None, set[str], lis
         return fast[0], world, fast[1]
     res = _portage_set_query("profile")
     return (None, world, []) if res is None else ({str(a) for a in res[0]}, world, sorted(str(a) for a in res[0] if not res[1].match(a)))
-
 def world_breakdown(prof: set[str] | None, world: set[str]) -> tuple[list[str], list[str], list[str]]:
     cross = sorted(p for p in world if p.startswith("cross-"))
     return (cross, [], []) if prof is None else (cross, sorted(world & prof), sorted(p for p in (world - prof) if not p.startswith("cross-")))
-
 def _ver_key(ver: str) -> tuple:
     rev = 0
     if "-r" in ver and (rp := ver.rsplit("-r", 1))[1].isdigit():
         ver, rev = rp[0], int(rp[1])
-    m = _VER_SPLIT_RE.match(ver)
-    return (tuple(int(x) for x in m.group(1).split(".")), m.group(2), tuple((_VER_RANK[k], int(n) if n else 0) for k, n in _VER_SUF_RE.findall(m.group(3))), rev) if m else ((0,), "", (), rev)
-
+    if not (m := _VER_SPLIT_RE.match(ver)):
+        return ((0,), "", ((0, 0),), rev)
+    sufs = (*((_VER_RANK[k], int(n) if n else 0) for k, n in _VER_SUF_RE.findall(m.group(3))), (0, 0))
+    return (tuple(int(x) for x in m.group(1).split(".")), m.group(2), sufs, rev)
 def _load_global_use_desc(gentoo_loc: Path) -> dict[str, str]:
     global _USE_DESC_CACHE
     if _USE_DESC_CACHE is None:
         _USE_DESC_CACHE = {k.strip(): v.strip() for ln in config.read_entries(gentoo_loc / "profiles" / "use.desc") if " - " in ln for k, v in [ln.split(" - ", 1)]}
     return _USE_DESC_CACHE
-
 def _parse_metadata_use_desc(meta_path: Path) -> dict[str, str]:
     if not meta_path.is_file():
         return {}
@@ -274,7 +256,6 @@ def _parse_metadata_use_desc(meta_path: Path) -> dict[str, str]:
     except ET.ParseError:
         return {}
     return {nm: " ".join("".join(el.itertext()).split()) for el in root.findall("./use/flag") if (nm := (el.attrib.get("name") or "").strip())}
-
 def _format_use_flags(iuse_raw: str, base: str, rloc: Path | None, gloc: Path | None, exp_pfx: tuple[str, ...]) -> list[tuple[str, bool, str]]:
     ld, gd = (_parse_metadata_use_desc(rloc / base / "metadata.xml") if rloc else {}), (_load_global_use_desc(gloc) if gloc else {})
     flags = {n: (t.startswith("+"), ld.get(n) or gd.get(n) or "") for t in iuse_raw.split() if (n := t.lstrip("+-")) and not (exp_pfx and n.startswith(exp_pfx))}
@@ -331,25 +312,19 @@ def query_package_use_flags(atom: str) -> list[tuple[str, bool, str]]:
 def _ensure_pkg_index() -> tuple[Path, Path, bytes] | None:
     try:
         st = Path("/var/cache/eix/portage.eix").stat()
-    except OSError:
-        return None
-    hdr = f"# {st.st_mtime_ns}:{st.st_size}\n".encode()
-    cdir = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "locezos"
-    by_cat, by_name = cdir / "pkg-by-cat.tsv", cdir / "pkg-by-name.tsv"
-    try:
+        hdr = f"# {st.st_mtime_ns}:{st.st_size}\n".encode()
+        cdir = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "locezos"
+        by_cat, by_name = cdir / "pkg-by-cat.tsv", cdir / "pkg-by-name.tsv"
         if by_cat.is_file() and by_name.is_file():
             with by_cat.open("rb") as fh:
                 if fh.readline() == hdr:
                     return by_cat, by_name, hdr
-    except OSError:
-        return None
-    if not shutil.which("eix"):
-        return None
-    cp = subprocess.run(["eix", "--pure-packages", "--format", "<category>/<name>\t<description>\n"], capture_output=True, text=True, env={**os.environ, "EIX_LIMIT": "0"})
-    if cp.returncode != 0:
-        return None
-    pairs = [(a.strip(), d.strip()) for ln in cp.stdout.splitlines() if "\t" in ln for a, d in [ln.split("\t", 1)]]
-    try:
+        if not shutil.which("eix"):
+            return None
+        cp = subprocess.run(["eix", "--pure-packages", "--format", "<category>/<name>\t<description>\n"], capture_output=True, text=True, env={**os.environ, "EIX_LIMIT": "0"})
+        if cp.returncode != 0:
+            return None
+        pairs = [(a.strip(), d.strip()) for ln in cp.stdout.splitlines() if "\t" in ln for a, d in [ln.split("\t", 1)]]
         cdir.mkdir(parents=True, exist_ok=True)
         for dst, rows in ((by_cat, sorted(f"{a}\t{d}\n" for a, d in pairs)), (by_name, sorted(f"{a.split('/', 1)[-1]}\t{a}\t{d}\n" for a, d in pairs))):
             tmp = dst.with_suffix(f".tmp.{os.getpid()}")
@@ -358,28 +333,22 @@ def _ensure_pkg_index() -> tuple[Path, Path, bytes] | None:
         return by_cat, by_name, hdr
     except OSError:
         return None
-
 def _mmap_prefix(path: Path, hdr: bytes, key: bytes, limit: int) -> list[bytes] | None:
     import mmap
     try:
         with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            size = len(mm)
-            if mm[:len(hdr)] != hdr:
+            if mm[: (hl := len(hdr))] != hdr:
                 return None
-            lo, hi = len(hdr), size
+            lo, hi, sz = hl, len(mm), len(mm)
             while lo < hi:
                 mid = (lo + hi) // 2
-                pos = size if (nl := mm.find(b"\n", mid)) < 0 else nl + 1
-                end = mm.find(b"\n", pos) if pos < size else -1
-                if pos < size and mm[pos : size if end < 0 else end] < key:
-                    lo = pos
-                else:
-                    hi = mid
-            prev = mm.rfind(b"\n", len(hdr), lo)
-            pos, out = (len(hdr) if prev < 0 else prev + 1), []
-            while pos < size:
+                pos = sz if (nl := mm.find(b"\n", mid)) < 0 else nl + 1
+                end = mm.find(b"\n", pos) if pos < sz else -1
+                lo, hi = (pos, hi) if (pos < sz and mm[pos : sz if end < 0 else end] < key) else (lo, mid)
+            pos, out = (hl if (p := mm.rfind(b"\n", hl, lo)) < 0 else p + 1), []
+            while pos < sz:
                 end = mm.find(b"\n", pos)
-                line, pos = mm[pos : size if end < 0 else end], (size if end < 0 else end + 1)
+                line, pos = mm[pos : sz if end < 0 else end], (sz if end < 0 else end + 1)
                 if line >= key:
                     if not line.startswith(key):
                         break
@@ -389,7 +358,6 @@ def _mmap_prefix(path: Path, hdr: bytes, key: bytes, limit: int) -> list[bytes] 
             return out
     except (OSError, ValueError):
         return None
-
 def pkg_index_search(query: str, *, cat: str | None = None, prefix: bool = False, limit: int = 80) -> list[tuple[str, str]]:
     if idx := _ensure_pkg_index():
         by_cat, by_name, hdr = idx
@@ -427,10 +395,8 @@ def pkg_index_search(query: str, *, cat: str | None = None, prefix: bool = False
                     if limit and len(found) >= limit:
                         return sorted(found.items())
     return sorted(found.items())
-
 def eix_search(query: str, *, cat: str | None = None, limit: int = 80) -> list[tuple[str, str]]:
     return pkg_index_search(query, cat=cat, prefix=False, limit=limit)
-
 def autounmask_drift(ctx: Context, spec: HostSpec) -> list[str]:
     return [r for r in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask") if (lv := ctx.portage_dst / r).is_file() and (not (rp := spec.host_dir / r).is_file() or not filecmp.cmp(lv, rp, shallow=False))]
 

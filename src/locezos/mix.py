@@ -17,7 +17,6 @@ def _fzf_pick(lines: list[str], prompt: str, header: str) -> list[str] | None:
 def _print_sec(title: str, lines: list[str], empty: str = "") -> None:
     ui.heading(title)
     print("\n".join(lines)) if lines else (ui.info(empty) if empty else None)
-
 def _cmd_show(ctx: Context, spec: HostSpec) -> None:
     ui.banner(f"✿ {ctx.brand} · Mix ✦ host: {spec.host} ({mix_ops.detect_host_arch(ctx, spec)})")
     refs = [ln for ln in config.read_entries(spec.prof_dir / "parent") if "mixins/" in ln]
@@ -28,7 +27,6 @@ def _cmd_show(ctx: Context, spec: HostSpec) -> None:
     _print_sec(f"Host package overrides ({len(added)} added · {len(excl)} excluded)", [*(f"  {ui.paint('mint', '+')} {a}" for a in added), *(f"  {ui.paint('coral', '-')} {a[1:]}" for a in excl)], "No host-only additions or exclusions")
     extra_ov = {k: v for k, v in mix_ops.declared_overlays(spec).items() if k not in ctx.reserved_repos}
     _print_sec(f"Extra overlays ({len(extra_ov)})", [f"  {ui.paint('gold', f'{n:<16}')} {u}  {ui.paint('mist', f'({ctx.rel_display(c)})')}" for n, (_, u, c) in sorted(extra_ov.items())], "No extra overlays declared")
-
 def _cmd_inspect(ctx: Context, spec: HostSpec, mixin_name: str) -> None:
     if (info := mixin_lib.discover_mixins(ctx).get(mixin_name)) is None:
         ui.die(f"unknown mixin '{mixin_name}'")
@@ -43,7 +41,6 @@ def _cmd_inspect(ctx: Context, spec: HostSpec, mixin_name: str) -> None:
     for key in ("package.use", "package.accept_keywords"):
         if det[key]:
             _print_sec(f"{key} ({len(det[key])} rules)", [*(f"  {ui.paint('mist', r)}" for r in det[key][:12]), *([f"  {ui.paint('mist', f'... (+{len(det[key]) - 12} more)')}"] if len(det[key]) > 12 else [])])
-
 def _cmd_search(ctx: Context, spec: HostSpec, query: str, *, pick: bool = False, apply: bool = False, yes: bool = False) -> None:
     if not (results := mix_ops.search_packages(ctx, query)):
         return ui.warn(f"No packages matched '{query}'")
@@ -60,7 +57,6 @@ def _cmd_search(ctx: Context, spec: HostSpec, query: str, *, pick: bool = False,
         mix_ops.add_package(ctx, spec, arch, line.split()[0])
     print()
     apply_after_mix(ctx, spec, "add", new_overlays=[], yes=yes) if apply else ui.info(f"Next: run '{ctx.prog} bloom portage && {ctx.prog} weave' (or pass --apply)")
-
 def _cmd_adopt(ctx: Context, spec: HostSpec, requested: list[str], *, adopt_all: bool = False, apply: bool = False) -> None:
     prof, world, _ = portage.load_profile_and_world(ctx)
     if prof is None:
@@ -89,7 +85,6 @@ def _cmd_adopt(ctx: Context, spec: HostSpec, requested: list[str], *, adopt_all:
             ui.info(f"Deselecting {len(to_desel)} adopted package(s) from /var/lib/portage/world")
             system.run(["emerge", "--deselect=y", *to_desel], sudo=True)
             ui.ok("Deselected adopted packages from @world (now owned by @profile)")
-
 def apply_after_mix(ctx: Context, spec: HostSpec, action: str, *, new_overlays: list[str], yes: bool = False, changed_mixins: bool = False) -> None:
     layers_mod, packages_mod = importlib.import_module(".layers", __package__), importlib.import_module(".packages", __package__)
     spec = system.resolve_host(ctx, spec.host)

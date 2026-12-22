@@ -1,15 +1,16 @@
 """Executable formal-verification & bounded-model-checking suite for LocezOS invariants.
 
-Encodes all formal invariants specified in `docs/INVARIANTS.md`:
-  - 16 PROVED invariants (must PASS on baseline HEAD and stay green forever)
-  - 27 COUNTEREXAMPLE invariants covering CE-01..CE-23 (FAIL red on unmodified HEAD;
-    all flip green once Wave 2A/2B fixes land).
+Encodes all 49 formal invariants specified in `docs/INVARIANTS.md`:
+  - 16 baseline-proved invariants (`TestProvedInvariants`)
+  - 33 regression & counterexample invariants (`TestCounterexampleInvariants`, covering
+    `CE-01`..`CE-23` and Wave-2 regressions `NEW-CE-01`..`NEW-CE-06`).
 
 Completely hermetic: runs in temporary directories with zero mutations to `/etc` or the repo.
 """
 
 from __future__ import annotations
 
+import argparse
 import ast
 from contextlib import redirect_stdout
 import io
@@ -39,6 +40,7 @@ from locezos import (
     init_host,
     layers,
     mix_ops,
+    mix_tui,
     mixins,
     portage,
     plugins,
@@ -47,23 +49,6 @@ from locezos import (
 from locezos.context import Context
 
 from helpers import make_host_ctx
-
-
-def _complete_fn():
-    """Return `compute_completions` regardless of pre/post Wave-2B module merge."""
-    if hasattr(completions, "compute_completions"):
-        return completions.compute_completions
-    from locezos import complete_engine  # type: ignore[import-not-found]
-    return complete_engine.compute_completions
-
-
-def _cycle_use_fn():
-    """Return `cycle_use_override` regardless of pre/post Wave-2B module merge."""
-    from locezos import mix_tui
-    if hasattr(mix_tui, "cycle_use_override"):
-        return mix_tui.cycle_use_override
-    from locezos import mix_tui_modals  # type: ignore[import-not-found]
-    return mix_tui_modals.cycle_use_override
 
 
 def _snapshot_tree(root: Path) -> dict[str, bytes]:
@@ -235,7 +220,7 @@ class TestProvedInvariants(unittest.TestCase):
                 self.assertEqual(d.mixins, orig)
                 self.assertEqual(d.diff_lines(), [])
 
-        cycle = _cycle_use_fn()
+        cycle = mix_tui.cycle_use_override
         for default_on in (True, False):
             s0 = None
             s1 = cycle(s0, default_on)
@@ -359,10 +344,20 @@ class TestProvedInvariants(unittest.TestCase):
                     and node.attr.startswith("_")
                 ):
                     priv_attr.append(f"{mod}:{node.lineno} -> {node.value.id}.{node.attr}")
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "import_module"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith(".")
+                ):
+                    deps.add(node.args[0].value.lstrip("."))
             graph[mod] = deps
 
         p = cli.build_parser()
-        sub = next(a for a in p._actions if isinstance(a, cli.argparse._SubParsersAction))
+        sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
         for sp in sub.choices.values():
             h = sp.get_default("handler")
             if h and ":" in h:
@@ -398,7 +393,7 @@ class TestProvedInvariants(unittest.TestCase):
 
     def test_inv_c3_all_cli_handlers_and_fish_completion_sync(self) -> None:
         p = cli.build_parser()
-        sub = next(a for a in p._actions if isinstance(a, cli.argparse._SubParsersAction))
+        sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
         for name, sp in sub.choices.items():
             h = sp.get_default("handler")
             self.assertTrue(callable(cli.resolve_handler(h)), f"{name} -> {h} not callable")
@@ -407,7 +402,7 @@ class TestProvedInvariants(unittest.TestCase):
 
 
 class TestCounterexampleInvariants(unittest.TestCase):
-    """27 executable invariant assertions catching CE-01..CE-23 (RED on HEAD, GREEN after Wave 2B)."""
+    """33 executable invariant assertions covering CE-01..CE-23 and NEW-CE-01..NEW-CE-06."""
 
     def test_inv_d2a_ce01_activate_mixin_and_drop_redundant_host_pkg(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -870,7 +865,7 @@ class TestCounterexampleInvariants(unittest.TestCase):
                 with self.assertRaises(SystemExit, msg="text doctor --strict must exit non-zero on warn even when fix=None"):
                     _quiet(doctor.cmd_doctor, ctx, type("A", (), {"host": "box", "json": False, "strict": True})())
 
-    def test_inv_c4_ce19_cli_parser_completions_and_plugin_dispatch(self) -> None:
+    def test_inv_c4_ce19_cli_parsing_completions_and_plugin_dispatch(self) -> None:
         p = cli.build_parser()
         # 1. Adjacent 'mix use' tokens in other subcommands must not trigger mix-use rewrite
         ns_add = cli.parse_cli_args(p, ["mix", "add", "mix", "use", "--with-overlays"])
@@ -884,7 +879,7 @@ class TestCounterexampleInvariants(unittest.TestCase):
         self.assertEqual(ns_use.flags, ["vaapi"])
 
         # 3. Completion engine skips already-negated USE flags
-        comp = _complete_fn()
+        comp = completions.compute_completions
         with mock.patch.object(portage, "query_package_use_flags", return_value=[("dvd", True, "DVD"), ("vaapi", False, "VAAPI")]):
             cands = [v for v, _ in comp(["mix", "use", "media-video/mpv", "-dvd"], "")]
             self.assertNotIn("dvd", cands)
@@ -981,6 +976,139 @@ class TestCounterexampleInvariants(unittest.TestCase):
             )
             issues = mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)
             self.assertTrue(len(issues) >= 2, f"Expected errors for nan/inf and string mixins, got {issues}")
+
+    def test_inv_l4b_new_ce01_diamond_inheritance_parent_precedes_child(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_host_ctx(Path(tmp), "box", split=True)
+            for name in ("mc", "ma", "mb"):
+                (ctx.garden_root / f"profiles/mixins/{name}").mkdir(parents=True)
+            (ctx.garden_root / "profiles/mixins/mc/etc").mkdir()
+            (ctx.garden_root / "profiles/mixins/mc/etc/test.conf").write_text("PARENT_C\n", encoding="utf-8")
+            (ctx.garden_root / "profiles/mixins/mc/services").write_text("foo.service\n", encoding="utf-8")
+            (ctx.garden_root / "profiles/mixins/mc/packages").write_text("app-misc/c\n", encoding="utf-8")
+            (ctx.garden_root / "profiles/mixins/ma/parent").write_text("../mc\n", encoding="utf-8")
+            (ctx.garden_root / "profiles/mixins/ma/etc").mkdir()
+            (ctx.garden_root / "profiles/mixins/ma/etc/test.conf").write_text("CHILD_A\n", encoding="utf-8")
+            (ctx.garden_root / "profiles/mixins/ma/services").write_text("-foo.service\n", encoding="utf-8")
+            (ctx.garden_root / "profiles/mixins/ma/packages").write_text("-app-misc/c\n", encoding="utf-8")
+            (ctx.garden_root / "profiles/mixins/mb/parent").write_text("../mc\n", encoding="utf-8")
+            prof = ctx.garden_root / "profiles/hosts/box"
+            (prof / "parent").write_text(
+                "gentoo:default/linux/amd64/23.0/systemd\n../../mixins/ma\n../../mixins/mb\n",
+                encoding="utf-8",
+            )
+
+            spec = system.resolve_host(ctx, "box")
+            self.assertEqual([p.name for p in spec.active_mixins], ["mc", "ma", "mb"])
+            self.assertEqual(system.collect_etc_map(spec)[Path("test.conf")].read_text(encoding="utf-8"), "CHILD_A\n")
+            self.assertTrue(dict(system.collect_service_entries(spec, "services"))["foo.service"])
+            self.assertNotIn("app-misc/c", mix_ops.inherited_mixin_packages(spec))
+
+            d = draft.HostDraft.load(ctx, spec)
+            self.assertEqual(d._active_chain(), ["mc", "ma", "mb"])
+            self.assertNotIn("app-misc/c", d.active_inherited_pkgs())
+
+    def test_inv_c5_new_ce02_mix_use_cat_pkg_completion_no_typeerror(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_host_ctx(Path(tmp), "box", split=True)
+            with mock.patch.object(completions, "_pkg_prefix", return_value=[("media-video/mpv", "Media player")]) as mp:
+                out = completions.compute_completions(
+                    ["mix", "use"], "media-video/mp", framework_root=ctx.framework_root, garden_root=ctx.garden_root
+                )
+            self.assertEqual(out, [("media-video/mpv", "Media player")])
+            mp.assert_called_once_with("mp", cat="media-video", limit=0)
+
+            real_out = completions.compute_completions(
+                ["mix", "use"], "media-video/mp", framework_root=ctx.framework_root, garden_root=ctx.garden_root
+            )
+            self.assertIsInstance(real_out, list)
+
+    def test_inv_p5_new_ce03_pms_prerelease_version_ordering(self) -> None:
+        ordered = ["1.0_alpha1", "1.0_beta1", "1.0_pre1", "1.0_rc1", "1.0", "1.0_p1", "1.0_p1-r1", "2.8.0_beta1", "2.8.0"]
+        keys = [portage._ver_key(v) for v in ordered]
+        self.assertEqual(keys, sorted(keys))
+        for lo, hi in zip(ordered, ordered[1:]):
+            self.assertLess(portage._ver_key(lo), portage._ver_key(hi), f"PMS order violated: {lo} !< {hi}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, "amd64")
+            repo = t / "gentoo"
+            pdir = repo / "app-admin/keepassxc"
+            cdir = repo / "metadata/md5-cache/app-admin"
+            pdir.mkdir(parents=True)
+            cdir.mkdir(parents=True)
+            (repo / "profiles/desc").mkdir(parents=True)
+            (repo / "profiles/use.desc").write_text("final - Final release flag\nbetaonly - Beta flag\n", encoding="utf-8")
+            (pdir / "keepassxc-2.8.0.ebuild").write_text("", encoding="utf-8")
+            (pdir / "keepassxc-2.8.0_beta1.ebuild").write_text("", encoding="utf-8")
+            (cdir / "keepassxc-2.8.0").write_text(f"IUSE=final\nKEYWORDS={arch}\n", encoding="utf-8")
+            (cdir / "keepassxc-2.8.0_beta1").write_text(f"IUSE=betaonly\nKEYWORDS={arch}\n", encoding="utf-8")
+            pdst = t / "portage"
+            (pdst / "repos.conf").mkdir(parents=True)
+            (pdst / "repos.conf/gentoo.conf").write_text(f"[gentoo]\nlocation = {repo}\n", encoding="utf-8")
+            got = portage._fast_query_use_flags("app-admin/keepassxc", portage_dst=pdst)
+            self.assertEqual([name for name, _, _ in (got or [])], ["final"])
+
+    def test_inv_t4_new_ce04_init_from_preserves_explicit_forward_drop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_host_ctx(Path(tmp), "srcbox", split=True)
+            (ctx.garden_root / "profiles/hosts/srcbox/parent").write_text(
+                "gentoo:default/linux/amd64/23.0/systemd\nlocezos:mixins/hardening\nlocezos:mixins/containers\n",
+                encoding="utf-8",
+            )
+            (ctx.garden_root / "hosts/srcbox/host.toml").write_text('[network]\nforward_policy = "drop"\n', encoding="utf-8")
+            p = cli.build_parser()
+            ns = cli.parse_cli_args(p, ["init", "--host", "dstbox", "--from", "srcbox", "--ssh-port", "2222", "--portable"])
+            _quiet(init_host.cmd_init, ctx, ns)
+            dst_vars = system.build_etc_template_vars(ctx, system.resolve_host(ctx, "dstbox"))
+            self.assertEqual(dst_vars["fwd_policy"], "drop")
+            self.assertEqual(dst_vars["ssh_port"], "2222")
+
+            ns_self = cli.parse_cli_args(p, ["init", "--host", "srcbox", "--from", "srcbox", "--portable", "--force"])
+            _quiet(init_host.cmd_init, ctx, ns_self)
+
+    def test_inv_b7_new_ce05_reconcile_etc_manifest_bootstrap_includes_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx_base = make_host_ctx(base, "box", split=True)
+            etc_root = base / "etc"
+            etc_root.mkdir()
+            manifest = base / "managed-etc.json"
+            for nm in ("a.conf", "b.conf"):
+                f = ctx_base.garden_root / f"hosts/box/etc/{nm}"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(f"{nm}\n", encoding="utf-8")
+                f.chmod(0o644)
+            (etc_root / "a.conf").write_text("a.conf\n", encoding="utf-8")
+            (etc_root / "a.conf").chmod(0o644)
+            ctx = Context(ctx_base.framework_root, ctx_base.garden_root, etc_manifest_path=manifest)
+            spec = system.resolve_host(ctx, "box")
+            saved: dict[str, str] = {}
+            orig_plan = layers.plan_etc
+            with (
+                mock.patch.object(layers, "plan_etc", side_effect=lambda c, s: orig_plan(c, s, etc_root=etc_root)),
+                mock.patch.object(layers, "save_etc_manifest", side_effect=lambda p, f, sudo=True: saved.update(f)),
+                mock.patch.object(layers, "run_etc_hooks"),
+                mock.patch.object(system, "run"),
+            ):
+                _quiet(layers._reconcile_etc, ctx, spec, dry_run=False)
+            self.assertIn("a.conf", saved)
+            self.assertIn("b.conf", saved)
+
+    def test_inv_h6_new_ce06_doctor_unread_news_permission_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            nd = t / "news"
+            nd.mkdir()
+            unread = nd / "news-gentoo.unread"
+            unread.write_text("2026-01-01-test\n", encoding="utf-8")
+            unread.chmod(0o000)
+            try:
+                with mock.patch.object(doctor, "Path", side_effect=lambda *a: nd if a == ("/var/lib/gentoo/news",) else Path(*a)):
+                    self.assertIsNone(doctor._unread_news_count(t / "portage"))
+            finally:
+                unread.chmod(0o644)
 
 
 if __name__ == "__main__":

@@ -28,8 +28,6 @@ _FOOTERS = (
     " ↑↓ Move · Space Toggle overlay · a Custom Git URL · ←→/Tab Tabs · / Filter · s Save · q Quit",
 )
 
-def char_width(ch: str) -> int:
-    return 1 if ch.isascii() else (2 if _EAW(ch) in ("W", "F") else 1)
 def _fit(text: str, max_cols: int) -> tuple[str, int]:
     if max_cols <= 0:
         return "", 0
@@ -168,7 +166,10 @@ def pick_use_flags_modal(stdscr, atom: str, current_flags: list[str], available_
         shown = [r for r in all_rows if not (q := flt.lower()) or q in r[0].lower() or q in r[2].lower()]
         cur = max(0, min(cur, len(shown) - 1)) if shown else 0
         _modal_frame(win, bw, bh, f"✿ USE Flags · {atom} ({len(shown)}/{len(all_rows)} flags · {len(ov)} override(s))", f"Filter: / {flt}{'▏' if filtering else ''}" if (filtering or flt) else "[+] enable  [-] disable  [·] ebuild default  (/ filter · t manual)", " Type to filter · Enter: done · Esc: clear" if filtering else " Space: toggle [+/-] · d: reset default · /: filter · t: manual · Enter: apply · Esc: cancel", sub_cp=5 if (filtering or flt) else 6)
-        scroll = (safe_add(win, 5, 3, "(No matching USE flags — press Esc to clear filter)", curses.color_pair(3), max_yx=(bh, bw)), scroll)[1] if not shown else _draw_list(win, 4, 2, bw - 4, max(1, bh - 6), shown, cur, scroll, lambda r, s: (f"{'▸' if s else ' '} {'[+]' if ov.get(r[0]) is True else ('[-]' if ov.get(r[0]) is False else '[·]')} {r[0]:<18} {'(+)' if r[1] else '   '} {r[2]}", 2 if ov.get(r[0]) is True else (4 if ov.get(r[0]) is False else (5 if r[1] else 6))), max_yx=(bh, bw))
+        if not shown:
+            safe_add(win, 5, 3, "(No matching USE flags — press Esc to clear filter)", curses.color_pair(3), max_yx=(bh, bw))
+        else:
+            scroll = _draw_list(win, 4, 2, bw - 4, max(1, bh - 6), shown, cur, scroll, lambda r, s: (f"{'▸' if s else ' '} {'[+]' if ov.get(r[0]) is True else ('[-]' if ov.get(r[0]) is False else '[·]')} {r[0]:<18} {'(+)' if r[1] else '   '} {r[2]}", 2 if ov.get(r[0]) is True else (4 if ov.get(r[0]) is False else (5 if r[1] else 6))), max_yx=(bh, bw))
         win.refresh()
         if (ch := win.get_wch()) == curses.KEY_RESIZE:
             win, bw, bh = _modal_box(stdscr, 96, 24)
@@ -281,7 +282,9 @@ class MixStudioApp:
         stdscr.erase()
         rows, cols = (yx := stdscr.getmaxyx())
         if rows < 10 or cols < 44:
-            return (safe_add(stdscr, 0, 0, "Terminal too small — resize to at least 44x10 (press q to quit)", curses.color_pair(3), max_yx=yx), stdscr.refresh())[1]
+            safe_add(stdscr, 0, 0, "Terminal too small — resize to at least 44x10 (press q to quit)", curses.color_pair(3), max_yx=yx)
+            stdscr.refresh()
+            return
         self.cursor = max(0, min(self.cursor, len(items) - 1)) if items else 0
         if self._diff_gen != self._gen:
             self._diff_count, self._diff_gen = len(self.draft.diff_lines()), self._gen
@@ -298,7 +301,12 @@ class MixStudioApp:
         safe_add(stdscr, 3, 0, hdr + (f"   / {self.filter_text}{'▏' if self.filtering else ''}" if (self.filtering or self.filter_text) else ""), curses.color_pair(5) | curses.A_BOLD, max_yx=yx)
         body_top, body_h, show_prev = 4, max(1, rows - 6), cols >= 78
         left_w = int(cols * 0.52) if show_prev else cols
-        self.scroll = _draw_list(stdscr, body_top, 0, left_w - (1 if show_prev else 0), body_h, items, self.cursor, self.scroll, lambda r, s: (f"{'▸' if s else ' '} {r[1]} {r[2]}", r[3]), max_yx=yx) if items else (safe_add(stdscr, body_top + 1, 1, "  (No matches — press Esc to clear filter)" if self.filter_text else ("  (No host overrides yet — press 'a' to search & add!)" if self.tab == 1 else ("  (No USE rules yet — press 'a' to add!)" if self.tab == 2 else "  (Empty)")), curses.color_pair(3), max_yx=yx), 0)[1]
+        if items:
+            self.scroll = _draw_list(stdscr, body_top, 0, left_w - (1 if show_prev else 0), body_h, items, self.cursor, self.scroll, lambda r, s: (f"{'▸' if s else ' '} {r[1]} {r[2]}", r[3]), max_yx=yx)
+        else:
+            empty = "  (No matches — press Esc to clear filter)" if self.filter_text else ("  (No host overrides yet — press 'a' to search & add!)" if self.tab == 1 else ("  (No USE rules yet — press 'a' to add!)" if self.tab == 2 else "  (Empty)"))
+            safe_add(stdscr, body_top + 1, 1, empty, curses.color_pair(3), max_yx=yx)
+            self.scroll = 0
         if show_prev:
             rw, plines = max(0, cols - left_w - 2), self._preview_lines(items)
             for ri in range(body_h):
@@ -333,7 +341,11 @@ class MixStudioApp:
             if (ch in ("a", "A") and (atom := prompt_text(stdscr, "Add package.use rule", "Package atom (e.g. media-video/mpv):"))) or (ch in _ENTER and (atom := sel)):
                 self._edit_use(stdscr, atom)
             elif ch in (" ", "d", "D") and sel:
-                self.status_msg = d.remove_use_rule(sel) if sel in d.use_rules else ((d.use_rules.__setitem__(sel, list(d.orig_use[sel])), f"Restored USE rule for '{sel}' (draft)")[1] if sel in d.orig_use else self.status_msg)
+                if sel in d.use_rules:
+                    self.status_msg = d.remove_use_rule(sel)
+                elif sel in d.orig_use:
+                    d.use_rules[sel] = list(d.orig_use[sel])
+                    self.status_msg = f"Restored USE rule for '{sel}' (draft)"
         elif self.tab == 3:
             if ch in ("u", "U"):
                 self.service_user_mode, self.cursor, self.scroll, self.status_msg = not self.service_user_mode, 0, 0, f"Switched to {'User (--user)' if not self.service_user_mode else 'System'} systemd units"
@@ -359,7 +371,8 @@ class MixStudioApp:
         with contextlib.suppress(curses.error):
             curses.use_default_colors()
             bg = -1
-        [curses.init_pair(i, fg, bg) for i, fg in enumerate((curses.COLOR_MAGENTA, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN, curses.COLOR_WHITE), 1)]
+        for i, fg in enumerate((curses.COLOR_MAGENTA, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN, curses.COLOR_WHITE), 1):
+            curses.init_pair(i, fg, bg)
         curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_MAGENTA)
         if self.open_find_on_start:
             self.open_find_on_start = False
@@ -402,9 +415,14 @@ def launch_mix_tui(ctx: Context, spec: HostSpec, *, section: str | None = None, 
         layers_mod, packages_mod, spec = importlib.import_module(".layers", __package__), importlib.import_module(".packages", __package__), system.resolve_host(ctx, spec.host)
         if res["changed_portage"]:
             portage.apply_portage(ctx, spec, dry_run=False)
-            res["new_overlays"] and mix_ops.sync_overlays(list(res["new_overlays"]))  # type: ignore[arg-type]
-            res["did_add_or_use"] and packages_mod.run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
-            res["did_remove"] and packages_mod.run_prune(ctx, spec, dry_run=False)
-        [layers_mod.LAYER_MAP[n].reconcile(ctx, spec, dry_run=False, explicit=True) for fl, n in (("changed_etc", "etc"), ("changed_services", "services")) if res[fl]]
+            if res["new_overlays"]:
+                mix_ops.sync_overlays(list(res["new_overlays"]))  # type: ignore[arg-type]
+            if res["did_add_or_use"]:
+                packages_mod.run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
+            if res["did_remove"]:
+                packages_mod.run_prune(ctx, spec, dry_run=False)
+        for fl, n in (("changed_etc", "etc"), ("changed_services", "services")):
+            if res[fl]:
+                layers_mod.LAYER_MAP[n].reconcile(ctx, spec, dry_run=False, explicit=True)
     elif cmds := [c for cond, c in ((res["changed_portage"], f"{ctx.prog} bloom portage"), (res["changed_portage"] and res["did_add_or_use"], f"{ctx.prog} weave"), (res["changed_portage"] and res["did_remove"], f"{ctx.prog} prune"), (res["changed_etc"], f"{ctx.prog} bloom etc"), (res["changed_services"], f"{ctx.prog} bloom services")) if cond]:
         ui.info(f"\nNext: run '{' && '.join(cmds)}'")

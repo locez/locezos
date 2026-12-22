@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, make_dataclass
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
@@ -26,11 +26,9 @@ class Context:
     def from_cli(cls, garden_arg: str | Path | None = None, *, prog: str | None = None, brand: str | None = None) -> Context:
         fw, rp = config.REPO_ROOT.resolve(), prog or config.PROG
         return cls(fw, config.resolve_garden_root(garden_arg, framework_root=fw), rp, brand or config.brand_for(rp))
-
     @cached_property
     def is_split_garden(self) -> bool:
         return self.garden_root.resolve() != self.framework_root.resolve()
-
     @cached_property
     def garden_repo_name(self) -> str:
         rn = self.garden_root / "profiles" / "repo_name"
@@ -39,11 +37,9 @@ class Context:
                 raise ValueError(f"invalid repo_name {name!r} in {rn}")
             return name
         return self.repo_dst.name
-
     @property
     def reserved_repos(self) -> frozenset[str]:
         return frozenset({"DEFAULT", "gentoo", self.repo_dst.name, self.garden_repo_name})
-
     @property
     def garden_repo_dst(self) -> Path:
         if not self.is_split_garden:
@@ -52,16 +48,13 @@ class Context:
         if not dst.is_relative_to(base.resolve()):
             raise ValueError(f"garden_repo_dst escapes {base}: {dst}")
         return dst
-
     @property
     def repo_roots(self) -> tuple[tuple[str, Path, bool], ...]:
         return ((self.repo_dst.name, self.framework_root, True), *(((self.garden_repo_name, self.garden_root, False),) if self.is_split_garden else ()))
-
     @cached_property
     def common_dirs(self) -> tuple[Path, ...]:
         gc = self.garden_root / "hosts" / "common"
         return (self.framework_root / "hosts" / "common", *([gc] if self.is_split_garden and gc.is_dir() else []))
-
     def rel_display(self, path: Path) -> str:
         for base in (self.garden_root, self.framework_root):
             try:
@@ -70,8 +63,37 @@ class Context:
                 pass
         return str(path)
 
-HostSpec = make_dataclass("HostSpec", [("host", str), ("host_dir", Path), ("prof_dir", Path), ("common_dirs", tuple[Path, ...]), ("active_mixins", tuple[Path, ...], ())], frozen=True)
-EtcChange = make_dataclass("EtcChange", [("action", str), ("dst", Path), ("src", Path | None), ("mode", int), ("content", bytes | None, None)], frozen=True)
-ServiceStatus = make_dataclass("ServiceStatus", [("unit", str), ("is_user", bool), ("want_disable", bool), ("state", str), ("is_ok", bool), ("is_failed", bool)], frozen=True)
-EselectStatus = make_dataclass("EselectStatus", [("module", str), ("current", str), ("target", str), ("is_ok", bool)], frozen=True)
-KernelStatus = make_dataclass("KernelStatus", [("state", str), ("live_src", str | None), ("live_text", str | None), ("repo_text", str | None)], frozen=True)
+@dataclass(frozen=True, slots=True)
+class HostSpec:
+    host: str
+    host_dir: Path
+    prof_dir: Path
+    common_dirs: tuple[Path, ...]
+    active_mixins: tuple[Path, ...] = ()
+@dataclass(frozen=True, slots=True)
+class EtcChange:
+    action: str
+    dst: Path
+    src: Path | None
+    mode: int
+    content: bytes | None = None
+@dataclass(frozen=True, slots=True)
+class ServiceStatus:
+    unit: str
+    is_user: bool
+    want_disable: bool
+    state: str
+    is_ok: bool
+    is_failed: bool
+@dataclass(frozen=True, slots=True)
+class EselectStatus:
+    module: str
+    current: str
+    target: str
+    is_ok: bool
+@dataclass(frozen=True, slots=True)
+class KernelStatus:
+    state: str
+    live_src: str | None
+    live_text: str | None
+    repo_text: str | None

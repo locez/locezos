@@ -12,7 +12,6 @@ from . import config, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 
 GENTOO_OVERLAYS_XML_URL = "https://api.gentoo.org/overlays/repositories.xml"
-validate_port_spec, list_installed_units = config.validate_port_spec, system.list_systemd_units
 _TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 _TOML_ESC = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
 _TSV_TRANS = str.maketrans("\t\n\r", "   ")
@@ -39,7 +38,6 @@ def merge_use_flags(existing: list[str], incoming: list[str], *, replace: bool =
 def detect_host_arch(ctx: Context, spec: HostSpec) -> str:
     want = f"hosts/{spec.host}"
     return next((p[0] for ln in config.read_entries(ctx.garden_root / "profiles" / "profiles.desc") if len(p := ln.split()) >= 2 and p[1] == want and p[0] in config.VALID_ARCHES), None) or next((a for ln in config.read_entries(spec.prof_dir / "parent") for a in config.VALID_ARCHES if f"/{a}/" in ln), None) or system.detect_arch("auto")[0]
-
 def declared_overlays(spec: HostSpec) -> dict[str, tuple[str, str, Path]]:
     found: dict[str, tuple[str, str, Path]] = {}
     for rc_dir in portage.repos_conf_dirs(spec):
@@ -53,7 +51,6 @@ def declared_overlays(spec: HostSpec) -> dict[str, tuple[str, str, Path]]:
             for name, m in kv.items():
                 found.setdefault(name, (m.get("sync-type", "git"), m.get("sync-uri", "(local)"), conf))
     return found
-
 def _stack_pkgs(dirs: list[Path] | tuple[Path, ...]) -> dict[str, str]:
     pkgs: dict[str, str] = {}
     for d in dirs:
@@ -128,7 +125,10 @@ def write_host_network_config(ctx: Context, spec: HostSpec, *, ssh_port: int, op
     ports = lambda xs: [int(p) if p.isascii() and p.isdigit() else p for p in xs]
     net = {k: v for k, v in (("ssh_port", ssh_port if ssh_port != 22 else None), ("open_tcp_ports", ports(open_tcp_ports) or None), ("open_udp_ports", ports(open_udp_ports) or None), ("forward_policy", forward_policy if (forward_policy != "drop" or explicit_forward_policy) else None)) if v is not None}
     if not net and not other:
-        return (cfg.unlink(), ui.ok(f"Reset network defaults and removed {ctx.rel_display(cfg)}"))[1] if cfg.is_file() else None
+        if cfg.is_file():
+            cfg.unlink()
+            ui.ok(f"Reset network defaults and removed {ctx.rel_display(cfg)}")
+        return
     lines = ["# Declarative host parameters (cross-module wiring for hardening/nftables/fail2ban/sshd)"]
     _emit_toml(lines, "", {**{k: v for k, v in other.items() if not isinstance(v, dict)}, **({"network": net} if net else {}), **{k: v for k, v in other.items() if isinstance(v, dict)}})
     _write_lines(cfg, lines)
@@ -165,7 +165,6 @@ def load_overlay_registry(*, cache_path: Path | None = None) -> list[tuple[str, 
                 os.replace(tmp, tsv)
         return rows
     return []
-
 def lookup_gentoo_overlay(name: str, *, cache_path: Path | None = None) -> tuple[str, str] | None:
     if hit := next(((st, su) for rn, _, st, su in load_overlay_registry(cache_path=cache_path) if rn == name), None):
         return hit
@@ -177,7 +176,6 @@ def lookup_gentoo_overlay(name: str, *, cache_path: Path | None = None) -> tuple
         _write_lines(_ov_paths(cache_path)[0], xml_text.splitlines())
         return parse_overlay_xml(xml_text, name)
     return None
-
 def _write_overlay_conf(spec: HostSpec, name: str, sync_type: str, sync_uri: str) -> Path:
     conf = spec.host_dir / "repos.conf" / f"{name}.conf"
     _write_lines(conf, system.render_template("host/overlay-repo.conf.tmpl", name=name, sync_type=sync_type, sync_uri=sync_uri).splitlines())
@@ -305,13 +303,14 @@ def set_use_flags(ctx: Context, spec: HostSpec, atom: str, flags: list[str], *, 
     if (bad := next((fl for fl in flags if ":" in fl or not config.USE_FLAG_RE.match(fl)), None)) is not None:
         ui.die(f"invalid USE flag '{bad}' (profile package.use forbids USE_EXPAND ':' syntax; set in make.defaults)")
     new_line = f"{atom} {' '.join(merge_use_flags(system.read_use_rules(use_root).get(atom, []), flags, replace=replace))}"
-    [_filter_file(f, is_m) for f in all_files if is_dir and f != dst]
+    for f in all_files:
+        if is_dir and f != dst:
+            _filter_file(f, is_m)
     out, ins = [], False
     for raw in _read_lines(dst):
         out, ins = ([*out, new_line], True) if (is_m(raw) and not ins) else (out if is_m(raw) else [*out, raw], ins)
     _write_lines(dst, out if ins else [*(out or [f"# Host-specific USE flags for {spec.host}"]), new_line])
     ui.ok(f"Set USE flags: {new_line} -> {ctx.rel_display(dst)}")
-
 def set_service(ctx: Context, spec: HostSpec, svc_action: str, units: list[str], *, user: bool = False) -> None:
     fname, path = ("user-services" if user else "services"), spec.host_dir / ("user-services" if user else "services")
     lines = _read_lines(path) or [f"# Host-specific {'user ' if user else ''}systemd services for {spec.host} (prefix with '-' to disable)"]

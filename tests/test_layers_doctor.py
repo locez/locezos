@@ -276,7 +276,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
                 contextlib.redirect_stdout(buf),
             ):
-                cli.cmd_card(ctx, parser.parse_args(["--host", "alpha", "card", "--json"]))
+                layers.cmd_card(ctx, parser.parse_args(["--host", "alpha", "card", "--json"]))
             self.assertEqual(json.loads(buf.getvalue())["host"], "alpha")
 
             buf2 = io.StringIO()
@@ -284,7 +284,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
                 contextlib.redirect_stdout(buf2),
             ):
-                cli.cmd_status(ctx, parser.parse_args(["--host", "alpha", "status", "--json"]))
+                layers.cmd_status(ctx, parser.parse_args(["--host", "alpha", "status", "--json"]))
             self.assertIn("portage_changes", json.loads(buf2.getvalue()))
 
             # garden doctor --hosts alpha --json runs locally cleanly
@@ -413,6 +413,23 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 with mock.patch.object(system, "run", side_effect=_fake_clone):
                     fleet.cmd_garden(ctx, parser.parse_args(["garden", "clone", "https://example.com/cloned.git", str(cloned)]))
                 self.assertEqual(link_cfg.read_text(encoding="utf-8").strip(), str(cloned.resolve()))
+
+                seen_dest: list[str] = []
+                def _fake_clone_dot(cmd, **_kw):
+                    seen_dest.append(cmd[-1])
+                    make_temp_repo(Path(cmd[-1]), repo_name="my-blooms", with_mixins=False)
+                    return mock.Mock(returncode=0)
+                with mock.patch.object(system, "run", side_effect=_fake_clone_dot), mock.patch.object(Path, "home", return_value=base / "h"):
+                    (base / "h").mkdir()
+                    fleet.cmd_garden(ctx, parser.parse_args(["garden", "clone", "/tmp/src/my.blooms", "--no-link"]))
+                self.assertEqual(Path(seen_dest[0]).name, "my.blooms")
+
+            # Invalid garden.toml port (string / bool) fails cleanly via ui.die (no raw ValueError)
+            for bad_port in ('"abc"', "true"):
+                (garden / "garden.toml").write_text(f"[hosts.box]\nport = {bad_port}\n", encoding="utf-8")
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    fleet.load_fleet_hosts(ctx)
+                self.assertEqual(cm.exception.code, 1)
 
             # doctor --strict exits 1 on warn even when fix=None (text & json)
             warn_only = [doctor.DoctorCheck("git:garden", "warn", "status failed", None)]

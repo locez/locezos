@@ -24,8 +24,9 @@ Whenever you add, move, or refactor a package, USE flag, `/etc` file, service, o
 - **WHY**: Keeps upstream `locezos` clean and generic so `locezos update` (`git pull --ff-only`) NEVER has merge conflicts, while every host in your garden automatically inherits your personal baseline.
 - Register extra metadata (especially `overlays` or `summary`) in `<garden>/profiles/mixins.toml` so `locezos mixins` and `locezos mix add --with-overlays` stay accurate.
 
-### Layer 3 — Garden Custom Mixin (`<garden>/profiles/mixins/<custom>/`)
+### Layer 3 — Garden Custom Mixin & Presets (`<garden>/profiles/mixins/<custom>/` & `<garden>/profiles/presets.toml`)
 - **Put it here when**: A personal/organizational stack is **shared by 2 or more hosts** in your garden (e.g., `homelab`, `k8s-node`, `work-vpn`, `media-server`) and does not belong upstream.
+- **Custom presets**: Define or override named mixin bundles in `<garden>/profiles/presets.toml` (merged with upstream `profiles/presets.toml`) so any machine can bootstrap with `locezos init --preset <name> [--with-overlays]` or clone a sibling host via `locezos init --from <existing-host>`.
 - **Rule of Two**: If you see the same 3+ packages, services, or `/etc` drop-ins copy-pasted across two `hosts/<h>/` directories, extract them into a garden custom mixin and reference `../../mixins/<custom>` from both hosts' `parent` files!
 
 ### Layer 4 — Garden Shared Defaults (`<garden>/hosts/common/`)
@@ -60,8 +61,9 @@ Whenever you add, move, or refactor a package, USE flag, `/etc` file, service, o
 | `profiles/.../package.accept_keywords` | Documented `# reason` + `cat/pkg ~arch` | Never `*/*` wildcards; never undocumented keywords. |
 | `hosts/<h>/package.accept_keywords/00-overlays` | `cat/pkg::<ov> ~arch` (or `*/*::locez ~arch`) | Don't wildcard huge third-party overlays like `*/*::guru` unless explicitly intended. |
 | `hosts/<h>/*/zz-autounmask` | Temporary Portage autounmask inbox | Don't let rules pile up here permanently—fold them into the proper mixin or host profile! |
+| `profiles/presets.toml` | Named host presets (`mixins = [...]`, `summary = "..."`) for `init --preset` & `mixins` | Never hardcode presets in Python; gardens may add or override presets in `<garden>/profiles/presets.toml`. |
 | `profiles/hardware.toml` | Declarative hardware auto-tuning rules (`when`, `mixins`, `packages`, `package_use`, `services`, `note`) | Never hardcode hardware `if/else` in Python; gardens may override/extend rules in `<garden>/profiles/hardware.toml`. |
-| `<garden>/garden.toml` | Optional `[hosts.<name>]` (`ssh`, `port`, `alias`, `local`) for `locezos garden` | Never commit credentials or sensitive internal IPs if the garden repo is public. |
+| `<garden>/garden.toml` | Optional `[hosts.<name>]` (`ssh`, `port`, `alias`, `local`) for `locezos garden` & `locezos deploy <alias>` | Never commit credentials or sensitive internal IPs if the garden repo is public. |
 | Managed `/etc` files | Non-intrusive `.d/` drop-ins & clean configs | **NEVER** manage `/etc/gitconfig` (use `/etc/locezos/gitconfig` + `/etc/skel/.gitconfig`); removed managed files are auto-pruned via `/var/lib/locezos/managed-etc.json` only if untouched. |
 
 ---
@@ -70,12 +72,14 @@ Whenever you add, move, or refactor a package, USE flag, `/etc` file, service, o
 
 Run these checks periodically or whenever reorganizing a garden:
 
-1. **Fleet-wide health & drift audit**:
+1. **Fleet-wide health, sharing & drift audit**:
    ```bash
    locezos garden status
    locezos garden doctor --strict
    locezos verify --json
+   locezos bloom --dry-run --diff   # inline preview of rendered /etc & Portage diffs
    ```
+   *(On a new machine, onboard an existing shared garden in one command via `locezos garden clone <git-url> [dest]` or `locezos garden link [path]`.)*
 2. **Fold `zz-autounmask` cleanly**:
    - Inspect `hosts/<host>/package.{use,accept_keywords}/zz-autounmask`.
    - Move permanent rules to the owning mixin (`profiles/mixins/<m>/`) or host profile (`profiles/hosts/<h>/`) with a `# reason` comment, then leave `zz-autounmask` as just its header comment.
@@ -85,6 +89,6 @@ Run these checks periodically or whenever reorganizing a garden:
 4. **Deduplicate across hosts**:
    - Audit `profiles/hosts/*/packages` and `hosts/*/services`: when 2+ hosts carry the same package/service/config group, hoist it into `<garden>/profiles/mixins/<name>/` and verify with `locezos verify`.
 5. **Public Privacy Audit (before every commit & push)**:
-   - Review `git diff` on the garden repo and confirm ZERO secrets, private keys, tokens, personal LAN IPs, MAC addresses, or disk UUIDs are staged.
+   - Run `locezos lint --strict` (automatically scans `hosts/*/etc/` and `host.toml` for private keys, secret tokens, RFC1918 LAN IPs, and UUIDs) and review `git diff` on the garden repo to confirm ZERO secrets, credentials, MAC addresses, or sensitive infrastructure details are staged.
 6. **Always end with `locezos verify` + Human Review**:
    - After any garden refactor, run `locezos --host <h> verify` for every affected host (and `locezos lint --strict`), present `git diff --stat` + impact summary, and wait for human confirmation before blooming or pushing.

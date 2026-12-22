@@ -24,35 +24,28 @@ def detect_local_ssh_pubkey(spec: str | None) -> str | None:
 def default_git_https_url(repo_dir: Path, fallback: str | None = None) -> str | None:
     url = (system.git_out(repo_dir, "remote", "get-url", "origin") or "").strip()
     return ("https://github.com/" + url.removeprefix("git@github.com:")) if url.startswith("git@github.com:") else (url if url.startswith(("https://", "http://")) else fallback)
-
 def ssh_target_host(target: str) -> str:
     return target.split("@", 1)[-1]
 def ssh_target_user(target: str) -> str:
     return target.split("@", 1)[0] if "@" in target else "root"
-
 def ssh_opts(port: int, *, accept_new: bool = False, ephemeral: bool = False, tty: bool = False) -> list[str]:
     extra = ["-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR"] if ephemeral else (["-o", "StrictHostKeyChecking=accept-new"] if accept_new else [])
     return ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6", "-p", str(port), *(["-t"] if tty else ["-o", "BatchMode=yes"]), *extra]
-
 def ssh_run_script(target: str, port: int, script_name: str, script_args: list[str] | None = None, *, accept_new: bool = False, ephemeral: bool = False, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
     args_str = " ".join(shlex.quote(a) for a in (script_args or []))
     return system.run(["ssh", *ssh_opts(port, accept_new=accept_new, ephemeral=ephemeral), "--", target, f"sh -s -- {args_str}" if args_str else "sh -s"], stdin_text=system.load_script(script_name), check=check, capture=capture)
-
 def ssh_run_cmd(target: str, port: int, argv: list[str], *, accept_new: bool = False, tty: bool = False, check: bool = True) -> subprocess.CompletedProcess:
     return system.run(["ssh", *ssh_opts(port, accept_new=accept_new, tty=tty), "--", target, " ".join(shlex.quote(a) for a in argv)], check=check)
-
 def probe_remote(target: str, port: int, *, accept_new: bool = False, ephemeral: bool = False) -> dict[str, str] | None:
     cp = ssh_run_script(target, port, "probe.sh", accept_new=accept_new, ephemeral=ephemeral, check=False, capture=True)
     data = {k.strip(): v.strip() for ln in cp.stdout.splitlines() if "=" in ln for k, v in (ln.split("=", 1),)} if cp.returncode == 0 else {}
     return data if "ARCH" in data else None
-
 def _resolve_deploy_target(ctx: Context, args: argparse.Namespace) -> tuple[str, int, str | None, str | None]:
     raw, hosts_tbl = args.target, system.load_toml(ctx.garden_root / "garden.toml").get("hosts")
     if isinstance(hosts_tbl, dict) and isinstance(cfg := hosts_tbl.get(raw), dict):
-        port = int(cfg["port"]) if (args.ssh_port == 22 and "port" in cfg) else args.ssh_port
+        port = system.parse_port(cfg["port"], f"port for host '{raw}' in garden.toml") if (args.ssh_port == 22 and "port" in cfg) else args.ssh_port
         return str(cfg.get("ssh") or raw), port, (args.name_host or raw), (args.alias or (str(cfg["alias"]) if "alias" in cfg else None))
     return raw, args.ssh_port, args.name_host, args.alias
-
 def _rsync_host_paths(ctx: Context, target: str, port: int, host_name: str, remote_rel_dir: str, *, push: bool, accept_new: bool) -> None:
     ssh_rsh = " ".join(["ssh", *(shlex.quote(o) for o in ssh_opts(port, accept_new=accept_new))])
     if not push:
@@ -117,17 +110,14 @@ def _run_remote_weave(ctx: Context, target: str, port: int, args: argparse.Names
     if chk_cp.returncode != 0:
         ui.die(f"remote weave failed (exit {chk_cp.returncode})", chk_cp.returncode)
     return True
-
 def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
     target, port, host_hint, alias_hint = _resolve_deploy_target(ctx, args)
     alias = alias_hint or ctx.prog
-    for bad, msg in (
-        (not target or target.startswith("-") or any(c.isspace() for c in target), f"invalid SSH target '{target}'"),
-        (isinstance(port, bool) or not config.validate_port_spec(str(port)) or "-" in str(port), f"invalid SSH port '{port}' (expected 1-65535)"),
-        (not config.CMD_NAME_RE.match(alias), f"invalid CLI alias '{alias}'"),
-    ):
-        if bad:
-            ui.die(msg)
+    port = system.parse_port(port, "SSH port")
+    if not target or target.startswith("-") or any(c.isspace() for c in target):
+        ui.die(f"invalid SSH target '{target}'")
+    if not config.CMD_NAME_RE.match(alias):
+        ui.die(f"invalid CLI alias '{alias}'")
     ssh_host = ssh_target_host(target)
     ui.banner(f"✿ {ctx.brand} · Deploy ✦ target: {target}{' [preview]' if args.dry_run else ''}")
     ui.heading("Probing remote host")
@@ -137,7 +127,7 @@ def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
     host_name = host_hint or (remote_hn if (remote_hn != "common" and config.HOST_NAME_RE.match(remote_hn)) else ssh_host.split(".")[0])
     repo_url = args.repo_url or default_git_https_url(ctx.framework_root, "https://github.com/locez/locezos.git")
     garden_url = args.garden_url or (default_git_https_url(ctx.garden_root) if ctx.is_split_garden else None)
-    garden_dir_name = ctx.garden_root.name if ctx.is_split_garden else (Path(garden_url.rstrip("/")).stem if garden_url else None)
+    garden_dir_name = ctx.garden_root.name if ctx.is_split_garden else (Path(garden_url.rstrip("/")).name.removesuffix(".git") if garden_url else None)
     remote_rel_dir, need_reinstall, pubkey = garden_dir_name or "locezos", args.reinstall or (remote_id != "gentoo"), detect_local_ssh_pubkey(args.ssh_key)
     for bad, msg in (
         (not host_name or host_name == "common" or not config.HOST_NAME_RE.match(host_name), f"invalid host name '{host_name}' (pass --host <valid-name>)"),
@@ -158,7 +148,6 @@ def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
         ui.info(f"Will run: {alias} --host {host_name} bloom portage && bloom etc{'' if args.skip_weave else ' && weave --sync (in tmux)'} && bloom services && card")
         print("\n" + ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} deploy {args.target}' to deploy! ✧"))
         return
-
     accept_new = need_reinstall
     if need_reinstall:
         assert pubkey is not None

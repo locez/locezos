@@ -32,8 +32,9 @@ You are operating a **LocezOS** system (declarative Gentoo built on 100% native 
 4. **Run the Verification Gate BEFORE touching the live OS**:
    ```bash
    locezos [--host <host>] verify [--weave] [--json]
+   locezos [--host <host>] bloom --dry-run --diff   # optional inline unified diff preview
    ```
-   - `verify` runs strict schema & Portage profile lint (`mixins.toml`, `hardware.toml`, `host.toml`, `garden.toml`, profile syntax), computes exact `bloom --dry-run` impact (Portage, `/etc` + `[PRUNE]`/`[KEEP]` + reload hooks, services, eselect, kernel), reports `git status`, and with `--weave` runs non-destructive `emerge -pv @profile`.
+   - `verify` runs strict schema, Portage profile, and public-repo privacy lint (`mixins.toml`, `hardware.toml`, `host.toml`, `garden.toml`, profile syntax, private keys/tokens/LAN IPs/UUIDs), computes exact `bloom --dry-run` impact (Portage, `/etc` + `[PRUNE]`/`[KEEP]` + reload hooks, services, eselect, kernel), reports `git status`, and with `--weave` runs non-destructive `emerge -pv @profile`.
    - **Fix EVERY `lint` error or warning before proceeding.**
 
 5. **Present a Concise Review Brief to the Human, then WAIT for Approval** (unless the user explicitly asked you to apply immediately):
@@ -57,11 +58,12 @@ You are operating a **LocezOS** system (declarative Gentoo built on 100% native 
 | SSH port / open TCP & UDP / forwarding | `<garden>/hosts/<host>/host.toml` | Single source of truth dynamically rendered into `sshd`, `fail2ban`, and `nftables`. |
 | System / user systemd units | `<garden>/hosts/<host>/services` or `user-services` | Prefix with `-` to override/disable a unit enabled by a mixin. |
 | Managed `/etc` config override | `<garden>/hosts/<host>/etc/<path>` | Prefer `.d/` drop-ins; tracked in `/var/lib/locezos/managed-etc.json`. **NEVER overwrite `/etc/gitconfig`** (Portage stores `[safe] directory` there). |
-| New host scaffold | `locezos init --host <h> --probe` (on target/livecd) or `--portable` (offline) | Prevents workstation hardware (`CPU_FLAGS`, `MAKEOPTS`, GPU) from leaking into remote host configs. |
+| New or cloned host scaffold | `locezos init --host <h> [--preset <name>\|--from <host>] [--with-overlays] --probe\|--portable` | Clones mixin stacks/`host.toml` or uses `profiles/presets.toml`; `--probe`/`--portable` prevents workstation hardware from leaking into remote hosts. |
+| Remote deploy / garden onboarding | `locezos deploy <alias\|root@host>` · `locezos garden clone <url> [dest]` / `link [path]` | `deploy` resolves `[hosts.<alias>]` (`ssh`, `port`, `alias`) from `garden.toml`; `garden clone`/`link` binds `~/.config/locezos/garden`. |
 | Quick 5-minute trial package | `sudo emerge -av <pkg>` (stays in `@world`) | Isolated sandbox; later `locezos mix adopt` or `emerge --deselect && locezos prune`. |
 
 ## Hard Safety & Privacy Guardrails
-- **Public repo hygiene**: NEVER write secrets, API tokens, private keys, personal LAN IPs, MAC addresses, or disk UUIDs into `locezos` or a public garden repository.
+- **Public repo hygiene**: NEVER write secrets, API tokens, private keys, personal LAN IPs, MAC addresses, or disk UUIDs into `locezos` or a public garden repository (`locezos lint --strict` / `verify` enforces this privacy check automatically on `hosts/*/etc/` and `host.toml`).
 - **Preserve official binpkgs**: Do NOT add global `USE` flags in `core` mixins or `make.conf` unless genuinely needed across all packages—prefer per-package `package.use` so Gentoo signed binary packages stay cache-hot.
 - **Kernel safety**: Never overwrite a live modified `/usr/src/linux/.config` unexpectedly (`bloom` only seeds when missing; use `gather kernel --running` to capture).
-- **Zero-hack Python core**: Never add host-specific or hardware-specific `if/else` to `src/locezos/*.py`—use `profiles/hardware.toml`, `etc/*.tmpl`, `host.toml`, or `<garden>/plugins/<name>`.
+- **Zero-hack Python core**: Never add host-specific or hardware-specific `if/else` to `src/locezos/*.py`—use `profiles/presets.toml`, `profiles/hardware.toml`, `etc/*.tmpl`, `host.toml`, or `<garden>/plugins/<name>`.

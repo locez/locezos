@@ -36,11 +36,28 @@ class HostDraft:
                 for ln in m_raw[d.name]:
                     eff.pop(ln[1:], None) if ln.startswith("-") else eff.__setitem__(ln, None)
             m_pkgs[m] = sorted(eff)
-        orig = {"mixins": system.active_mixin_names(spec), "added": orig_add, "excluded": orig_excl, "use_rules": system.read_use_rules(spec.prof_dir / "package.use"), "services": system.read_service_map(spec.host_dir / "services"), "user_services": system.read_service_map(spec.host_dir / "user-services"), "overlays": orig_ov, "ssh_port": int(net.get("ssh_port", 22)), "open_tcp": [str(p) for p in net.get("open_tcp_ports", ())], "open_udp": [str(p) for p in net.get("open_udp_ports", ())], "fwd_policy": str(net.get("forward_policy", "drop")), "explicit_fwd": "forward_policy" in net and net["forward_policy"] is not None}
+        orig = {
+            "mixins": system.active_mixin_names(spec), "added": orig_add, "excluded": orig_excl,
+            "use_rules": system.read_use_rules(spec.prof_dir / "package.use"),
+            "services": system.read_service_map(spec.host_dir / "services"), "user_services": system.read_service_map(spec.host_dir / "user-services"),
+            "overlays": orig_ov, "ssh_port": system.parse_port(net.get("ssh_port", 22), "ssh_port in host.toml"),
+            "open_tcp": [str(p) for p in net.get("open_tcp_ports", ())], "open_udp": [str(p) for p in net.get("open_udp_ports", ())],
+            "fwd_policy": str(net.get("forward_policy", "drop")), "explicit_fwd": "forward_policy" in net and net["forward_policy"] is not None,
+        }
         return cls(ctx, spec.host, mix_ops.detect_host_arch(ctx, spec), orig, {"mixin_pkgs": m_pkgs, "mixin_raw_pkgs": m_raw, "mixin_chains": m_chains, "mixin_services_map": m_sys, "mixin_user_services_map": m_usr, "mixin_net_meta": m_net, "common_overlays": common_ov})
-
     def _active_chain(self) -> list[str]:
-        return list(reversed(dict.fromkeys(dn for m in reversed(self.mixins) for dn in reversed(self.mixin_chains.get(m, (m,))))))
+        order: list[str] = []
+        seen: set[str] = set()
+        for m in self.mixins:
+            for dn in (self.mixin_chains.get(m) or (m,))[:-1]:
+                if dn not in seen:
+                    seen.add(dn)
+                    order.append(dn)
+            if m in seen:
+                order.remove(m)
+            seen.add(m)
+            order.append(m)
+        return order
     def active_inherited_pkgs(self) -> dict[str, str]:
         inh: dict[str, str] = {}
         for dn in self._active_chain():
@@ -55,12 +72,21 @@ class HostDraft:
         return system.resolve_network_policy(self._ctx, self._active_chain(), net, manifests=self.mixin_net_meta)
     def toggle_mixin(self, name: str) -> str:
         if name in self.mixins:
-            return (self.mixins.remove(name), f"Removed mixin '{name}' (draft)")[1]
-        self.mixins.insert(sum(1 for m in self._orig["mixins"][: self._orig["mixins"].index(name)] if m in self.mixins), name) if name in self._orig["mixins"] else self.mixins.append(name)
+            self.mixins.remove(name)
+            return f"Removed mixin '{name}' (draft)"
+        if name in self._orig["mixins"]:
+            idx = sum(1 for m in self._orig["mixins"][: self._orig["mixins"].index(name)] if m in self.mixins)
+            self.mixins.insert(idx, name)
+        else:
+            self.mixins.append(name)
         return f"Added mixin '{name}' (draft)"
     def toggle_mixin_package(self, mixin_name: str, atom: str) -> str:
         if mixin_name in self.mixins:
-            return (self.excluded.remove(atom), f"Restored '{atom}' in {mixin_name} (draft)")[1] if atom in self.excluded else (self.excluded.add(atom), f"Excluded '-{atom}' from {mixin_name} (draft)")[1]
+            if atom in self.excluded:
+                self.excluded.remove(atom)
+                return f"Restored '{atom}' in {mixin_name} (draft)"
+            self.excluded.add(atom)
+            return f"Excluded '-{atom}' from {mixin_name} (draft)"
         if atom in self.added:
             self.added.remove(atom)
             self.picked_from.pop(atom, None)
@@ -83,47 +109,76 @@ class HostDraft:
         if ov:
             self.overlay_pkg_kw[atom] = ov
         if atom in self.excluded:
-            return (self.excluded.remove(atom), (True, f"Restored excluded package '{atom}'{f'::{ov}' if ov else ''} (draft)"))[1]
+            self.excluded.remove(atom)
+            return True, f"Restored excluded package '{atom}'{f'::{ov}' if ov else ''} (draft)"
         if atom in (inh := self.active_inherited_pkgs()):
             return True, (f"Unlocked '{atom}::{ov}' (single-pkg keyword on save)" if ov else f"'{atom}' is already inherited from mixin '{inh[atom]}'")
         self.added.add(atom)
         return True, (f"Added '{atom}::{ov}' (single-pkg keyword on save)" if ov else f"Added package '{atom}' (draft)")
     def remove_or_restore_host_override(self, atom: str, *, is_excluded: bool) -> str:
         if is_excluded:
-            return (self.excluded.discard(atom), f"Restored inherited package '{atom}' (draft)")[1]
-        return (self.added.discard(atom), self.picked_from.pop(atom, None), self.overlay_pkg_kw.pop(atom, None), f"Removed host package '{atom}' (draft)")[3]
+            self.excluded.discard(atom)
+            return f"Restored inherited package '{atom}' (draft)"
+        self.added.discard(atom)
+        self.picked_from.pop(atom, None)
+        self.overlay_pkg_kw.pop(atom, None)
+        return f"Removed host package '{atom}' (draft)"
     def set_use_flags(self, atom: str, raw_flags: str, *, replace: bool = False) -> tuple[bool, str]:
         if (atom := atom.strip()).startswith(("*/*", "-")) or not config.ATOM_RE.match(atom):
             return False, "Invalid atom (profile package.use expects 'cat/pkg', no '*/*')"
         if not (flags := raw_flags.split()):
-            return (self.use_rules.pop(atom, None), (True, f"Cleared USE overrides for '{atom}' (draft)"))[1] if replace else (False, "Specify at least one USE flag (e.g. 'vaapi -dvd')")
+            if replace:
+                self.use_rules.pop(atom, None)
+                return True, f"Cleared USE overrides for '{atom}' (draft)"
+            return False, "Specify at least one USE flag (e.g. 'vaapi -dvd')"
         if (bad := next((fl for fl in flags if ":" in fl or not config.USE_FLAG_RE.match(fl)), None)) is not None:
             return False, f"Invalid USE flag '{bad}' (no USE_EXPAND ':' syntax in profile)"
         self.use_rules[atom] = mix_ops.merge_use_flags(self.use_rules.get(atom, []), flags, replace=replace)
         return True, f"Set USE: {atom} {' '.join(self.use_rules[atom])} (draft)"
     def remove_use_rule(self, atom: str) -> str:
-        return (self.use_rules.pop(atom, None), f"Removed USE rule for '{atom}' (draft)")[1]
+        self.use_rules.pop(atom, None)
+        return f"Removed USE rule for '{atom}' (draft)"
     def toggle_service(self, unit: str, *, user: bool = False) -> str:
         mm, hm = (self.mixin_user_services_map, self.user_services) if user else (self.mixin_services_map, self.services)
         om, ds, sfx = self._orig["user_services" if user else "services"], self._dis_toggle[user], (" (user)" if user else "")
         if (md := next((mm[dn][unit] for dn in reversed(self._active_chain()) if unit in mm.get(dn, {})), None)) is not None:
             nd = not hm.get(unit, md)
-            return (hm.pop(unit, None) if (nd == md and unit not in om) else hm.__setitem__(unit, nd), f"{'Disabled' if nd else 'Enabled'} {unit}{sfx} (draft)")[1]
+            if nd == md and unit not in om:
+                hm.pop(unit, None)
+            else:
+                hm[unit] = nd
+            return f"{'Disabled' if nd else 'Enabled'} {unit}{sfx} (draft)"
         if hm.get(unit) is True:
-            return (ds.add(unit), hm.__setitem__(unit, False), f"Enabled {unit}{sfx} (draft)")[2]
+            ds.add(unit)
+            hm[unit] = False
+            return f"Enabled {unit}{sfx} (draft)"
         if hm.get(unit) is False:
-            return (hm.__setitem__(unit, True), f"Disabled {unit}{sfx} (draft)")[1] if unit in ds else (hm.pop(unit), f"Unchecked {unit}{sfx} (draft)")[1]
-        return (ds.discard(unit), hm.__setitem__(unit, False), f"Enabled {unit}{sfx} (draft)")[2]
+            if unit in ds:
+                hm[unit] = True
+                return f"Disabled {unit}{sfx} (draft)"
+            hm.pop(unit)
+            return f"Unchecked {unit}{sfx} (draft)"
+        ds.discard(unit)
+        hm[unit] = False
+        return f"Enabled {unit}{sfx} (draft)"
     def disable_service(self, unit: str, *, user: bool = False) -> str:
-        return ((self.user_services if user else self.services).__setitem__(unit, True), self._dis_toggle[user].add(unit), f"Force-disabled -{unit}{' (user)' if user else ''} (draft)")[2]
+        (self.user_services if user else self.services)[unit] = True
+        self._dis_toggle[user].add(unit)
+        return f"Force-disabled -{unit}{' (user)' if user else ''} (draft)"
     def clear_service_override(self, unit: str, *, user: bool = False) -> str:
         self._dis_toggle[user].discard(unit)
         return f"Cleared host override for {unit}{' (user)' if user else ''} (draft)" if (self.user_services if user else self.services).pop(unit, None) is not None else f"'{unit}' has no host override to clear"
     def set_ssh_port(self, raw: str) -> tuple[bool, str]:
-        return (False, f"Invalid SSH port '{raw}' (expected 1-65535)") if (not config.validate_port_spec(s := raw.strip()) or "-" in s) else (setattr(self, "ssh_port", int(s)), (True, f"Set SSH port = {int(s)} (draft)"))[1]
+        if not config.validate_port_spec(s := raw.strip()) or "-" in s:
+            return False, f"Invalid SSH port '{raw}' (expected 1-65535)"
+        self.ssh_port = int(s)
+        return True, f"Set SSH port = {self.ssh_port} (draft)"
     def set_open_ports(self, proto: str, raw: str) -> tuple[bool, str]:
         toks = list(dict.fromkeys(t.strip() for t in raw.replace(",", " ").split() if t.strip()))
-        return (False, f"Invalid {proto.upper()} port '{bad}' (expected e.g. '443' or '61001-61999')") if (bad := next((t for t in toks if not config.validate_port_spec(t)), None)) is not None else (setattr(self, f"open_{proto}", toks), (True, f"Set open_{proto}_ports = {', '.join(toks) or '(none)'} (draft)"))[1]
+        if (bad := next((t for t in toks if not config.validate_port_spec(t)), None)) is not None:
+            return False, f"Invalid {proto.upper()} port '{bad}' (expected e.g. '443' or '61001-61999')"
+        setattr(self, f"open_{proto}", toks)
+        return True, f"Set open_{proto}_ports = {', '.join(toks) or '(none)'} (draft)"
     def toggle_forward_policy(self) -> str:
         m_acc = any(self.mixin_net_meta.get(dn, {}).get("forward_policy") == "accept" for dn in self._active_chain())
         self.fwd_policy, self.explicit_fwd = ("drop", True) if (self.fwd_policy == "drop" and not self.explicit_fwd and m_acc) else (("accept", True) if self.fwd_policy == "drop" else ("drop", self._orig["explicit_fwd"] or m_acc))
@@ -138,10 +193,20 @@ class HostDraft:
         return (self.ssh_port, self.open_tcp, self.open_udp, self.fwd_policy, self.explicit_fwd) != tuple(self._orig[k] for k in ("ssh_port", "open_tcp", "open_udp", "fwd_policy", "explicit_fwd"))
     def toggle_overlay(self, name: str, registry_map: dict[str, tuple[str, str, str, str]]) -> str:
         if name in self.overlays:
-            return (self.overlays.pop(name), f"Removed overlay '{name}' (draft)")[1]
-        return (self.overlays.__setitem__(name, self._orig["overlays"][name]), f"Restored overlay '{name}' (draft)")[1] if name in self._orig["overlays"] else ((self.overlays.__setitem__(name, (registry_map[name][2], registry_map[name][3])), f"Declared overlay '{name}' (draft)")[1] if name in registry_map else f"'{name}' is declared in shared/common repos.conf")
+            self.overlays.pop(name)
+            return f"Removed overlay '{name}' (draft)"
+        if name in self._orig["overlays"]:
+            self.overlays[name] = self._orig["overlays"][name]
+            return f"Restored overlay '{name}' (draft)"
+        if name in registry_map:
+            self.overlays[name] = (registry_map[name][2], registry_map[name][3])
+            return f"Declared overlay '{name}' (draft)"
+        return f"'{name}' is declared in shared/common repos.conf"
     def add_overlay(self, name: str, sync_type: str, sync_uri: str) -> tuple[bool, str]:
-        return (False, f"Invalid overlay name '{name}'") if (not config.REPO_NAME_RE.match(name := name.strip()) or name in self.reserved_repos) else (self.overlays.__setitem__(name, (sync_type, sync_uri)), (True, f"Declared overlay '{name}' (draft)"))[1]
+        if not config.REPO_NAME_RE.match(name := name.strip()) or name in self.reserved_repos:
+            return False, f"Invalid overlay name '{name}'"
+        self.overlays[name] = (sync_type, sync_uri)
+        return True, f"Declared overlay '{name}' (draft)"
     def remove_overlay(self, name: str) -> str:
         return f"Removed overlay '{name}' (draft)" if self.overlays.pop(name, None) else f"'{name}' is managed outside host repos.conf"
 

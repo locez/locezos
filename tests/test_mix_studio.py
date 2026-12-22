@@ -230,13 +230,15 @@ class TestMixAndStudio(unittest.TestCase):
             self.assertEqual(mix_tui.cycle_use_override(True, default_on=False), False)
             self.assertEqual(mix_tui.cycle_use_override(False, default_on=False), None)
 
-            # metadata.xml parser preserves inline <pkg> text cleanly
+            # metadata.xml parser preserves inline <pkg> text cleanly & PMS pre-release version order
             meta = Path(tmp) / "metadata.xml"
             meta.write_text(
                 "<pkgmetadata><use><flag name='archive'>Support via <pkg>app-arch/libarchive</pkg></flag></use></pkgmetadata>",
                 encoding="utf-8",
             )
             self.assertEqual(portage._parse_metadata_use_desc(meta), {"archive": "Support via app-arch/libarchive"})
+            self.assertLess(portage._ver_key("2.8.0_beta1"), portage._ver_key("2.8.0"))
+            self.assertLess(portage._ver_key("2.8.0"), portage._ver_key("2.8.0_p1"))
 
 
 if __name__ == "__main__":

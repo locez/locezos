@@ -38,20 +38,20 @@
     </td>
     <td width="50%" valign="top">
       <strong>🌿 Your Name, Your Garden, Your Plugins</strong><br/>
-      Install under your own alias (<code>make install NAME=myos</code>), seed a decoupled <code>garden</code> repo with first-class mixins (<code>packages</code> + <code>etc/</code> + <code>services</code>), and drop executable scripts into <code>plugins/</code> for custom subcommands.
+      Install under your own alias (<code>make install NAME=myos</code>), seed or clone a decoupled <code>garden</code> repo in one command (<code>garden clone</code> / <code>link</code>), ship custom presets (<code>profiles/presets.toml</code>) &amp; mixins, and drop scripts into <code>plugins/</code> for custom subcommands.
     </td>
   </tr>
 </table>
 
-### 🎀 Three Presets (`--preset server | desktop | minimal`)
+### 🎀 Data-Driven Presets (`profiles/presets.toml`)
 
 | Preset | Mixins | Ready For |
 | :--- | :--- | :--- |
 | **`server`** *(default)* | `binpkg` · `base` · `tools` · `hardening` · `tsshd` | Cloud VPS & headless servers (signed binpkgs, firewall, fail2ban, BBR, bounded journald, UDP `tsshd`) |
-| **`desktop`** | `binpkg` · `base` · `tools` · `dev` · `desktop-plasma` · `media` | KDE Plasma Wayland workstation (PipeWire, crisp fontconfig, Electron Wayland, dev & media) |
+| **`desktop`** | `binpkg` · `base` · `tools` · `dev` · `desktop-plasma` · `media` | KDE Plasma Wayland workstation (PipeWire, crisp fontconfig, dev & media) |
 | **`minimal`** | `binpkg` · `base` | Minimal Gentoo canvas to compose your own spells from scratch (`locezos mix ui`) |
 
-> **✨ Signature Add-ons**: layer on `cjk` + `input` (Fcitx5 + Rime), `im` (Telegram / QQ / WeChat), `gaming` (Steam / Gamescope / Proton / 32-bit), `streaming` (OBS / Sunshine / bilihud), `containers` (Docker / QEMU / k8s), or `ai` (coding CLIs) whenever you want.
+> **✨ Custom Presets & Add-ons**: define your own presets (e.g. `homelab`, `workstation`) in `<garden>/profiles/presets.toml`, clone an existing host with `locezos init --from <host>`, or layer on `cjk` + `input` (Fcitx5 + Rime), `im` (Telegram / QQ / WeChat), `gaming` (Steam / Gamescope / Proton / 32-bit), `streaming` (OBS / Sunshine / bilihud), `containers` (Docker / QEMU / k8s), or `ai` (coding CLIs) whenever you want.
 
 ---
 
@@ -63,8 +63,9 @@
 # Preview deployment plan over SSH (auto-reinstalls Gentoo systemd if needed)
 locezos deploy root@my-server.example.com --preset server --dry-run
 
-# Deploy with signed binpkgs + hardening (add --name myos for your own CLI alias)
+# Deploy with signed binpkgs + hardening (or target a [hosts.<alias>] entry in garden.toml)
 locezos deploy root@my-server.example.com --preset server --binhost official
+locezos deploy beta --dry-run   # resolves ssh, port & alias from <garden>/garden.toml
 ```
 
 ### Directly on a Gentoo Stage3 (`x86_64` or `arm64`)
@@ -75,13 +76,16 @@ git clone https://github.com/locez/locezos.git ~/locezos && cd ~/locezos
 # Install globally (optionally under your own alias, e.g. NAME=myos)
 make install
 
-# Seed your own decoupled garden repo (auto-links ~/.config/locezos/garden)
+# Seed a new personal garden OR clone & bind a shared one in a single command
 locezos seed ~/my-blooms
+# locezos garden clone https://github.com/locez/locezos-blooms.git  (or: locezos garden link ~/my-blooms)
 
-# Initialize your host (Mainland China mirrors: --binhost ustc or --binhost tuna)
-locezos init --preset server --binhost official
+# Initialize from a preset (or clone an existing host's stack with --from <host>)
+locezos init --preset server --binhost official --with-overlays
+# locezos init --from my-server --with-overlays
 
-# Bloom configs, weave packages & enable services
+# Preview inline diffs, then bloom configs, weave packages & enable services
+locezos bloom --dry-run --diff
 locezos bloom && locezos weave --sync && locezos bloom services
 ```
 
@@ -119,17 +123,19 @@ locezos context [--json]                   # ✧ Single-shot host & garden snaps
 locezos verify [--weave] [--json]          # ✦ Unified pre-approval gate (strict lint + bloom plan + git + emerge -p)
 locezos probe [--json]                     # ✧ Hardware probe (CPU, RAM jobs, GPU VIDEO_CARDS, laptop/BT/Wi-Fi)
 locezos update [--no-bloom] [--dry-run]    # ✦ Git-pull LocezOS & garden repos, then bloom configs
-locezos garden [status|doctor|bloom|update] # ✿ Parallel multi-host fleet orchestration & health checks
-locezos bloom [portage|etc|services|eselect|kernel] [--dry-run]
-                                           # ✦ Reconcile configs (<1s)
+locezos garden [status|doctor|bloom|update|clone|link]
+                                           # ✿ Parallel fleet ops & one-command garden sharing
+locezos bloom [portage|etc|services|eselect|kernel] [--dry-run] [--diff]
+                                           # ✦ Reconcile configs (<1s) or preview inline diffs
 locezos weave [profile|world] [--sync] [--dry-run]
                                            # ✦ Sync & install @profile (fast) or full @world
 locezos prune [--dry-run]                  # ✦ Deselect redundant world entries & depclean
-locezos seed [~/my-blooms]                 # ✦ Seed a personal garden repo (with custom mixins)
-locezos init [--host name --probe|--portable] [--preset server]
-                                           # ✦ Scaffold a new host profile & /etc/portage
-locezos deploy root@host [--reinstall]     # ✦ Remote Gentoo reinstall + LocezOS deploy
-locezos lint [--strict]                    # ✦ Validate Portage profile syntax & mixins.toml
+locezos seed [~/my-blooms]                 # ✦ Seed a personal garden repo (with custom mixins & presets)
+locezos init [--preset name|--from host] [--with-overlays] [--probe|--portable]
+                                           # ✦ Scaffold or clone a host profile & /etc/portage
+locezos deploy <alias|root@host> [--reinstall]
+                                           # ✦ Remote Gentoo reinstall + deploy (resolves garden.toml aliases)
+locezos lint [--strict]                    # ✦ Validate Portage profiles, manifests & public-repo privacy
 locezos completions [fish|zsh|bash]        # ✦ Thin multi-shell completions powered by '__complete'
 locezos diff [all|portage|etc|kernel]      #   Unified color diff
 locezos gather [all|portage|kernel]        # ✦ Gather autounmask & kernel .config (--running)
@@ -167,9 +173,11 @@ Run `locezos mixins` anytime for a live view of upstream mixins and your persona
 
 ---
 
-## ✦ AI-Native Workflow & Safety Guarantees
+## ✦ AI-Native Workflow, Engineering & Safety Guarantees
 
 - **Built-in Agent Skills (auto-installed by `make install`)**: Ships standard `SKILL.md` skills [`skills/locezos/`](skills/locezos/SKILL.md) (host operator) and [`skills/locezos-garden/`](skills/locezos-garden/SKILL.md) (multi-host garden architect & placement playbook). `make install` automatically links them into `~/.agents/skills` (cross-agent standard) plus any detected agent config dir (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.config/opencode`, `~/.config/merry`, `~/.gemini`; or run `make install-skills` / `npx skills add locez/locezos`). Any AI agent can orient with `locezos context --json`, edit declarative Git files, self-check with `locezos verify [--weave] --json`, and hand you a clean `git diff` + impact brief to approve.
+- **Lean, Verified & Fast Zero-Dep Core**: ~4,200 LOC across 23 strictly acyclic Python 3 stdlib modules with pure-Python Gentoo fast-paths (zero heavy imports on `__complete`, instant TUI rendering), backed by an 84-bug property-based test suite, 49 formal invariants ([`docs/INVARIANTS.md`](docs/INVARIANTS.md)), and a zero-dependency benchmark harness (`make bench`).
+- **Automatic Public-Repo Privacy Lint**: `locezos lint --strict` (and `verify`) scans tracked `hosts/*/etc/` and `host.toml` files to catch private keys, secret tokens, RFC1918 LAN IPs, and UUIDs before you share or push a public garden.
 - **Zero collateral overwrites & safe orphan pruning**: `locezos bloom portage` ignores unmanaged tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `env/clang.conf`); `locezos bloom etc` tracks managed files in `/var/lib/locezos/managed-etc.json`, pruning removed mixin files only when untouched on disk and never touching hand-edited or unmanaged `/etc` files.
 - **Anti-clobber kernel `.config`**: `locezos bloom` only seeds `/usr/src/linux/.config` when missing; it never overwrites a modified `.config` unless you explicitly run `locezos bloom kernel`.
 - **Clean `@world` hygiene**: ad-hoc `emerge` experiments stay isolated in `/var/lib/portage/world`, while `locezos gather` and `locezos prune` fold or trim them cleanly.

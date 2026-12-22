@@ -13,11 +13,9 @@ from .context import Context
 def _portage_prep(ctx: Context, spec, *, dry_run: bool) -> None:
     if portage.apply_portage(ctx, spec, dry_run=dry_run) and dry_run:
         ui.info("Note: Portage config has unsynced changes; preview reflects currently synced /etc/portage")
-
 def _warn_autounmask(ctx: Context, spec) -> None:
     if dr := portage.autounmask_drift(ctx, spec):
         ui.warn(f"Autounmask updated: {', '.join(dr)} — run '{ctx.prog} gather portage'")
-
 def run_weave(ctx: Context, spec, *, scope: str = "profile", sync: bool = False, yes: bool = False, dry_run: bool = False) -> None:
     ui.banner(f"✿ {ctx.brand} · Weave ✦ host: {spec.host} [{'preview:' + scope if dry_run else scope}]")
     _portage_prep(ctx, spec, dry_run=dry_run)

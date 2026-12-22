@@ -23,7 +23,8 @@ def load_fleet_hosts(ctx: Context, filter_names: list[str] | None = None) -> lis
         for n, c in tbl.items():
             if isinstance(c, dict):
                 loc = bool(c.get("local", n == hn))
-                cfg[n] = FleetHost(n, str(c["ssh"]) if "ssh" in c else (None if loc else n), int(c.get("port", 22)), str(c.get("alias", ctx.prog)), loc)
+                port = system.parse_port(c.get("port", 22), f"port for host '{n}' in garden.toml")
+                cfg[n] = FleetHost(n, str(c["ssh"]) if "ssh" in c else (None if loc else n), port, str(c.get("alias", ctx.prog)), loc)
     for n in config.list_hosts(ctx.garden_root):
         cfg.setdefault(n, FleetHost(n, None if n == hn else n, 22, ctx.prog, n == hn))
     if filter_names and (miss := sorted(set(filter_names) - set(cfg))):
@@ -70,7 +71,6 @@ def _ssh_cmd(fh: FleetHost, argv: list[str]) -> list[str]:
     if not (target := fh.ssh or fh.name) or target.startswith("-"):
         raise ValueError(f"invalid SSH target {target!r}")
     return ["ssh", *deploy.ssh_opts(fh.port), "--", target, " ".join(shlex.quote(a) for a in (fh.alias, "--host", fh.name, *argv))]
-
 def _ssh_json_probe(fh: FleetHost, subcmd_args: str) -> dict:
     cmd = _ssh_cmd(fh, subcmd_args.split())
     try:
@@ -83,7 +83,6 @@ def _ssh_json_probe(fh: FleetHost, subcmd_args: str) -> dict:
         return _err_row(fh, "invalid JSON (upgrade remote locezos)")
     except Exception as exc:
         return _err_row(fh, str(exc))
-
 def _probe_fleet_host(ctx: Context, fh: FleetHost, *, kind: str = "card") -> dict:
     if not fh.local:
         return _ssh_json_probe(fh, f"{kind} --json")
@@ -94,7 +93,6 @@ def _probe_fleet_host(ctx: Context, fh: FleetHost, *, kind: str = "card") -> dic
         return {"reachable": True, "local": True, **layers.collect_card_data(ctx, fh.name)}
     except (SystemExit, Exception) as exc:
         return _err_row(fh, str(exc) or "host config not found", True)
-
 def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool, interactive: bool = False) -> tuple[str, int, str]:
     extra = ["--dry-run"] if dry_run else []
     try:
@@ -103,19 +101,16 @@ def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool
         return fh.name, cp.returncode, "" if (fh.local and interactive) else (cp.stdout + cp.stderr).strip()
     except Exception as exc:
         return fh.name, 1, str(exc)
-
 def _pmap(fn, items: list, max_w: int) -> list:
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=min(max_w, max(1, len(items)))) as pool:
         return list(pool.map(fn, items))
-
 def _link_garden(dest: Path) -> None:
     if not config.is_garden_dir(dest):
         ui.die(f"{dest} is not a LocezOS garden directory (missing hosts/ or profiles/repo_name)")
     (cfg := config.GARDEN_CONFIG_PATHS[0]).parent.mkdir(parents=True, exist_ok=True)
     cfg.write_text(f"{dest}\n", encoding="utf-8")
     ui.ok(f"Linked default garden ({cfg}) -> {dest}")
-
 def _print_fleet_table(ctx: Context, rows: list[dict], *, is_doc: bool) -> None:
     ui.banner(f"✿ {ctx.brand} · Garden {'Doctor' if is_doc else 'Fleet'} ✦ {ctx.garden_repo_name} ({len(rows)} host(s))")
     print(ui.paint("mist", f"  {'HOST':<14} {'HEALTH':<20} {'ISSUES':<18} TOP FIX" if is_doc else f"  {'HOST':<14} {'ARCH / KERNEL':<28} {'PACKAGES':<22} {'SERVICES':<14} STATUS"))
@@ -138,7 +133,7 @@ def _print_fleet_table(ctx: Context, rows: list[dict], *, is_doc: bool) -> None:
 def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:
     action = args.garden_action or "status"
     if action in ("link", "clone"):
-        dest = Path(d).expanduser().resolve() if (d := getattr(args, "path" if action == "link" else "dest", None)) else (Path(".").resolve() if action == "link" else (Path.home() / Path(args.url.rstrip("/")).stem).resolve())
+        dest = Path(d).expanduser().resolve() if (d := getattr(args, "path" if action == "link" else "dest", None)) else (Path(".").resolve() if action == "link" else (Path.home() / Path(args.url.rstrip("/")).name.removesuffix(".git")).resolve())
         if action == "clone":
             if dest.exists():
                 ui.die(f"destination already exists: {dest}")

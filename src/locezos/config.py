@@ -11,7 +11,6 @@ VERSION = "0.1.0"
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent.parent
 TEMPLATES_DIR, SCRIPTS_DIR = PACKAGE_ROOT / "templates", PACKAGE_ROOT / "scripts"
-LAYER_NAMES = ("portage", "etc", "services", "eselect", "kernel")
 VALID_TIERS, VALID_ARCHES = ("core", "desktop", "extra", "garden"), ("amd64", "arm64")
 REPO_DST, PORTAGE_DST = Path("/var/db/repos/locezos"), Path("/etc/portage")
 GARDEN_CONFIG_PATHS = (Path.home() / ".config" / "locezos" / "garden", Path("/etc/locezos/garden"))
@@ -46,71 +45,67 @@ def validate_port_spec(token: str) -> bool:
         return False
     parts = token.split("-", 1) if "-" in token else [token]
     return all(p.isdigit() and 1 <= int(p) <= 65535 for p in parts) and (len(parts) == 1 or int(parts[0]) <= int(parts[1]))
-
 def read_entries(path: Path) -> list[str]:
     return [s for raw in path.read_text(encoding="utf-8", errors="replace").splitlines() if (s := raw.strip()) and not s.startswith("#")] if path.is_file() else []
-
 def list_hosts(garden_root: Path) -> list[str]:
     try:
         return sorted(e.name for e in os.scandir(garden_root / "hosts") if e.name != "common" and e.is_dir())
     except OSError:
         return []
-
 def load_presets(framework_root: Path | None = None, garden_root: Path | None = None) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
     import tomllib
     fw = (framework_root or REPO_ROOT).resolve()
     presets, summaries = {}, {}
     for root in (fw, *([garden_root.resolve()] if garden_root and garden_root.resolve() != fw else [])):
         if (pf := root / "profiles" / "presets.toml").is_file():
-            for name, cfg in tomllib.loads(pf.read_text(encoding="utf-8")).items():
+            try:
+                data = tomllib.loads(pf.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                raise ValueError(f"{pf}: invalid presets.toml ({exc})") from exc
+            for name, cfg in data.items():
                 if isinstance(cfg, dict) and isinstance(cfg.get("mixins"), list):
                     presets[name], summaries[name] = tuple(str(m) for m in cfg["mixins"]), str(cfg.get("summary", ""))
     return presets, summaries
-
 def __getattr__(name: str):
     if name in ("INIT_PRESETS", "PRESET_SUMMARIES"):
         globals()["INIT_PRESETS"], globals()["PRESET_SUMMARIES"] = load_presets()
         return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
+def _read_strip(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip() if path.is_file() else ""
+    except OSError:
+        return ""
 def locezos_version(repo_root: Path | None = None) -> str:
     root = (repo_root or REPO_ROOT).resolve()
     dot_git = root / ".git"
-    gd, cd = (dot_git, dot_git) if dot_git.is_dir() else (None, None)
-    if gd is None and dot_git.is_file() and (txt := dot_git.read_text(encoding="utf-8", errors="replace").strip()).startswith("gitdir:"):
+    gd = cd = dot_git if dot_git.is_dir() else None
+    if gd is None and (txt := _read_strip(dot_git)).startswith("gitdir:"):
         gd = Path(txt[7:].strip())
         gd = gd if gd.is_absolute() else (root / gd).resolve()
-        cd = (gd / (gd / "commondir").read_text(encoding="utf-8", errors="replace").strip()).resolve() if (gd / "commondir").is_file() else gd
-    if gd is not None and cd is not None:
-        try:
-            head = (gd / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            head = ""
-        if head and not head.startswith("ref:") and len(head) >= 7:
+        cd = (gd / cdir).resolve() if (cdir := _read_strip(gd / "commondir")) else gd
+    if gd and cd and (head := _read_strip(gd / "HEAD")):
+        if not head.startswith("ref:") and len(head) >= 7:
             return f"{VERSION} ({head[:7]})"
         if head.startswith("ref:"):
             ref = head[4:].strip()
-            for base in (gd, cd):
-                if (rf := base / ref).is_file() and (sha := rf.read_text(encoding="utf-8", errors="replace").strip()):
-                    return f"{VERSION} ({sha[:7]})"
-            if (pf := cd / "packed-refs").is_file():
-                for ln in pf.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not ln.startswith(("#", "^")) and " " in ln and ln.split(" ", 1)[1].strip() == ref:
-                        return f"{VERSION} ({ln.split(' ', 1)[0][:7]})"
+            if sha := next((s for b in (gd, cd) if (s := _read_strip(b / ref))), ""):
+                return f"{VERSION} ({sha[:7]})"
+            for ln in _read_strip(cd / "packed-refs").splitlines():
+                if not ln.startswith(("#", "^")) and " " in ln and ln.split(" ", 1)[1].strip() == ref:
+                    return f"{VERSION} ({ln.split(' ', 1)[0][:7]})"
     return VERSION
-
 def is_garden_dir(path: Path) -> bool:
     return (path / "hosts").is_dir() and (path / "profiles" / "repo_name").is_file()
-
 def resolve_garden_root(explicit: str | Path | None = None, *, framework_root: Path | None = None, config_paths: tuple[Path, ...] | None = None) -> Path:
     fw = (framework_root or REPO_ROOT).resolve()
     if explicit is not None:
         return Path(explicit).expanduser().resolve()
     if env_val := os.environ.get("LOCEZOS_GARDEN", "").strip():
         return Path(env_val).expanduser().resolve()
-    for cand in ((cwd := Path.cwd().resolve()), *cwd.parents):
-        if cand != fw and is_garden_dir(cand):
-            return cand
+    cwd = Path.cwd().resolve()
+    if found := next((c for c in (cwd, *cwd.parents) if c != fw and is_garden_dir(c)), None):
+        return found
     for cfg in (GARDEN_CONFIG_PATHS if config_paths is None else config_paths):
         if (entries := read_entries(cfg)) and (cand := Path(entries[0]).expanduser().resolve()).is_dir():
             return cand
