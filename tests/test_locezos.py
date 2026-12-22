@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, completions, config, deploy, doctor, fleet, init_host, layers, mix, mix_ui, mixins, packages, plugins, portage, system
+from locezos import cli, completions, config, deploy, doctor, fleet, init_host, layers, mix, mix_tui, mix_ui, mixins, packages, plugins, portage, system
 from locezos.context import Context
 
 
@@ -777,65 +777,62 @@ class TestMixCommand(unittest.TestCase):
                 srch_out = self._run_mix(ctx, "mybox", ["search", "gamescope"])
             self.assertIn("[mixin: gaming]", srch_out)
 
-    def test_mix_ui_studio_drilldown_pick_exclude_and_badges(self) -> None:
+    def test_mix_tui_draft_transactional_revert_pick_exclude_and_commit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ctx = self._make_host_ctx(Path(tmp), "mybox", arch="amd64")
             spec = system.resolve_host(ctx, "mybox")
+            parent_before = (spec.prof_dir / "parent").read_text(encoding="utf-8")
 
-            # 1) Hub -> Enter on inactive 'gaming' -> pick gamescope -> Esc -> Enter on active 'tools' -> exclude telnet-bsd -> Esc -> Esc
-            fzf_seq = iter([
-                ("enter", ["·  gaming            4 pkgs       [extra  ]  +steam-overlay,locez  Gaming"]),
-                ("enter", ["·  gui-wm/gamescope                        [Enter/Tab to cherry-pick + USE/kw]"]),
-                ("", []),
-                ("enter", ["✦  tools             2 pkgs       [core   ]  gentoo            Tools"]),
-                ("enter", ["✦  net-misc/telnet-bsd                     [inherited — Enter to exclude]"]),
-                ("", []),
-                ("", []),
-            ])
+            draft = mix_tui.HostDraft.load(ctx, spec)
+            self.assertEqual(draft.diff_lines(), [])
+
+            # Toggling a mixin off and back on restores exact original order and yields ZERO diff!
+            draft.toggle_mixin("base")
+            self.assertEqual(len(draft.diff_lines()), 1)
+            draft.toggle_mixin("base")
+            self.assertEqual(draft.mixins, draft.orig_mixins)
+            self.assertEqual(draft.diff_lines(), [])
+
+            # Draft edits NEVER touch disk until commit()!
+            draft.toggle_mixin_package("gaming", "gui-wm/gamescope")   # cherry-pick from inactive
+            draft.toggle_mixin_package("tools", "net-misc/telnet-bsd") # exclude from active
+            ok_ov, _ = draft.add_overlay("custom", "git", "https://example.com/custom.git")
+            self.assertTrue(ok_ov)
+            ok_pkg, _ = draft.add_host_package("app-misc/foo::custom")
+            self.assertTrue(ok_pkg)
+            ok_use, _ = draft.set_use_flags("media-video/mpv", "vaapi -dvd")
+            self.assertTrue(ok_use)
+            draft.toggle_service("docker.service")
+
+            # Disk is STILL untouched before commit!
+            self.assertEqual((spec.prof_dir / "parent").read_text(encoding="utf-8"), parent_before)
+            self.assertFalse((spec.prof_dir / "packages").exists())
+            self.assertFalse((spec.host_dir / "services").exists())
+
+            ops = draft.diff_lines()
+            self.assertEqual(len(ops), 6)
+
+            # Commit persists cleanly and passes strict lint!
             buf = io.StringIO()
-            with (
-                mock.patch("shutil.which", return_value="/usr/bin/fzf"),
-                mock.patch.object(mix_ui, "_run_fzf", side_effect=lambda *a, **kw: next(fzf_seq)),
-                mock.patch("sys.stdin.isatty", return_value=False),
-                contextlib.redirect_stdout(buf),
-            ):
-                mix_ui.cmd_mix_ui(ctx, spec)
+            with contextlib.redirect_stdout(buf):
+                res = draft.commit(ctx, spec)
+            self.assertTrue(res["changed_portage"])
+            self.assertTrue(res["changed_services"])
+            self.assertEqual(res["new_overlays"], ["custom"])
 
-            prof = ctx.garden_root / "profiles" / "hosts" / "mybox"
-            pkgs = (prof / "packages").read_text(encoding="utf-8")
+            pkgs = (spec.prof_dir / "packages").read_text(encoding="utf-8")
             self.assertIn("gui-wm/gamescope", pkgs)
             self.assertIn("-net-misc/telnet-bsd", pkgs)
-            self.assertIn("gui-wm/gamescope pipewire", (prof / "package.use").read_text(encoding="utf-8"))
-            self.assertIn("Mix Studio Summary", buf.getvalue())
+            self.assertIn("app-misc/foo", pkgs)
+            self.assertIn("gui-wm/gamescope pipewire", (spec.prof_dir / "package.use").read_text(encoding="utf-8"))
+            self.assertIn("media-video/mpv -dvd vaapi", (spec.prof_dir / "package.use").read_text(encoding="utf-8"))
+            self.assertIn("app-misc/foo::custom ~amd64", (spec.host_dir / "package.accept_keywords" / "00-overlays").read_text(encoding="utf-8"))
+            self.assertIn("docker.service", (spec.host_dir / "services").read_text(encoding="utf-8"))
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
 
-            # Hub badges reflect ◐ picked and -1 excl live!
-            spec = system.resolve_host(ctx, "mybox")
-            hub_rows = "\n".join(mix_ui._build_mixin_hub_rows(ctx, spec, "amd64"))
-            self.assertIn("◐  gaming", hub_rows)
-            self.assertIn("1/4 picked", hub_rows)
-            self.assertIn("-1 excl", hub_rows)
-
-            # mix inspect reflects picked & excluded status live!
-            insp_gaming = self._run_mix(ctx, "mybox", ["inspect", "gaming"])
-            self.assertIn("(picked)", insp_gaming)
-            insp_tools = self._run_mix(ctx, "mybox", ["inspect", "tools"])
-            self.assertIn("(excluded)", insp_tools)
-
-            # 2) Direct jump into services view toggles docker.service
-            svc_seq = iter([
-                ("enter", ["·  docker.service                            [available — Enter: enable]"]),
-                ("", []),
-            ])
-            buf2 = io.StringIO()
-            with (
-                mock.patch("shutil.which", return_value="/usr/bin/fzf"),
-                mock.patch.object(mix_ui, "_list_installed_system_units", return_value=["docker.service"]),
-                mock.patch.object(mix_ui, "_run_fzf", side_effect=lambda *a, **kw: next(svc_seq)),
-                mock.patch("sys.stdin.isatty", return_value=False),
-                contextlib.redirect_stdout(buf2),
-            ):
-                mix_ui.cmd_mix_ui(ctx, spec, section="services")
-            self.assertIn("docker.service", (ctx.garden_root / "hosts" / "mybox" / "services").read_text(encoding="utf-8"))
+            # Unicode width clipping handles CJK & narrow widths cleanly
+            self.assertEqual(mix_tui._clip("你好世界", 5), "你好…")
+            self.assertEqual(mix_tui._clip("abc", 10), "abc")
 
 
 class TestDoctorFleetAndErgonomics(unittest.TestCase):

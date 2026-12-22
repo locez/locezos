@@ -554,7 +554,7 @@ complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_sub
 complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from adopt" -l all -d "Adopt all ad-hoc @world packages"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from adopt" -s a -l apply -d "Bloom portage & deselect adopted packages from @world"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a inspect -d "Inspect a mixin's packages, USE flags, services & managed /etc files"
-complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a ui -d "Interactive fzf studio: customize mixins, pick/exclude pkgs, USE, services & overlays"
+complete -c locezos -n "__fish_seen_subcommand_from mix; and not __fish_seen_subcommand_from $mix_args" -a ui -d "Full-screen interactive TUI studio (draft + review/save/discard, zero deps)"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from ui" -l with-overlays -d "Auto-declare missing overlays for added mixins"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from ui" -s a -l apply -d "Immediately bloom & weave/prune after exiting studio"
 complete -c locezos -n "__fish_seen_subcommand_from mix; and __fish_seen_subcommand_from ui" -s y -l yes -d "Skip confirmation prompts"

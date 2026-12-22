@@ -7,7 +7,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 - Only commit public-safe configs under `hosts/{common,<host>}/etc/`.
 
 ## Where Things Belong
-- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `mix`, `mix_ui`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
+- **`src/locezos/`**: Zero-dependency Python 3 package (`config`, `context`, `layers`, `portage`, `mixins`, `mix`, `mix_ui`, `mix_tui`, `doctor`, `fleet`, `init_host`, `deploy`, `plugins`, `completions`, `cli`) with external `templates/` (for `seed`/`init`/`mix` scaffolds) and standalone POSIX `scripts/*.sh` (for SSH `deploy`).
 - **`profiles/mixins/<domain>/` & `profiles/mixins.toml`**: First-class feature modules (`core` & `desktop` tiers are pure `::gentoo`; `extra` tier explicitly declares required overlays in `profiles/mixins.toml`).
   - Mixins may ship `etc/` files and `services` / `user-services` alongside Portage files; `locezos bloom` merges `/etc` across `framework common -> active mixins -> garden common -> host` and excludes non-Portage files when syncing `/var/db/repos/`.
   - Keep `packages` alphabetically sorted, avoid global `USE` flags in core mixins (maximize `binpkg` hits), and document every `package.accept_keywords` entry with a `#` comment.
@@ -34,7 +34,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 1. **Compose mixins, packages, overlays, USE flags, or services**:
    - Interactive/declarative host composition via `locezos mix` (pass `-a/--apply` to immediately bloom + weave/prune/sync):
      - `locezos mix` (`show`) / `mix inspect <mixin>`: inspect host composition or any mixin's packages, USE rules, services & `/etc` files.
-     - `locezos mix ui` / `mix search <query> [--pick]`: zero-dep `fzf` interactive mixin workshop & fast `eix` search with mixin badges.
+     - `locezos mix ui [section|mixin]` / `mix search <query> [--pick]`: zero-dep full-screen `curses` Mix Studio TUI (transactional draft + review/save/discard across Mixins/Packages/USE/Services/Overlays) & fast `eix` search with mixin badges.
      - `locezos mix add <mixin | cat/pkg | cat/pkg::overlay ...> [--with-overlays] [-a]`: add whole mixin(s) (arch-validated), single package(s), or overlay package(s) with single-package keyword (`cat/pkg::<overlay> ~<arch>` in `00-overlays`).
      - `locezos mix pick <mixin> <pkg...> [--with-overlays] [-a]`: cherry-pick package(s) plus matching `package.use` / `package.accept_keywords` rules.
      - `locezos mix use <cat/pkg> <flag...> [--rm] [-a]` & `locezos mix service <enable|disable|rm> <unit...> [--user] [-a]`: declaratively manage host USE flags and systemd units.
