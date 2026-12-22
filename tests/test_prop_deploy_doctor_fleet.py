@@ -240,7 +240,7 @@ class TestPropDeployDoctorAndFleet(unittest.TestCase):
             )
             recorded_interactive: list[tuple[str, bool]] = []
 
-            def _fake_action(_ctx, fh, _subcmd, *, dry_run=False, interactive=False):
+            def _fake_action(_ctx, fh, _subcmd, *, dry_run=False, interactive=False, no_bloom=False):
                 recorded_interactive.append((fh.name, interactive))
                 return fh.name, 0, ""
 

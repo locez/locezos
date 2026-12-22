@@ -16,8 +16,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from locezos import chrono, layers, packages, portage, system
-from locezos.context import Context, EselectStatus, HostSpec, KernelStatus, ServiceStatus
+from locezos import chrono, cli, layers, packages, portage, system
+from locezos.context import Context, HostSpec
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
@@ -68,77 +68,124 @@ def _seed_host_etc(ctx: Context, spec: HostSpec, etc_root: Path, files: dict[str
     return manifest
 
 
-class TestAwakenPlanAndFormatting(unittest.TestCase):
-    def test_build_and_print_awaken_plan_full_and_bloom_only(self) -> None:
+class TestBloomAutoRingAndWeaveIntegration(unittest.TestCase):
+    def test_retired_awaken_seal_and_check_handlers_removed(self) -> None:
+        for attr in ("cmd_awaken", "build_awaken_plan", "print_awaken_plan", "cmd_rewind"):
+            self.assertFalse(hasattr(chrono, attr), f"retired symbol chrono.{attr} still present")
+        for attr in ("cmd_seal", "cmd_check"):
+            self.assertFalse(hasattr(packages, attr), f"retired symbol packages.{attr} still present")
+        self.assertTrue(callable(chrono.cmd_rollback))
+        self.assertTrue(callable(chrono.next_ring_id))
+
+    def test_bloom_auto_records_ring_no_ring_and_weave_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ctx, spec, etc_root, rings_dir = _setup_chrono_env(Path(tmp))
-            (spec.host_dir / "binrepos.conf").mkdir(parents=True)
-            (spec.host_dir / "binrepos.conf" / "gentoobinhost.conf").write_text("[binhost]\n", encoding="utf-8")
-            (spec.host_dir / "host.toml").write_text(
-                '[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n\n[storage]\nbtrfs_snapshots = "auto"\n',
-                encoding="utf-8",
+            _seed_host_etc(ctx, spec, etc_root, {"demo.conf": (b"v1\n", 0o644)})
+
+            fake_layers = (
+                layers.Layer("portage", lambda _ctx, _spec, *, dry_run, explicit=False: True),
+                layers.Layer("etc", lambda _ctx, _spec, *, dry_run, explicit=False: False),
             )
-            (spec.host_dir / "etc" / "demo.conf").parent.mkdir(parents=True, exist_ok=True)
-            (spec.host_dir / "etc" / "demo.conf").write_text("hello=1\n", encoding="utf-8")
-            (spec.host_dir / "kernel").mkdir(parents=True, exist_ok=True)
-            (spec.host_dir / "kernel" / "config").write_text("CONFIG_X=y\n", encoding="utf-8")
-            ctx.kernel_link.mkdir(parents=True, exist_ok=True)
+            fake_map = {l.name: l for l in fake_layers}
+            noop_layers = (layers.Layer("portage", lambda _ctx, _spec, *, dry_run, explicit=False: False),)
 
-            svcs = [
-                ServiceStatus("sshd.service", False, False, "enabled", True, False),
-                ServiceStatus("fail2ban.service", False, False, "disabled", False, False),
-                ServiceStatus("pipewire.service", True, False, "enabled", True, True),
-            ]
-            es = [EselectStatus("editor", "nano", "vim", False)]
+            # 1. bloom --dry-run --weave never records a Ring and previews weave cleanly
+            buf_dry = io.StringIO()
             with (
-                mock.patch.object(layers, "inspect_services", return_value=svcs),
-                mock.patch.object(layers, "inspect_eselect", return_value=es),
-                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc", "sys-apps/fd"}, {"app-misc/mc", "dev-util/trial"}, ["sys-apps/fd"])) as lpw,
+                mock.patch.object(layers, "LAYERS", fake_layers),
+                mock.patch.object(layers, "LAYER_MAP", fake_map),
+                mock.patch.object(packages, "run_weave") as m_weave,
+                contextlib.redirect_stdout(buf_dry),
             ):
-                plan = chrono.build_awaken_plan(ctx, spec, rings_dir=rings_dir, include_weave=True, etc_root=etc_root)
-                lpw.assert_called_once()
+                packages.cmd_bloom(ctx, argparse.Namespace(host="mybox", target="all", dry_run=True, diff=False, no_ring=False, note="dry", weave=True, yes=True, rings_dir=rings_dir, etc_root=etc_root))
+            m_weave.assert_not_called()
+            self.assertEqual(chrono.list_rings(rings_dir), [])
+            self.assertIn("[WEAVE]", buf_dry.getvalue())
 
-            self.assertEqual(plan["lint_issues"], [])
-            self.assertTrue(plan["binpkg_enabled"])
-            self.assertEqual(plan["next_ring_id"], 1)
-            self.assertEqual(plan["kernel_status"], "SEED")
-            self.assertEqual(plan["packages_missing"], ["sys-apps/fd"])
-            self.assertEqual(plan["packages_adhoc"], ["dev-util/trial"])
-            self.assertEqual(plan["network_policy"]["ssh_port"], 2222)  # type: ignore[index]
-            self.assertIn("443", plan["network_policy"]["tcp_ports"])  # type: ignore[index]
-            self.assertEqual([s["unit"] for s in plan["services_changes"]], ["fail2ban.service", "pipewire.service"])  # type: ignore[index]
-            self.assertEqual(plan["eselect_changes"][0]["module"], "editor")  # type: ignore[index]
-            self.assertEqual(plan["etc_changes"][0]["action"], "NEW")  # type: ignore[index]
-            self.assertEqual(plan["storage_snapshot_mode"], "auto")
-
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                chrono.print_awaken_plan(plan, ctx)
-            out = buf.getvalue()
-            self.assertIn("✦ Awakening Plan · Ring #1 ✦", out)
-            self.assertIn("binpkg ON", out)
-            self.assertIn("sys-apps/fd", out)
-            self.assertIn("fail2ban.service", out)
-            self.assertIn("ssh=2222", out)
-
-            # include_weave=False does not call load_profile_and_world; removing binrepos flips binpkg_enabled
-            (spec.host_dir / "binrepos.conf" / "gentoobinhost.conf").unlink()
-            (spec.host_dir / "binrepos.conf").rmdir()
+            # 2. bloom with no changes does NOT record a Ring
             with (
-                mock.patch.object(layers, "inspect_services", return_value=[]),
-                mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(portage, "load_profile_and_world") as lpw2,
+                mock.patch.object(layers, "LAYERS", noop_layers),
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(io.StringIO()),
             ):
-                plan2 = chrono.build_awaken_plan(ctx, spec, rings_dir=rings_dir, include_weave=False, etc_root=etc_root)
-                lpw2.assert_not_called()
-            self.assertFalse(plan2["binpkg_enabled"])
-            self.assertEqual(plan2["packages_missing"], [])
-            self.assertEqual(plan2["packages_adhoc"], [])
-            buf2 = io.StringIO()
-            with contextlib.redirect_stdout(buf2):
-                chrono.print_awaken_plan(plan2, ctx)
-            self.assertIn("binpkg OFF", buf2.getvalue())
-            self.assertIn("--bloom-only", buf2.getvalue())
+                packages.cmd_bloom(ctx, argparse.Namespace(host="mybox", target="all", dry_run=False, diff=False, no_ring=False, note=None, weave=False, yes=False, rings_dir=rings_dir, etc_root=etc_root))
+            self.assertEqual(chrono.list_rings(rings_dir), [])
+
+            # 3. bloom single layer (target='portage') does NOT record a Ring
+            with (
+                mock.patch.object(layers, "LAYERS", fake_layers),
+                mock.patch.object(layers, "LAYER_MAP", fake_map),
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                packages.cmd_bloom(ctx, argparse.Namespace(host="mybox", target="portage", dry_run=False, diff=False, no_ring=False, note=None, weave=False, yes=False, rings_dir=rings_dir, etc_root=etc_root))
+            self.assertEqual(chrono.list_rings(rings_dir), [])
+
+            # 4. bloom --no-ring skips recording Ring even when target='all' changed
+            with (
+                mock.patch.object(layers, "LAYERS", fake_layers),
+                mock.patch.object(layers, "LAYER_MAP", fake_map),
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                packages.cmd_bloom(ctx, argparse.Namespace(host="mybox", target="all", dry_run=False, diff=False, no_ring=True, note="skip", weave=False, yes=False, rings_dir=rings_dir, etc_root=etc_root))
+            self.assertEqual(chrono.list_rings(rings_dir), [])
+
+            # 5. bloom (default all, changed) auto-records Ring #1 with storage snapshot hook + --note + --weave
+            buf_apply = io.StringIO()
+            with (
+                mock.patch.object(layers, "LAYERS", fake_layers),
+                mock.patch.object(layers, "LAYER_MAP", fake_map),
+                mock.patch.object(chrono, "maybe_create_storage_snapshot", return_value="snapper:77") as m_snap,
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                mock.patch.object(packages, "run_weave") as m_weave,
+                contextlib.redirect_stdout(buf_apply),
+            ):
+                packages.cmd_bloom(ctx, argparse.Namespace(host="mybox", target="all", dry_run=False, diff=False, no_ring=False, note="first light", weave=True, yes=True, rings_dir=rings_dir, etc_root=etc_root))
+            m_snap.assert_called_once_with(spec, 1, dry_run=False, note="first light")
+            m_weave.assert_called_once_with(ctx, spec, scope="profile", sync=False, yes=True, dry_run=False)
+            self.assertIn("✿ Recorded Ring #1 (snap=snapper:77)", buf_apply.getvalue())
+            r1 = chrono.load_ring(1, rings_dir=rings_dir)
+            self.assertEqual(r1["note"], "first light")
+            self.assertEqual(r1["btrfs_snapshot"], "snapper:77")
+
+    def test_weave_bloom_flag_and_crossdev_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx, spec, _, _ = _setup_chrono_env(Path(tmp))
+            parser = cli.build_parser()
+
+            # 1. weave world --bloom --sync -y calls chrono.bloom_and_record(target='all') before run_weave(scope='world')
+            order: list[str] = []
+            with (
+                mock.patch.object(chrono, "bloom_and_record", side_effect=lambda _c, _s, target="all", **kw: order.append(f"bloom:{target}:dry={kw['dry_run']}") or True) as m_bloom,
+                mock.patch.object(packages, "run_weave", side_effect=lambda _c, _s, **kw: order.append(f"weave:{kw['scope']}:sync={kw['sync']}:yes={kw['yes']}:dry={kw['dry_run']}")) as m_weave,
+            ):
+                packages.cmd_weave(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "weave", "world", "--bloom", "--sync", "-y"]))
+            self.assertEqual(order, ["bloom:all:dry=False", "weave:world:sync=True:yes=True:dry=False"])
+            m_bloom.assert_called_once()
+            m_weave.assert_called_once()
+
+            # 2. weave crossdev with no crossdev.targets prints info cleanly
+            buf_empty = io.StringIO()
+            with contextlib.redirect_stdout(buf_empty):
+                packages.cmd_weave(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "weave", "crossdev", "--dry-run"]))
+            self.assertIn("No crossdev targets", buf_empty.getvalue())
+
+            # 3. weave crossdev --dry-run and apply invoke crossdev cleanly (and honor --bloom)
+            (spec.host_dir / "crossdev.targets").write_text("-t aarch64-unknown-linux-gnu\n", encoding="utf-8")
+            calls: list[tuple[list[str], bool]] = []
+            with (
+                mock.patch.object(chrono, "bloom_and_record", return_value=True) as m_bloom2,
+                mock.patch.object(system, "run", side_effect=lambda cmd, **kw: calls.append((list(cmd), bool(kw.get("sudo", False))))),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                packages.cmd_weave(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "weave", "crossdev", "--dry-run"]))
+                packages.cmd_weave(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "weave", "crossdev", "--bloom"]))
+            m_bloom2.assert_called_once()
+            self.assertEqual(calls, [
+                (["crossdev", "--show-target-cfg", "-t", "aarch64-unknown-linux-gnu"], False),
+                (["crossdev", "-t", "aarch64-unknown-linux-gnu"], True),
+            ])
 
 
 class TestRingsStoreRewindAndSecurity(unittest.TestCase):
@@ -439,63 +486,29 @@ class TestStorageSnapshotHookAndCliHandlers(unittest.TestCase):
                 self.assertIsNone(chrono.maybe_create_storage_snapshot(spec, 4))
             self.assertIn("Storage snapshot skipped", buf_err.getvalue())
 
-    def test_cmd_awaken_rings_and_rewind_cli_flows(self) -> None:
+    def test_cmd_rings_list_diff_rollback_and_prune_cli_flows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ctx, spec, etc_root, rings_dir = _setup_chrono_env(Path(tmp))
-            _seed_host_etc(ctx, spec, etc_root, {"demo.conf": (b"v1\n", 0o644)})
+            fake_layers = (layers.Layer("portage", lambda _ctx, _spec, *, dry_run, explicit=False: True),)
 
-            # 1. cmd_awaken --dry-run --json
-            buf = io.StringIO()
-            with (
-                mock.patch.object(layers, "inspect_services", return_value=[]),
-                mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
-                mock.patch.object(layers, "cmd_bloom") as m_bloom,
-                mock.patch.object(packages, "run_weave") as m_weave,
-                contextlib.redirect_stdout(buf),
-            ):
-                chrono.cmd_awaken(ctx, argparse.Namespace(host="mybox", dry_run=True, bloom_only=False, world=False, sync=False, note=None, yes=True, json=True, rings_dir=rings_dir, etc_root=etc_root))
-            m_bloom.assert_not_called()
-            m_weave.assert_not_called()
-            dry_json = json.loads(buf.getvalue())
-            self.assertTrue(dry_json["ok"])
-            self.assertTrue(dry_json["dry_run"])
-            self.assertEqual(dry_json["plan"]["next_ring_id"], 1)
+            # 1. Empty rings list hints 'bloom'
+            buf0 = io.StringIO()
+            with contextlib.redirect_stdout(buf0):
+                chrono.cmd_rings(ctx, argparse.Namespace(rings_action="list", json=False, rings_dir=rings_dir))
+            self.assertIn("bloom", buf0.getvalue())
 
-            # 2. cmd_awaken apply (text banner + bloom + weave + Ring #1)
-            buf2 = io.StringIO()
-            with (
-                mock.patch.object(layers, "inspect_services", return_value=[]),
-                mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), ["app-misc/mc"])),
-                mock.patch.object(layers, "cmd_bloom") as m_bloom,
-                mock.patch.object(packages, "run_weave") as m_weave,
-                contextlib.redirect_stdout(buf2),
-            ):
-                chrono.cmd_awaken(ctx, argparse.Namespace(host="mybox", dry_run=False, bloom_only=False, world=False, sync=True, note="first light", yes=True, json=False, rings_dir=rings_dir, etc_root=etc_root))
-            m_bloom.assert_called_once()
-            m_weave.assert_called_once_with(ctx, spec, scope="profile", sync=True, yes=True, dry_run=False)
-            self.assertIn("✿ Ring #1 awakened!", buf2.getvalue())
+            # 2. Record Rings #1, #2, #3 via cmd_bloom auto-Ring recording
+            for idx, body in ((1, b"v1\n"), (2, b"v2\n"), (3, b"v3\n")):
+                _seed_host_etc(ctx, spec, etc_root, {"demo.conf": (body, 0o644)})
+                with (
+                    mock.patch.object(layers, "LAYERS", fake_layers),
+                    mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    packages.cmd_bloom(ctx, argparse.Namespace(host="mybox", target="all", dry_run=False, diff=False, no_ring=False, note=f"bloom-{idx}", weave=False, yes=False, rings_dir=rings_dir, etc_root=etc_root))
+            self.assertEqual([r["id"] for r in chrono.list_rings(rings_dir)], [1, 2, 3])
 
-            # 3. cmd_awaken --bloom-only --json skips weave and records Ring #2
-            _seed_host_etc(ctx, spec, etc_root, {"demo.conf": (b"v2\n", 0o644)})
-            buf3 = io.StringIO()
-            with (
-                mock.patch.object(layers, "inspect_services", return_value=[]),
-                mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
-                mock.patch.object(layers, "cmd_bloom") as m_bloom,
-                mock.patch.object(packages, "run_weave") as m_weave,
-                contextlib.redirect_stdout(buf3),
-            ):
-                chrono.cmd_awaken(ctx, argparse.Namespace(host="mybox", dry_run=False, bloom_only=True, world=False, sync=False, note="config only", yes=True, json=True, rings_dir=rings_dir, etc_root=etc_root))
-            m_bloom.assert_called_once()
-            m_weave.assert_not_called()
-            j3 = json.loads(buf3.getvalue())
-            self.assertTrue(j3["ok"])
-            self.assertEqual(j3["ring"]["id"], 2)
-
-            # 4. cmd_rings list / diff (explicit, default latest 2, single arg vs current) / prune (JSON + text)
+            # 3. cmd_rings list / diff (explicit, default latest 2, single arg vs current) / prune (JSON + text)
             for action, extra in (("list", {}), ("diff", {"a": 1, "b": 2}), ("diff", {"a": None, "b": None}), ("diff", {"a": 1, "b": None}), ("prune", {"keep": 10, "dry_run": True})):
                 jb = io.StringIO()
                 with contextlib.redirect_stdout(jb):
@@ -510,61 +523,32 @@ class TestStorageSnapshotHookAndCliHandlers(unittest.TestCase):
                 chrono.cmd_rings(ctx, argparse.Namespace(rings_action="prune", keep="bad", dry_run=True, json=False, rings_dir=rings_dir))
             self.assertEqual(cm_k.exception.code, 1)
 
-            # 4b. cmd_awaken --world delegates scope="world"
-            with (
-                mock.patch.object(layers, "inspect_services", return_value=[]),
-                mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
-                mock.patch.object(layers, "cmd_bloom"),
-                mock.patch.object(packages, "run_weave") as m_world,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                chrono.cmd_awaken(ctx, argparse.Namespace(host="mybox", dry_run=False, bloom_only=False, world=True, sync=False, note=None, yes=True, json=False, rings_dir=rings_dir, etc_root=etc_root))
-            m_world.assert_called_once_with(ctx, spec, scope="world", sync=False, yes=True, dry_run=False)
-            # Rewind from #3 -> #2 via default target, then to #1 via explicit target_id
+            # 4. rings rollback dry-run preview (text + JSON) does not mutate disk
+            r_dry = io.StringIO()
+            with contextlib.redirect_stdout(r_dry):
+                chrono.cmd_rings(ctx, argparse.Namespace(rings_action="rollback", target_id=1, dry_run=True, yes=False, json=False, rings_dir=rings_dir, etc_root=etc_root))
+            self.assertIn("Rollback Preview", r_dry.getvalue())
+            self.assertEqual((etc_root / "demo.conf").read_bytes(), b"v3\n")
+
+            # 5. Roll back #3 -> #2 via rings_action="rollback" default target, then #2 -> #1 via explicit target_id
             rb = io.StringIO()
             with contextlib.redirect_stdout(rb):
-                chrono.cmd_rewind(ctx, argparse.Namespace(target_id=None, dry_run=False, yes=True, json=True, rings_dir=rings_dir, etc_root=etc_root))
-            self.assertEqual((json.loads(rb.getvalue())["from_ring"], json.loads(rb.getvalue())["to_ring"]), (3, 2))
+                chrono.cmd_rings(ctx, argparse.Namespace(rings_action="rollback", target_id=None, dry_run=False, yes=True, json=True, rings_dir=rings_dir, etc_root=etc_root))
+            rb_json = json.loads(rb.getvalue())
+            self.assertEqual((rb_json["from_ring"], rb_json["to_ring"]), (3, 2))
+            self.assertEqual((etc_root / "demo.conf").read_bytes(), b"v2\n")
+
             rb2 = io.StringIO()
             with contextlib.redirect_stdout(rb2):
-                chrono.cmd_rewind(ctx, argparse.Namespace(target_id=1, dry_run=False, yes=True, json=True, rings_dir=rings_dir, etc_root=etc_root))
+                chrono.cmd_rollback(ctx, argparse.Namespace(target_id=1, dry_run=False, yes=True, json=True, rings_dir=rings_dir, etc_root=etc_root))
             rjson = json.loads(rb2.getvalue())
             self.assertEqual((rjson["from_ring"], rjson["to_ring"]), (2, 1))
             self.assertEqual((etc_root / "demo.conf").read_bytes(), b"v1\n")
 
-            # Rewinding again with default target when on Ring #1 fails cleanly (no earlier ring)
+            # 6. Rolling back again with default target when on Ring #1 fails cleanly (no earlier ring)
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
-                chrono.cmd_rewind(ctx, argparse.Namespace(target_id=None, dry_run=False, yes=True, json=False, rings_dir=rings_dir, etc_root=etc_root))
+                chrono.cmd_rings(ctx, argparse.Namespace(rings_action="rollback", target_id=None, dry_run=False, yes=True, json=False, rings_dir=rings_dir, etc_root=etc_root))
             self.assertEqual(cm.exception.code, 1)
-
-            # 6. cmd_awaken blocks on lint ERROR (text & JSON)
-            (spec.host_dir / "host.toml").write_text("[network]\nssh_port = 99999\n", encoding="utf-8")
-            eb = io.StringIO()
-            with (
-                mock.patch.object(layers, "inspect_services", return_value=[]),
-                mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
-                mock.patch.object(layers, "cmd_bloom") as m_bloom,
-                contextlib.redirect_stdout(eb),
-                self.assertRaises(SystemExit) as cm2,
-            ):
-                chrono.cmd_awaken(ctx, argparse.Namespace(host="mybox", dry_run=False, bloom_only=True, world=False, sync=False, note=None, yes=True, json=True, rings_dir=rings_dir, etc_root=etc_root))
-            self.assertEqual(cm2.exception.code, 1)
-            m_bloom.assert_not_called()
-            self.assertTrue(json.loads(eb.getvalue())["blocked"])
-            eb_txt, err_txt = io.StringIO(), io.StringIO()
-            with (
-                mock.patch.object(layers, "inspect_services", return_value=[]),
-                mock.patch.object(layers, "inspect_eselect", return_value=[]),
-                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
-                contextlib.redirect_stdout(eb_txt),
-                contextlib.redirect_stderr(err_txt),
-                self.assertRaises(SystemExit) as cm3,
-            ):
-                chrono.cmd_awaken(ctx, argparse.Namespace(host="mybox", dry_run=False, bloom_only=True, world=False, sync=False, note=None, yes=True, json=False, rings_dir=rings_dir, etc_root=etc_root))
-            self.assertEqual(cm3.exception.code, 1)
-            self.assertIn("awaken blocked", err_txt.getvalue())
 
 
 if __name__ == "__main__":

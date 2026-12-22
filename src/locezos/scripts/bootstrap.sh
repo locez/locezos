@@ -8,12 +8,12 @@ HOST_NAME=""
 PRESET="server"
 INSTALL_DIR="${HOME:-/root}/locezos"
 DRY_RUN=0
-NO_AWAKEN=0
+NO_WEAVE=0
 
 usage() {
     cat <<'EOF'
 Usage: bootstrap.sh [--garden <url>] [--host <name>] [--preset <name>]
-                    [--locezos-url <url>] [--dir <path>] [--dry-run] [--no-awaken] [-h|--help]
+                    [--locezos-url <url>] [--dir <path>] [--dry-run] [--no-weave] [-h|--help]
 EOF
 }
 
@@ -68,7 +68,7 @@ link_garden_files() {
     printf '%s\n' "$1" | run_root tee /etc/locezos/garden >/dev/null
 }
 
-# Backward-compatible mode for `locezos deploy`: <repo_url> <alias> [garden_url] [garden_dir_name]
+# Backward-compatible mode for `locezos garden deploy`: <repo_url> <alias> [garden_url] [garden_dir_name]
 if [ $# -ge 2 ] && [ $# -le 4 ]; then
     case "$1" in -*) ;; *) case "$2" in -*) ;; *)
         valid_name "$2" || die "invalid CLI alias: $2"
@@ -92,7 +92,7 @@ while [ $# -gt 0 ]; do
         --locezos-url) [ $# -ge 2 ] || die "--locezos-url requires a URL"; LOCEZOS_URL="$2"; shift 2 ;;
         --dir)         [ $# -ge 2 ] || die "--dir requires a path"; INSTALL_DIR="$2"; shift 2 ;;
         --dry-run)     DRY_RUN=1; shift ;;
-        --no-awaken)   NO_AWAKEN=1; shift ;;
+        --no-weave)    NO_WEAVE=1; shift ;;
         -h|--help)     usage; exit 0 ;;
         *)             die "unknown argument: $1 (run with --help)" ;;
     esac
@@ -130,9 +130,9 @@ if [ -n "$GARDEN_URL" ]; then
     fi
 fi
 
-[ -d "$GARDEN_ROOT/hosts/$HOST_NAME" ] || run_cmd "$LOCEZOS_BIN" --garden "$GARDEN_ROOT" init --host "$HOST_NAME" --preset "$PRESET" --probe
-if [ "$NO_AWAKEN" -eq 0 ]; then
-    run_cmd "$LOCEZOS_BIN" --garden "$GARDEN_ROOT" --host "$HOST_NAME" awaken
+[ -d "$GARDEN_ROOT/hosts/$HOST_NAME" ] || run_cmd "$LOCEZOS_BIN" --garden "$GARDEN_ROOT" seed host "$HOST_NAME" --preset "$PRESET" --probe
+if [ "$NO_WEAVE" -eq 0 ]; then
+    run_cmd "$LOCEZOS_BIN" --garden "$GARDEN_ROOT" --host "$HOST_NAME" weave --bloom
 else
-    say "Skipping awaken (--no-awaken)"
+    say "Skipping weave (--no-weave)"
 fi

@@ -66,7 +66,7 @@ def cmd_mixins(ctx: Context, args: argparse.Namespace) -> None:
         return ui.info("No mixins match the requested filter.")
     if not args.tier:
         presets, summaries = config.load_presets(ctx.framework_root, ctx.garden_root)
-        ui.heading("Presets (out-of-the-box via 'init --preset <name>')")
+        ui.heading("Presets (out-of-the-box via 'seed host --preset <name>')")
         for pname, pmixins in presets.items():
             print(f"  {ui.paint('sakura', f'{pname:<15}')} {ui.paint('star', ' · '.join(pmixins))}" + (f"\n  {'':<15} {ui.paint('mist', s)}" if (s := summaries.get(pname)) else ""))
         print()

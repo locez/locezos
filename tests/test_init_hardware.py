@@ -18,7 +18,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import cli, config, deploy, grimoire, hardware, init_host, mix_ops, mixins, plugins, portage, realm, system
+from locezos import cli, config, deploy, grimoire, hardware, init_host, mix_ops, mixins, plugins, portage, realm, system, wish
 from locezos.context import Context
 
 from helpers import DEFAULT_AMD64_VM_HW, make_temp_repo
@@ -79,9 +79,9 @@ class TestRenderAndTemplates(unittest.TestCase):
 
 
 class TestInitSeedAndGarden(unittest.TestCase):
-    def _run_init(self, ctx: Context, argv: list[str], *, hw: hardware.HardwareProfile = DEFAULT_AMD64_VM_HW, local_host: str = "workstation") -> str:
+    def _run_init(self, ctx: Context, argv: list[str], *, hw: hardware.HardwareProfile = DEFAULT_AMD64_VM_HW, local_host: str = "workstation", classic: bool = True) -> str:
         parser = cli.build_parser()
-        args = parser.parse_args(["init", *argv])
+        args = cli.parse_cli_args(parser, ["seed", "host", *(["--classic"] if classic else []), *argv])
         buf = io.StringIO()
         with (
             mock.patch("socket.gethostname", return_value=local_host),
@@ -89,7 +89,7 @@ class TestInitSeedAndGarden(unittest.TestCase):
             contextlib.redirect_stdout(buf),
             contextlib.redirect_stderr(buf),
         ):
-            init_host.cmd_init(ctx, args)
+            wish.cmd_seed_host(ctx, args)
         return buf.getvalue()
 
     def test_init_requires_explicit_probe_or_portable_when_host_differs(self) -> None:
@@ -152,7 +152,7 @@ class TestInitSeedAndGarden(unittest.TestCase):
             cfg_file = base / "garden.cfg"
 
             parser = cli.build_parser()
-            seed_args = parser.parse_args(["seed", str(garden_dir)])
+            seed_args = cli.parse_cli_args(parser, ["seed", str(garden_dir)])
             seed_ctx = Context(framework, framework, prog="myos", brand="myos")
             buf = io.StringIO()
             with (
@@ -164,7 +164,7 @@ class TestInitSeedAndGarden(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     init_host.cmd_seed(seed_ctx, seed_args)
                 with self.assertRaises(SystemExit):
-                    init_host.cmd_seed(seed_ctx, parser.parse_args(["seed", str(base / "other"), "--name", "locezos"]))
+                    init_host.cmd_seed(seed_ctx, cli.parse_cli_args(parser, ["seed", str(base / "other"), "--name", "locezos"]))
 
             self.assertEqual((garden_dir / "profiles" / "repo_name").read_text().strip(), "myos-blooms")
             self.assertIn("masters = gentoo locezos", (garden_dir / "metadata" / "layout.conf").read_text())
@@ -216,6 +216,35 @@ class TestInitSeedAndGarden(unittest.TestCase):
             self.assertEqual(plugins.find_plugin(ctx, "hello"), plug)
             self.assertEqual(plugins.run_plugin(ctx, "mortis", plug, ["--flag"]), 0)
             self.assertEqual(out_file.read_text(), f"mortis|{garden}|--flag")
+
+    def test_seed_host_defaults_to_unified_and_honors_classic_and_from(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "blooms", repo_name="blooms", with_mixins=False)
+            ctx = Context(fw, garden)
+
+            # Default `seed host <name> --preset server --portable` writes ONLY hosts/<name>/host.toml
+            self._run_init(ctx, ["unibox", "--preset", "server", "--portable", "--binhost", "ustc", "--ssh-port", "2222"], classic=False)
+            u_dir = garden / "hosts" / "unibox"
+            self.assertEqual(list(u_dir.rglob("*")), [u_dir / "host.toml"])
+            self.assertFalse((garden / "profiles" / "hosts" / "unibox").exists())
+            u_data = tomllib.loads((u_dir / "host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(u_data["host"]["arch"], "amd64")
+            self.assertEqual(u_data["hardware"]["binhost"], "ustc")
+            self.assertEqual(u_data["network"]["ssh_port"], 2222)
+
+            # `seed host <name> --from unibox --portable` clones into unified by default
+            self._run_init(ctx, ["uniclone", "--from", "unibox", "--portable"], classic=False)
+            c_dir = garden / "hosts" / "uniclone"
+            self.assertEqual(list(c_dir.rglob("*")), [c_dir / "host.toml"])
+            self.assertEqual(tomllib.loads((c_dir / "host.toml").read_text(encoding="utf-8"))["network"]["ssh_port"], 2222)
+
+            # `seed host <name> --classic` scaffolds classic multi-file layout
+            self._run_init(ctx, ["clsbox", "--preset", "minimal", "--portable"], classic=True)
+            self.assertTrue((garden / "profiles" / "hosts" / "clsbox" / "parent").is_file())
+            self.assertTrue((garden / "hosts" / "clsbox" / "make.conf").is_file())
+            self.assertEqual(mixins.lint_repo(ctx, garden, is_upstream=False), [])
 
 
 class TestHardwareProbeAndSmartInit(unittest.TestCase):
@@ -284,7 +313,7 @@ class TestHardwareProbeAndSmartInit(unittest.TestCase):
                 mock.patch.object(system, "detect_arch", return_value=("amd64", True)),
                 contextlib.redirect_stdout(buf),
             ):
-                init_host.cmd_init(ctx, parser.parse_args(["init", "--host", "mylaptop", "--preset", "desktop", "--arch", "amd64"]))
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "--classic", "--host", "mylaptop", "--preset", "desktop", "--arch", "amd64"]))
 
             lp = repo / "profiles" / "hosts" / "mylaptop"
             lh = repo / "hosts" / "mylaptop"
@@ -303,7 +332,7 @@ class TestHardwareProbeAndSmartInit(unittest.TestCase):
                 mock.patch.object(system, "detect_arch", return_value=("amd64", True)),
                 contextlib.redirect_stdout(buf),
             ):
-                init_host.cmd_init(ctx, parser.parse_args(["init", "--host", "tinyvps", "--preset", "server", "--arch", "amd64"]))
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "--classic", "--host", "tinyvps", "--preset", "server", "--arch", "amd64"]))
 
             vp = repo / "profiles" / "hosts" / "tinyvps"
             vh = repo / "hosts" / "tinyvps"
@@ -316,7 +345,7 @@ class TestHardwareProbeAndSmartInit(unittest.TestCase):
                 mock.patch.object(system, "detect_arch", return_value=("amd64", True)),
                 contextlib.redirect_stdout(buf),
             ):
-                init_host.cmd_init(ctx, parser.parse_args(["init", "--host", "generic", "--portable", "--preset", "desktop", "--arch", "amd64"]))
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "--classic", "--host", "generic", "--portable", "--preset", "desktop", "--arch", "amd64"]))
             self.assertIn("# VIDEO_CARDS=", (repo / "profiles" / "hosts" / "generic" / "make.defaults").read_text(encoding="utf-8"))
             self.assertNotIn("nvidia-drivers", (repo / "profiles" / "hosts" / "generic" / "packages").read_text(encoding="utf-8"))
             self.assertEqual(mixins.lint_repo(ctx, repo, is_upstream=True), [])

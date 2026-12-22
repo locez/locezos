@@ -38,7 +38,7 @@ def _check_git(label: str, repo_dir: Path, prog: str, raw: str | None, precomput
         return DoctorCheck(f"git:{label}", "warn", f"git status failed in {repo_dir}")
     dirty, ahead, behind = _parse_git_porcelain_v2(out)
     notes = [s for n, s in ((dirty, f"{dirty} uncommitted change(s)"), (ahead, f"{ahead} commit(s) ahead"), (behind, f"{behind} commit(s) behind origin")) if n]
-    return DoctorCheck(f"git:{label}", "warn", f"{label}: {', '.join(notes)}", f"{prog} update" if behind and not dirty else f"git -C {repo_dir} status") if notes else DoctorCheck(f"git:{label}", "ok", f"{label} is clean and up to date")
+    return DoctorCheck(f"git:{label}", "warn", f"{label}: {', '.join(notes)}", f"{prog} garden update" if behind and not dirty else f"git -C {repo_dir} status") if notes else DoctorCheck(f"git:{label}", "ok", f"{label} is clean and up to date")
 def _unread_news_count(portage_dst: Path) -> int | None:
     if not (nd := Path("/var/lib/gentoo/news")).is_dir():
         return None
@@ -80,7 +80,7 @@ def run_doctor_checks(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/e
         checks.append(DoctorCheck("systemd-failed", "fail", f"{len(fu)} failed unit(s): {', '.join(fu[:5])}", f"systemctl status {fu[0]}") if fu else DoctorCheck("systemd-failed", "ok", "Zero failed systemd units"))
     issues = [i for _, root, up in ctx.repo_roots for i in mixin_lib.lint_repo(ctx, root, is_upstream=up)]
     e, w = sum(1 for s, _, _ in issues if s == "ERROR"), sum(1 for s, _, _ in issues if s == "WARN")
-    checks.append(DoctorCheck("profile-lint", "fail", f"{e} lint error(s), {w} warning(s)", f"{ctx.prog} lint --strict") if e else (DoctorCheck("profile-lint", "warn", f"{w} lint warning(s)", f"{ctx.prog} lint --strict") if w else DoctorCheck("profile-lint", "ok", "Profiles & mixins.toml passed strict lint")))
+    checks.append(DoctorCheck("profile-lint", "fail", f"{e} lint error(s), {w} warning(s)", f"{ctx.prog} doctor lint --strict") if e else (DoctorCheck("profile-lint", "warn", f"{w} lint warning(s)", f"{ctx.prog} doctor lint --strict") if w else DoctorCheck("profile-lint", "ok", "Profiles & mixins.toml passed strict lint")))
     gm = git_outputs if git_outputs is not None else gmap
     return [*checks, *(_check_git(lbl, root, ctx.prog, gm.get(root), root in gm) for lbl, root, _ in ctx.repo_roots)]
 

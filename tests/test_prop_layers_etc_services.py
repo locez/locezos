@@ -6,6 +6,7 @@ B63, B64, B65, B70, B72, B77.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import gzip
 import io
@@ -20,7 +21,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import cli, config, layers, mix_ops, mixins, portage, system
+from locezos import cli, config, layers, mix_ops, mixins, packages, portage, system
 from locezos.context import Context, HostSpec
 
 from helpers import make_temp_repo
@@ -229,15 +230,24 @@ class TestPropLayersEtcAndServices(unittest.TestCase):
                 card = layers.collect_card_data(ctx, "box")
                 self.assertEqual(card["drift"]["etc"], len(untouched_orphans))
 
-                # diff etc reports both [PRUNE] and [KEEP] (B72)
+                # `bloom etc --dry-run --diff` and internal cmd_diff both report [PRUNE] and [KEEP] (B72)
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    _cmd_fn("cmd_diff")(ctx, cli.build_parser().parse_args(["--host", "box", "diff", "etc"]))
+                    _cmd_fn("cmd_diff")(ctx, argparse.Namespace(host="box", scope="etc"))
                 out = buf.getvalue()
                 if untouched_orphans:
                     self.assertIn("[PRUNE]", out)
                 if edited_orphans:
                     self.assertIn("[KEEP]", out)
+
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    packages.cmd_bloom(ctx, cli.parse_cli_args(cli.build_parser(), ["--host", "box", "bloom", "etc", "--dry-run", "--diff"]))
+                out2 = buf2.getvalue()
+                if untouched_orphans:
+                    self.assertIn("[PRUNE]", out2)
+                if edited_orphans:
+                    self.assertIn("[KEEP]", out2)
 
     @property_test(
         examples=_examples(35),

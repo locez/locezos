@@ -8,7 +8,7 @@
 ![Arch](https://img.shields.io/badge/Arch-x86__64%20%7C%20aarch64-c8a2ff?style=flat-square)
 ![Python](https://img.shields.io/badge/CLI-Python%203%20Stdlib-7fe5c8?style=flat-square&logo=python&logoColor=222)
 
-*May your kernels boot clean, rings rewind safe & builds stay green* 🌸
+*May your kernels boot clean, rings roll back safe & builds stay green* 🌸
 
 <br/>
 
@@ -23,8 +23,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>✨ Guided Wish, Unified Awaken &amp; Immutable Rings</strong><br/>
-      Create hosts via the interactive <code>locezos wish</code> curses wizard, preview Terraform-style plans and converge every layer in one command with <code>locezos awaken</code>, and inspect or atomically roll back generations with <code>locezos rings</code> &amp; <code>locezos rewind</code> (with optional Btrfs/Snapper snapshots).
+      <strong>✨ Guided Wish, Auto-Ring Bloom &amp; Immutable Rings</strong><br/>
+      Create hosts via the interactive <code>locezos wish</code> (or <code>locezos seed host</code>) wizard, preview diffs and reconcile every layer in <code>&lt;1s</code> with <code>locezos bloom</code> (automatically recording an immutable Ring on real changes, with optional <code>--weave</code> and Btrfs/Snapper snapshots), and inspect or atomically roll back generations with <code>locezos rings</code> &amp; <code>locezos rings rollback</code>.
     </td>
     <td width="50%" valign="top">
       <strong>⚡ Fast Binpkgs &amp; Modern UKI Boot, Pure Gentoo Underneath</strong><br/>
@@ -43,12 +43,12 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>🧊 Reproducible Amber Lockfiles &amp; Single-File Bouquets</strong><br/>
-      Freeze exact framework, garden, <code>::gentoo</code>, overlay commits &amp; host digests into <code>locezos.lock</code> with <code>locezos amber</code>, and share your setup with a poetic <code>locezos bouquet</code> card or privacy-audited <code>bouquet --export [--single-file]</code> bundle.
+      <strong>🧊 Reproducible Lockfiles, Unified Card &amp; Recipe Export</strong><br/>
+      Freeze exact framework, garden, <code>::gentoo</code>, overlay commits &amp; host digests into <code>locezos.lock</code> with <code>locezos garden lock</code>, inspect petals, badges, lock status &amp; share snippets via <code>locezos card</code>, and export privacy-audited recipe bundles with <code>locezos garden export &lt;dest&gt; [--single-file]</code>.
     </td>
     <td width="50%" valign="top">
       <strong>🌿 Bare-Metal Bootstrap, SSH Deploy &amp; Personal Gardens</strong><br/>
-      Bootstrap bare-metal/LiveCD/Stage3 hosts via POSIX <code>scripts/bootstrap.sh</code>, wipe &amp; convert Debian/Ubuntu VPSes over SSH with <code>locezos deploy</code>, install under your own alias (<code>make install NAME=myos</code>), share gardens (<code>garden clone</code>/<code>link</code>), and drop custom subcommands in <code>plugins/</code>.
+      Bootstrap bare-metal/LiveCD/Stage3 hosts via POSIX <code>scripts/bootstrap.sh</code>, wipe &amp; convert Debian/Ubuntu VPSes over SSH with <code>locezos garden deploy</code>, install under your own alias (<code>make install NAME=myos</code>), share gardens (<code>locezos garden clone</code>/<code>link</code>), and drop custom subcommands in <code>plugins/</code>.
     </td>
   </tr>
 </table>
@@ -64,13 +64,13 @@
 | **`workstation`** | `binpkg` · `boot-uki` · `hardening` · `zram` · `base` · `tools` · `dev` · `containers` · `distrobox` · `flatpak` | Modern developer workstation with UKI boot, hardening, ZRAM, Docker/Podman, Distrobox & Flatpak |
 | **`minimal`** | `binpkg` · `base` | Minimal Gentoo canvas to compose your own spells from scratch (`locezos wish` / `locezos mix ui`) |
 
-> **✨ Custom Presets & Add-ons**: define your own presets (e.g. `homelab`) in `<garden>/profiles/presets.toml`, clone an existing host with `locezos init --from <host>`, or layer on `tailscale`, `cjk` + `input` (Fcitx5 + Rime), `im` (Telegram / QQ / WeChat), `gaming` (Steam / Gamescope / Proton / 32-bit), `streaming` (OBS / Sunshine / bilihud), or `ai` (coding CLIs) whenever you want.
+> **✨ Custom Presets & Add-ons**: define your own presets (e.g. `homelab`) in `<garden>/profiles/presets.toml`, clone an existing host with `locezos seed host --from <host>`, or layer on `tailscale`, `cjk` + `input` (Fcitx5 + Rime), `im` (Telegram / QQ / WeChat), `gaming` (Steam / Gamescope / Proton / 32-bit), `streaming` (OBS / Sunshine / bilihud), or `ai` (coding CLIs) whenever you want.
 
 ---
 
 ## ✨ Quickstart
 
-### 1. Guided Setup (`locezos wish`), `distill` & Unified Convergence (`locezos awaken`)
+### 1. Guided Setup (`locezos wish` / `seed host`), Migrate & Converge (`bloom` / `weave`)
 
 ```bash
 git clone https://github.com/locez/locezos.git ~/locezos && cd ~/locezos
@@ -83,21 +83,21 @@ locezos seed ~/my-blooms
 # Cast a new single-file host.toml interactively (pass --classic for legacy multi-file layout)
 locezos wish
 # Or script it non-interactively / clone a sibling host into a single file:
-# locezos init --unified --preset workstation --binhost official --with-overlays
-# locezos init --unified --from my-server --with-overlays
+# locezos seed host --preset workstation --binhost official --with-overlays
+# locezos seed host --from my-server --with-overlays
 
 # Already have a classic multi-file host? Migrate it safely with round-trip parity verification:
-# locezos distill --dry-run --show-compiled
-# locezos distill --prune-legacy
+# locezos garden migrate --dry-run --show-compiled
+# locezos garden migrate --prune-legacy
 
-# Preview Terraform-style change plan across all layers, then awaken Ring #1!
-locezos awaken --dry-run
-locezos awaken --sync --note "initial bloom"
+# Preview inline config diffs & verification gate, then bloom (auto-records Ring #1) + weave!
+locezos bloom --dry-run --diff
+locezos weave --bloom --sync
 ```
 
 ### 2. Single-File Declarative Host (`hosts/<host>/host.toml`)
 
-Every LocezOS host can live in a **single, human-readable `hosts/<host>/host.toml`** (default for `locezos wish` and `locezos init --unified`). When `[host]` is present, LocezOS deterministically compiles native Portage profiles (`parent`, `packages`, `make.defaults`, `package.use`, `package.mask`) and `/etc/portage/` into ephemeral staging at `bloom`/`awaken` time—leaving **zero generated clutter in Git**, while staying **100% backward-compatible** with classic multi-file `profiles/hosts/<host>/` layouts:
+Every LocezOS host can live in a **single, human-readable `hosts/<host>/host.toml`** (default for `locezos wish` and `locezos seed host`). When `[host]` is present, LocezOS deterministically compiles native Portage profiles (`parent`, `packages`, `make.defaults`, `package.use`, `package.mask`) and `/etc/portage/` into ephemeral staging at `bloom` time—leaving **zero generated clutter in Git**, while staying **100% backward-compatible** with classic multi-file `profiles/hosts/<host>/` layouts:
 
 ```toml
 # hosts/orchid/host.toml — complete declarative Gentoo host in a single file
@@ -144,7 +144,7 @@ open_tcp_ports = [80, 443]
 
 [storage]
 trim            = true             # manages fstrim.timer
-btrfs_snapshots = "auto"           # none | auto | btrfs | snapper (hooked by awaken)
+btrfs_snapshots = "auto"           # none | auto | btrfs | snapper (hooked by bloom)
 
 # Managed /etc files — inline tiny snippets with `content`, reference large/script files with `source`
 [etc."sysctl.d/99-workstation.conf"]
@@ -158,7 +158,7 @@ source = "files/custom-rules.nft"  # relative to hosts/orchid/; inherits file mo
 mode   = "0644"
 ```
 
-> **✨ Migrating Classic Hosts (`locezos distill`)**: run `locezos distill --dry-run --show-compiled` to preview both the unified `host.toml` and its compiled Portage files. `distill` smartly inlines small UTF-8 `/etc` snippets (`<= 16` lines and `<= 1 KiB`) with `content` and keeps larger or binary files as `source = "etc/..."` references, verifies compilation parity before writing, and with `--prune-legacy` cleans up superseded profile/portage files while preserving `source`-referenced files, `veil.pub`, `secrets/`, and `kernel/`.
+> **✨ Migrating Classic Hosts (`locezos garden migrate`)**: run `locezos garden migrate --dry-run --show-compiled` to preview both the unified `host.toml` and its compiled Portage files. `garden migrate` smartly inlines small UTF-8 `/etc` snippets (`<= 16` lines and `<= 1 KiB`) with `content` and keeps larger or binary files as `source = "etc/..."` references, verifies compilation parity before writing, and with `--prune-legacy` cleans up superseded profile/portage files while preserving `source`-referenced files, `veil.pub`, `secrets/`, and `kernel/`.
 
 ### 3. Bare-Metal / LiveCD Bootstrap & Remote One-Command Deploy
 
@@ -168,12 +168,12 @@ sh src/locezos/scripts/bootstrap.sh --preset workstation --host orchid --dry-run
 sh src/locezos/scripts/bootstrap.sh --garden https://github.com/<you>/my-blooms.git --host orchid
 
 # Remote over SSH (even wipes & converts a Debian/Ubuntu VPS into Gentoo systemd!):
-locezos deploy root@my-server.example.com --preset server --dry-run
-locezos deploy root@my-server.example.com --preset server --binhost official
-locezos deploy beta --dry-run      # resolves ssh, port & alias from <garden>/garden.toml
+locezos garden deploy root@my-server.example.com --preset server --dry-run
+locezos garden deploy root@my-server.example.com --preset server --binhost official
+locezos garden deploy beta --dry-run      # resolves ssh, port & alias from <garden>/garden.toml
 ```
 
-### 4. Veil Secrets, Immutable Rings, Amber & Single-File Bouquets
+### 4. Veil Secrets, Immutable Rings, Lockfiles & Shareable Exports
 
 ```bash
 # Veil — age-encrypted secrets safe in public git (decrypted only into tmpfs /run/secrets/ 0400)
@@ -181,17 +181,19 @@ locezos veil init                                  # creates 0600 /etc/locezos/v
 locezos veil seal tailscale_authkey ./key.txt      # writes hosts/<host>/secrets/tailscale_authkey.age
 locezos veil status                                # audit recipients, ciphertext & revealed tmpfs files
 
-# Rings — inspect, diff, prune & atomically rewind immutable generations (/var/lib/locezos/rings/)
+# Rings — inspect, diff, prune & atomically roll back immutable generations (/var/lib/locezos/rings/)
 locezos rings                                      # list recorded rings & active generation
 locezos rings diff 1 2                             # diff mixins, packages, /etc & services between rings
-locezos rewind --dry-run && locezos rewind         # atomically roll back managed /etc to previous safe ring
+locezos rings rollback --dry-run && locezos rings rollback
+                                                   # atomically roll back managed /etc to previous safe ring
 
-# Amber & Bouquet — reproducible lockfiles + shareable sanitized recipes
-locezos amber && locezos amber check --strict      # freeze & verify locezos.lock
-locezos bouquet                                    # poetic terminal host card
-locezos bouquet --export ./orchid-bouquet.tar.gz   # privacy-audited recipe bundle (strips secrets & keys)
-locezos bouquet --export ./orchid-single.tar.gz --single-file
-                                                   # distill & export standalone sanitized host.toml + assets
+# Lockfiles, Unified Host Card & Recipe Export — reproducible pinning + sanitized sharing
+locezos garden lock && locezos garden lock check --strict
+                                                   # freeze & verify locezos.lock
+locezos card                                       # unified host card (petals, badges, lock status & share snippet)
+locezos garden export ./orchid-bundle.tar.gz       # privacy-audited recipe bundle (strips secrets & keys)
+locezos garden export ./orchid-single.tar.gz --single-file
+                                                   # migrate & export standalone sanitized host.toml + assets
 ```
 
 ### 5. 🪄 Customize Any Host Like Building Blocks (`locezos mix`)
@@ -200,6 +202,7 @@ Start from any preset (or `--preset minimal`) and compose freely—`locezos mix`
 
 ```bash
 locezos mix                                    # Inspect active mixins, +added/-excluded pkgs & overlays
+locezos mix list [--arch amd64] [--pure]       # Browse presets, upstream & garden mixins
 locezos mix ui [gaming|find|use|services|network|overlays]
                                                # Zero-dep full-screen TUI studio (draft mode, review & save/discard)
 locezos mix search fastfetch --pick -a         # Fast eix search with mixin badges -> pick & weave
@@ -215,63 +218,47 @@ locezos mix add app-misc/foo::guru             # Unlock single-package keyword o
 
 ---
 
-## 📖 Grimoire of Spells
+## 📖 Grimoire of Spells (13 Poetic Commands)
 
 ```bash
-# ✨ Awakening, Generations, Secrets & Reproducibility
+# ✨ Create & Compose
+locezos seed [dir]                         # ✦ Seed a personal garden repo (with custom mixins & presets)
+locezos seed host [name] [--preset name|--from host] [--classic] [--portable] [--with-overlays]
+                                           # ✦ Scaffold or clone a host (single-file host.toml default; interactive on TTY)
 locezos wish [host] [--preset name] [--classic] [--portable] [--non-interactive]
-                                           # ✿ 4-step interactive curses wizard (single-file host.toml default; --classic for legacy)
-locezos distill [--dry-run] [--show-compiled] [--prune-legacy] [--out path] [--json]
-                                           # ✿ Distill classic multi-file host -> single-file host.toml (inline <=16L/1KiB vs source)
-locezos awaken [--dry-run] [--bloom-only] [--world] [--sync] [--note msg] [-y] [--json]
-                                           # ✦ Lint + Terraform-style plan + full bloom/weave + record Ring
-locezos rings [list|diff [a [b]]|prune [--keep N] [--dry-run]] [--json]
-                                           # ✿ Inspect, diff & GC immutable system generations
-locezos rewind [id] [--dry-run] [-y] [--json]
-                                           # ✦ Atomically roll back managed /etc to a previous safe Ring
-locezos veil [init|seal|reveal|status]     # ✦ age-encrypted repo secrets -> tmpfs /run/secrets/ (0400)
-locezos amber [lock|check [--strict]|sync [--dry-run] [--force]] [--json]
-                                           # ✿ Freeze, verify & sync reproducible locezos.lock
-locezos bouquet [--export path] [--single-file] [--no-lock] [--json]
-                                           # ✿ Poetic host bouquet card & privacy-audited recipe export (--single-file distills host.toml)
-
-# 🌸 Composition, Layer Ops, AI & Fleet
-locezos card [--json]                      # ✿ Host card & active mixins (or JSON)
-locezos mixins [--arch amd64] [--pure]     # ✿ Browse presets, upstream & garden mixins
-locezos mix [show|ui|search|add|rm|pick|use|service|adopt|inspect|overlay]
+                                           # ✿ 4-step interactive curses wizard (single-file host.toml default)
+locezos mix [show|ui|list|inspect|search|add|rm|pick|use|service|overlay|adopt]
                                            # ✿ Compose mixins, pkgs, USE, services & overlays (-a to apply)
-locezos bloom [portage|etc|services|eselect|kernel|realm|veil] [--dry-run] [--diff]
-                                           # ✦ Reconcile config layers (<1s) or preview inline diffs
-locezos weave [profile|world] [--sync] [--dry-run]
-                                           # ✦ Sync & install @profile (fast) or full @world
+
+# 🌸 Apply & Maintain
+locezos bloom [layer] [--dry-run] [--diff] [--no-ring] [--note msg] [--weave]
+                                           # ✦ Reconcile layers (<1s) & auto-record an immutable Ring on changes
+locezos weave [profile|world|crossdev] [--sync] [--bloom] [--dry-run]
+                                           # ✦ Sync & install @profile, @world, or crossdev toolchains (--bloom first)
 locezos prune [--dry-run]                  # ✦ Deselect redundant world entries & depclean
-locezos status [--json]                    # ✧ Inspect drift across every layer (or JSON)
-locezos doctor [--json] [--strict]         # ✦ Health check (dispatch-conf, news, preserved-rebuild, git, lint)
-locezos context [--json]                   # ✧ Single-shot host & garden snapshot (AI-native context)
-locezos verify [--weave] [--json]          # ✦ Unified pre-approval gate (strict lint + bloom plan + git + emerge -p)
-locezos probe [--json]                     # ✧ Hardware probe (CPU, RAM jobs, GPU VIDEO_CARDS, laptop/BT/Wi-Fi)
-locezos update [--no-bloom] [--dry-run]    # ✦ Git-pull LocezOS & garden repos, then bloom configs
-locezos garden [status|doctor|bloom|update|clone|link]
-                                           # ✿ Parallel fleet ops & one-command garden sharing
-locezos seed [~/my-blooms]                 # ✦ Seed a personal garden repo (with custom mixins & presets)
-locezos init [--preset name|--from host] [--unified] [--with-overlays] [--probe|--portable]
-                                           # ✦ Scaffold or clone a host (--unified creates single-file hosts/<host>/host.toml)
-locezos deploy <alias|root@host> [--reinstall]
-                                           # ✦ Remote Gentoo reinstall + deploy (resolves garden.toml aliases)
-locezos lint [--strict]                    # ✦ Validate Portage profiles, manifests, realm, veil & privacy
-locezos completions [fish|zsh|bash]        # ✦ Thin multi-shell completions powered by '__complete'
-locezos diff [all|portage|etc|kernel]      #   Unified color diff
-locezos gather [all|portage|kernel]        # ✦ Gather autounmask & kernel .config (--running)
-locezos seal                               # ✦ Backup /etc/portage & world to /root/
-locezos crossdev [--dry-run]               #   Provision declared crossdev toolchains
-locezos check                              #   emerge -pvuDN @world + eix-test-obsolete
+locezos gather [all|portage|kernel] [--running]
+                                           # ✦ Gather autounmask & kernel .config back into Git
+
+# ✧ Inspect & Diagnose
+locezos card [--json]                      # ✿ Unified host card (petals, badges, lock status & share snippet)
+locezos status [drift|probe|context] [--json]
+                                           # ✧ Drift report, hardware probe (`probe`), or AI snapshot (`context`)
+locezos doctor [check|lint|verify] [--strict] [--json]
+                                           # ✦ System health (`check`), strict profile/privacy `lint`, or `verify` gate
+
+# 🌿 History, Secrets & Fleet
+locezos rings [list|diff [a [b]]|rollback [id]|prune [--keep N]] [--dry-run] [--json]
+                                           # ✿ Inspect, diff, atomically rollback & GC immutable generations
+locezos veil [status|init|seal|reveal]     # ✦ age-encrypted repo secrets -> tmpfs /run/secrets/ (0400)
+locezos garden [status|doctor|bloom|update|clone|link|deploy|lock|export|migrate]
+                                           # ✿ Fleet ops, `update`, SSH `deploy`, `lock` (locezos.lock), `export` & `migrate`
 ```
 
 ---
 
 ## 🌿 Mixin Catalog (24 Upstream Mixins)
 
-Run `locezos mixins` anytime for a live view of all 24 upstream mixins and your personal garden extensions (see live reference garden: [**`locez/locezos-blooms`**](https://github.com/locez/locezos-blooms)).
+Run `locezos mix list` anytime for a live view of all 24 upstream mixins and your personal garden extensions (see live reference garden: [**`locez/locezos-blooms`**](https://github.com/locez/locezos-blooms)).
 
 | Tier | Mixin | Arches | Extra Overlay | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -304,9 +291,9 @@ Run `locezos mixins` anytime for a live view of all 24 upstream mixins and your 
 
 ## ✦ AI-Native Workflow, Engineering & Safety Guarantees
 
-- **Built-in Agent Skills (auto-installed by `make install`)**: Ships standard `SKILL.md` skills [`skills/locezos/`](skills/locezos/SKILL.md) (host operator) and [`skills/locezos-garden/`](skills/locezos-garden/SKILL.md) (multi-host garden architect & placement playbook). `make install` automatically links them into `~/.agents/skills` (cross-agent standard) plus any detected agent config dir (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.config/opencode`, `~/.config/merry`, `~/.gemini`; or run `make install-skills` / `npx skills add locez/locezos`). Any AI agent can orient with `locezos context --json`, edit declarative Git files, self-check with `locezos verify [--weave] --json` or `locezos awaken --dry-run`, and hand you a clean `git diff` + impact brief to approve.
-- **Lean, Verified & Fast Zero-Dep Core**: ~7,600 LOC across 29 strictly acyclic Python 3 stdlib modules (including the `grimoire` single-file `host.toml` compiler & distiller) with pure-Python Gentoo fast-paths (zero heavy imports on `__complete`, instant TUI rendering), backed by property-based tests, 70 formal invariants ([`docs/INVARIANTS.md`](docs/INVARIANTS.md)), and a zero-dependency benchmark harness (`make bench`).
-- **Automatic Public-Repo Privacy & Veil Guards**: `locezos lint --strict` (and `verify`/`awaken`) scans `hosts/*/etc/` and `host.toml` for private keys, secret tokens, RFC1918 LAN IPs, and UUIDs, and audits `hosts/*/secrets/` + `veil.pub` so plaintext files or private keys can never sneak into Git—while `locezos bouquet --export` strips sensitive paths and re-audits every staged file before writing.
-- **Integrity-Verified Atomic Rollback (`rings` & `rewind`)**: Every `locezos awaken` records an immutable generation under `/var/lib/locezos/rings/` with SHA-256 content-addressed blobs; `locezos rewind` pre-validates path containment and blob hashes before mutating anything, preserves hand-edited or unmanaged `/etc` files, and runs safe reload hooks.
+- **Built-in Agent Skills (auto-installed by `make install`)**: Ships standard `SKILL.md` skills [`skills/locezos/`](skills/locezos/SKILL.md) (host operator) and [`skills/locezos-garden/`](skills/locezos-garden/SKILL.md) (multi-host garden architect & placement playbook). `make install` automatically links them into `~/.agents/skills` (cross-agent standard) plus any detected agent config dir (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.config/opencode`, `~/.config/merry`, `~/.gemini`; or run `make install-skills` / `npx skills add locez/locezos`). Any AI agent can orient with `locezos status context --json`, edit declarative Git files, self-check with `locezos doctor verify [--weave] --json` or `locezos bloom --dry-run --diff`, and hand you a clean `git diff` + impact brief to approve.
+- **Lean, Verified & Fast Zero-Dep Core**: Minimalist 13-command poetic CLI backed by ~7,600 LOC across 29 strictly acyclic Python 3 stdlib modules (including the `grimoire` single-file `host.toml` compiler & migrator) with pure-Python Gentoo fast-paths (zero heavy imports on `__complete`, instant TUI rendering), property-based tests, 70 formal invariants ([`docs/INVARIANTS.md`](docs/INVARIANTS.md)), and a zero-dependency benchmark harness (`make bench`).
+- **Automatic Public-Repo Privacy & Veil Guards**: `locezos doctor lint --strict` (and `doctor verify`) scans `hosts/*/etc/`, `host.toml`, and `[etc]` `source`-referenced files for private keys, secret tokens, RFC1918 LAN IPs, and UUIDs, and audits `hosts/*/secrets/` + `veil.pub` so plaintext files or private keys can never sneak into Git—while `locezos garden export` strips sensitive paths and re-audits every staged file before writing.
+- **Integrity-Verified Atomic Rollback (`rings` & `rings rollback`)**: Every real `locezos bloom` automatically records an immutable generation under `/var/lib/locezos/rings/` with SHA-256 content-addressed blobs; `locezos rings rollback` pre-validates path containment and blob hashes before mutating anything, preserves hand-edited or unmanaged `/etc` files, and runs safe reload hooks.
 - **Zero Collateral Overwrites & Safe Orphan Pruning**: `locezos bloom portage` ignores unmanaged tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `env/clang.conf`); `locezos bloom etc` tracks managed files in `/var/lib/locezos/managed-etc.json`, pruning removed mixin files only when untouched on disk; `locezos bloom realm` validates every generated sudoers rule with `visudo -cf` before installing `0440`.
 - **Anti-Clobber Kernel `.config` & Clean `@world`**: `locezos bloom` only seeds `/usr/src/linux/.config` when missing (never overwrites a modified `.config` unless you run `locezos bloom kernel`); ad-hoc `emerge` experiments stay isolated in `/var/lib/portage/world` until `locezos mix adopt` or `locezos prune`.

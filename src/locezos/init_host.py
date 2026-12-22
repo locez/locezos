@@ -1,4 +1,4 @@
-"""Garden & host scaffolding (locezos seed / locezos init) driven by external templates."""
+"""Garden & host scaffolding (`locezos seed` / `locezos seed host`) driven by external templates."""
 
 from __future__ import annotations
 
@@ -197,7 +197,7 @@ def cmd_seed(ctx: Context, args: argparse.Namespace) -> None:
     tv = {"repo_name": repo_name, "upstream_repo": ctx.repo_dst.name, "prog": ctx.prog, "brand": ctx.brand}
     for rel, tname in (("metadata/layout.conf", "garden/layout.conf.tmpl"), ("profiles/mixins/README.md", "garden/mixins-README.md.tmpl"), (f"hosts/common/repos.conf/{repo_name}.conf", "garden/repo.conf.tmpl"), ("Makefile", "garden/Makefile.tmpl"), ("README.md", "garden/README.md.tmpl")):
         _write_file(dest / rel, system.render_template(tname, **tv))
-    for rel, txt in (("profiles/repo_name", f"{repo_name}\n"), ("profiles/profiles.desc", f"# Host profiles for {repo_name} (populated automatically by '{ctx.prog} init')\n"), (".gitignore", "*.bak\n*~\n.*.swp\n")):
+    for rel, txt in (("profiles/repo_name", f"{repo_name}\n"), ("profiles/profiles.desc", f"# Host profiles for {repo_name} (populated automatically by '{ctx.prog} seed host')\n"), (".gitignore", "*.bak\n*~\n.*.swp\n")):
         _write_file(dest / rel, txt)
     if not (dest / ".git").exists() and shutil.which("git"):
         system.run(["git", "-C", str(dest), "init", "-b", "main"], capture=True)
@@ -208,7 +208,7 @@ def cmd_seed(ctx: Context, args: argparse.Namespace) -> None:
     ui.ok(f"Created Portage garden repo '{repo_name}' (masters = gentoo {ctx.repo_dst.name})")
     ui.ok(f"Custom mixins & plugins ready: {dest / 'profiles/mixins'} · {dest / 'plugins'}")
     ui.info("\nNext: scaffold your first host (or add custom mixins under profiles/mixins/<name>/):")
-    print(ui.paint("sakura", f"  {ctx.prog} init --preset server && {ctx.prog} bloom && {ctx.prog} weave --sync"))
+    print(ui.paint("sakura", f"  {ctx.prog} seed host --preset server && {ctx.prog} bloom && {ctx.prog} weave --sync"))
 
 def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
     local_hn, name, ssh_port = socket.gethostname(), getattr(args, "init_host", None) or args.host, args.ssh_port
@@ -307,7 +307,7 @@ def cmd_init(ctx: Context, args: argparse.Namespace) -> None:
             ui.info(f"Selected mixins require overlay(s): {', '.join(required_overlays)} (pass --with-overlays or declare in [portage.overlays])")
         flag = "" if name == local_hn else f" --host {name}"
         ui.info(f"\nNext: review {ctx.rel_display(host_toml)}, then run:")
-        print(ui.paint("sakura", f"  {ctx.prog}{flag} awaken --dry-run && {ctx.prog}{flag} awaken"))
+        print(ui.paint("sakura", f"  {ctx.prog}{flag} bloom --dry-run && {ctx.prog}{flag} weave --bloom"))
         return
     distro_ovs = [ov for ov in required_overlays if ov in config.DISTRO_OVERLAYS]
     svc_text = system.render_template("host/services.tmpl", host=name).rstrip("\n")

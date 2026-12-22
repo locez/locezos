@@ -21,7 +21,8 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from helpers import make_host_ctx
-from locezos import amber, config, grimoire, system, ui
+from locezos import amber, cli, config, grimoire, layers, portage, system, ui
+from locezos.context import Context
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -309,7 +310,7 @@ class TestBouquet(unittest.TestCase):
     def test_bouquet_card_and_banners_unbreakable_with_long_url_and_ansi(self) -> None:
         long_url = "https://github.com/locez/" + ("very-long-declarative-gentoo-garden-repository-" * 2) + "locezos-blooms.git"
         self.assertGreater(len(long_url), 120)
-        clone_cmd = f"locezos garden clone {long_url} && locezos init --from gentoo"
+        clone_cmd = f"locezos garden clone {long_url} && locezos seed host --from gentoo"
         data = {
             "host": "gentoo",
             "brand": "LocezOS",
@@ -446,22 +447,81 @@ class TestBouquet(unittest.TestCase):
                         amber.export_bouquet(ctx, spec, dest, portage_repos_root=base / "no-repos")
                     self.assertFalse(dest.exists(), f"Partial export left behind at {dest}")
 
-    def test_cmd_bouquet_json_and_export(self) -> None:
+    def test_cmd_export_garden_lock_and_upgraded_card_badges_lock_share(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            ctx = make_host_ctx(base, "mybox", arch="amd64", split=True)
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                amber.cmd_bouquet(ctx, argparse.Namespace(host="mybox", export=None, no_lock=False, json=True))
-            self.assertEqual(json.loads(buf.getvalue())["host"], "mybox")
+            raw_ctx = make_host_ctx(base, "mybox", arch="amd64", split=True)
+            ctx = Context(raw_ctx.framework_root, raw_ctx.garden_root, prog="locezos", brand="LocezOS")
+            (ctx.garden_root / "profiles" / "mixins" / "boot-uki").mkdir(parents=True, exist_ok=True)
+            prof_dir = ctx.garden_root / "profiles" / "hosts" / "mybox"
+            host_dir = ctx.garden_root / "hosts" / "mybox"
+            (prof_dir / "parent").write_text(
+                "gentoo:default/linux/amd64/23.0/systemd\n"
+                "locezos:mixins/binpkg\nlocezos:mixins/base\nlocezos:mixins/hardening\n../../mixins/boot-uki\n",
+                encoding="utf-8",
+            )
+            (host_dir / "veil.pub").write_text("age1examplepublicrecipientkey\n", encoding="utf-8")
+            _init_git_repo(ctx.garden_root, origin="git@github.com:locez/my-blooms.git")
+            parser = cli.build_parser()
 
+            # 1. garden lock via CLI parser creates locezos.lock
+            lbuf = io.StringIO()
+            with contextlib.redirect_stdout(lbuf):
+                amber.cmd_amber(ctx, cli.parse_cli_args(parser, ["garden", "lock", "--json"]))
+            self.assertTrue(Path(json.loads(lbuf.getvalue())["path"]).is_file())
+
+            # 2. Upgraded `card --json` and text card surface Badges, Lock (locked/drifted/invalid) & Share
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                mock.patch.object(layers, "_spawn_host_probes", return_value=([], [])),
+                mock.patch.object(layers, "_drain_host_probes", return_value=([], [])),
+            ):
+                cbuf_j = io.StringIO()
+                with contextlib.redirect_stdout(cbuf_j):
+                    layers.cmd_card(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "card", "--json"]))
+                cdata = json.loads(cbuf_j.getvalue())
+                self.assertEqual(cdata["host"], "mybox")
+                self.assertEqual(cdata["badges"], ["binpkg", "hardening", "boot-uki", "veil"])
+                self.assertEqual(cdata["lock"], {"present": True, "status": "locked", "drift_count": 0})
+                self.assertEqual(cdata["share"]["garden_url"], "https://github.com/locez/my-blooms.git")
+                self.assertIn("garden clone https://github.com/locez/my-blooms.git && locezos seed host --from mybox", cdata["share"]["clone_cmd"])
+
+                cbuf_t = io.StringIO()
+                with contextlib.redirect_stdout(cbuf_t):
+                    layers.cmd_card(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "card"]))
+                card_txt = ui.strip_ansi(cbuf_t.getvalue())
+                for needle in ("Badges", "✦binpkg", "✦hardening", "✦boot-uki", "✦veil", "Lock", "locked", "Share", "seed host --from mybox"):
+                    self.assertIn(needle, card_txt)
+
+                # Mutate host recipe -> Lock reports drifted
+                (prof_dir / "packages").write_text("app-misc/jq\n", encoding="utf-8")
+                cbuf_d = io.StringIO()
+                with contextlib.redirect_stdout(cbuf_d):
+                    layers.cmd_card(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "card", "--json"]))
+                self.assertEqual(json.loads(cbuf_d.getvalue())["lock"]["status"], "drifted")
+
+                # Corrupt lockfile -> Lock reports invalid
+                amber.default_lock_path(ctx).write_text("schema_version = 999\n", encoding="utf-8")
+                cbuf_i = io.StringIO()
+                with contextlib.redirect_stdout(cbuf_i):
+                    layers.cmd_card(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "card", "--json"]))
+                self.assertEqual(json.loads(cbuf_i.getvalue())["lock"]["status"], "invalid")
+
+            # 3. `garden export <dest>` (JSON + text) replaces retired `cmd_bouquet`
+            self.assertFalse(hasattr(amber, "cmd_bouquet"))
             dest = base / "bundle"
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                amber.cmd_bouquet(ctx, argparse.Namespace(host="mybox", export=str(dest), no_lock=True, json=True))
+                amber.cmd_export(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "garden", "export", str(dest), "--no-lock", "--json"]))
             out = json.loads(buf.getvalue())
             self.assertEqual(out["dest"], str(dest))
             self.assertTrue((dest / "BOUQUET.md").is_file())
+            dest_txt = base / "bundle-txt"
+            tbuf = io.StringIO()
+            with contextlib.redirect_stdout(tbuf):
+                amber.cmd_export(ctx, cli.parse_cli_args(parser, ["--host", "mybox", "garden", "export", str(dest_txt), "--no-lock"]))
+            self.assertIn("Garden Export", tbuf.getvalue())
+            self.assertTrue((dest_txt / "BOUQUET.md").is_file())
 
     def test_pure_unified_host_amber_digest_lock_and_bouquet_export_privacy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -578,7 +638,7 @@ class TestBouquet(unittest.TestCase):
             dest_dir = base / "single-dir"
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                amber.cmd_bouquet(ctx, argparse.Namespace(host="mybox", export=str(dest_dir), no_lock=True, single_file=True, json=True))
+                amber.cmd_export(ctx, argparse.Namespace(host="mybox", dest=str(dest_dir), no_lock=True, single_file=True, json=True))
             out = json.loads(buf.getvalue())
             self.assertTrue(out["single_file"])
             self.assertFalse((dest_dir / "profiles").exists())
@@ -615,7 +675,7 @@ class TestBootstrapScript(unittest.TestCase):
         for script in sorted(config.SCRIPTS_DIR.glob("*.sh")):
             subprocess.run(["sh", "-n", str(script)], check=True)
         cp = subprocess.run(["sh", str(self.SCRIPT), "--help"], check=True, capture_output=True, text=True)
-        for flag in ("--garden", "--host", "--preset", "--locezos-url", "--dir", "--dry-run", "--no-awaken", "--help"):
+        for flag in ("--garden", "--host", "--preset", "--locezos-url", "--dir", "--dry-run", "--no-weave", "--help"):
             self.assertIn(flag, cp.stdout)
 
     def test_bootstrap_host_and_arg_validation(self) -> None:
@@ -661,17 +721,17 @@ class TestBootstrapScript(unittest.TestCase):
             self.assertIn("git clone -- https://example.com/locezos.git", cp.stdout)
             self.assertIn("git clone -- https://example.com/my-blooms.git", cp.stdout)
             self.assertIn("garden link", cp.stdout)
-            self.assertIn("init --host edge.01 --preset server --probe", cp.stdout)
-            self.assertIn("--host edge.01 awaken", cp.stdout)
+            self.assertIn("seed host edge.01 --preset server --probe", cp.stdout)
+            self.assertIn("--host edge.01 weave --bloom", cp.stdout)
             self.assertEqual(list(home.iterdir()), [], "dry-run must not mutate filesystem")
 
-            # --no-awaken skips awaken; existing host skips init
+            # --no-weave skips weave; existing host skips seed host
             (home / "my-blooms" / "hosts" / "edge.01").mkdir(parents=True)
             cp2 = subprocess.run(
                 [
                     "sh", str(self.SCRIPT),
                     "--dry-run",
-                    "--no-awaken",
+                    "--no-weave",
                     "--garden", "https://example.com/my-blooms.git",
                     "--host", "edge.01",
                     "--dir", str(install_dir),
@@ -681,9 +741,9 @@ class TestBootstrapScript(unittest.TestCase):
                 text=True,
                 env=env,
             )
-            self.assertNotIn("init --host edge.01", cp2.stdout)
-            self.assertNotIn("--host edge.01 awaken", cp2.stdout)
-            self.assertIn("Skipping awaken", cp2.stdout)
+            self.assertNotIn("seed host edge.01", cp2.stdout)
+            self.assertNotIn("--host edge.01 weave --bloom", cp2.stdout)
+            self.assertIn("Skipping weave", cp2.stdout)
 
     def test_bootstrap_deploy_legacy_positional_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

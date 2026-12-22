@@ -1,4 +1,4 @@
-"""Reproducible garden lockfile (`locezos amber`) & shareable host recipe (`locezos bouquet`)."""
+"""Reproducible garden lockfile (`locezos garden lock`) & shareable host export (`locezos garden export`)."""
 
 from __future__ import annotations
 
@@ -184,7 +184,7 @@ def _emit_toml(lines: list[str], prefix: str, tbl: dict, *, sort_keys: bool = Tr
     for k, sub in subs:
         _emit_toml(lines, f"{prefix}.{_toml_key(k)}" if prefix else _toml_key(k), sub, sort_keys=True)
 def serialize_amber_lock(lock: dict) -> str:
-    lines = ["# LocezOS Amber Lockfile — frozen by `locezos amber`", "# Verify with `locezos amber check` or restore with `locezos amber sync`.", ""]
+    lines = ["# LocezOS Lockfile — frozen by `locezos garden lock`", "# Verify with `locezos garden lock check` or restore with `locezos garden lock sync`.", ""]
     keys = [k for k in _LOCK_TOP_ORDER if k in lock] + sorted(k for k in lock if k not in _LOCK_TOP_ORDER)
     _emit_toml(lines, "", {k: lock[k] for k in keys}, sort_keys=False)
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -331,7 +331,7 @@ def collect_bouquet(ctx: Context, spec: HostSpec, *, portage_repos_root: Path = 
         "mixins": [{"name": m, "tier": disc[m].tier if m in disc else "garden", "summary": disc[m].summary if m in disc else "", "overlays": list(disc[m].overlays) if m in disc else []} for m in active],
         "packages": {"declared": len((inh | added) - excl), "inherited": len(inh), "host_added": len(added), "host_excluded": len(excl)},
         "badges": badges, "digest": host_recipe_digest(spec), "amber": amber_st,
-        "share": {"garden_url": g_url, "clone_cmd": f"{prog} garden clone {g_url} && {prog} init --from {spec.host}" if g_url else f"{prog} init --from {spec.host}"},
+        "share": {"garden_url": g_url, "clone_cmd": f"{prog} garden clone {g_url} && {prog} seed host --from {spec.host}" if g_url else f"{prog} seed host --from {spec.host}"},
         "network": {"ssh_port": pol["ssh_port"], "tcp_ports": list(pol["tcp_ports"]), "udp_ports": list(pol["udp_ports"]), "forward_policy": pol["forward_policy"], "hardening_active": pol["hardening_active"]},  # type: ignore[arg-type]
     }
 
@@ -459,7 +459,7 @@ def export_bouquet(ctx: Context, spec: HostSpec, dest: Path | str, *, include_lo
             sanitized = _sanitize_host_toml(raw_cfg, host_dir=spec.host_dir, excluded=excluded)
             out_ht = stage / "hosts" / spec.host / "host.toml"
             out_ht.parent.mkdir(parents=True, exist_ok=True)
-            out_ht.write_text("# Sanitized host.toml exported by `locezos bouquet`\n\n" + grimoire.dump_host_toml(sanitized), encoding="utf-8")
+            out_ht.write_text("# Sanitized host.toml exported by `locezos garden export`\n\n" + grimoire.dump_host_toml(sanitized), encoding="utf-8")
             for rel, src_fp in _unified_etc_sources(spec.host_dir, sanitized):
                 (out_fp := stage / "hosts" / spec.host / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_fp, out_fp)
@@ -478,7 +478,7 @@ def export_bouquet(ctx: Context, spec: HostSpec, dest: Path | str, *, include_lo
                     raw_cfg = tomllib.loads(ht.read_text(encoding="utf-8"))
                 except (OSError, tomllib.TOMLDecodeError) as exc:
                     raise ValueError(f"invalid host.toml in {ht}: {exc}") from exc
-                tlines = ["# Sanitized host.toml exported by `locezos bouquet`", ""]
+                tlines = ["# Sanitized host.toml exported by `locezos garden export`", ""]
                 _emit_toml(tlines, "", _sanitize_host_toml(raw_cfg), sort_keys=True)
                 (out_ht := stage / "hosts" / spec.host / "host.toml").parent.mkdir(parents=True, exist_ok=True)
                 out_ht.write_text("\n".join(tlines).rstrip("\n") + "\n", encoding="utf-8")
@@ -490,7 +490,7 @@ def export_bouquet(ctx: Context, spec: HostSpec, dest: Path | str, *, include_lo
             (stage / "locezos.lock").write_text(serialize_amber_lock(lock), encoding="utf-8")
         petals, g_url = (", ".join(f"`{m['name']}`" for m in bq["mixins"]) or "(none)"), bq["share"]["garden_url"]
         boot = f"sh bootstrap.sh --garden {g_url} --host {spec.host}" if g_url else f"sh bootstrap.sh --host {spec.host}"
-        (stage / "BOUQUET.md").write_text("\n".join([f"# ✿ {bq['brand']} Bouquet · `{spec.host}`", "", f"- **Arch**: `{bq['arch']}` · **Preset**: `{bq['preset'] or 'custom'}`", f"- **Petals**: {petals}", f"- **Digest**: `{bq['digest']}`", "", "## Reproduce", "", "```sh", bq["share"]["clone_cmd"], *(["locezos amber check"] if include_lock else []), boot, "```", ""]), encoding="utf-8")
+        (stage / "BOUQUET.md").write_text("\n".join([f"# ✿ {bq['brand']} Bouquet · `{spec.host}`", "", f"- **Arch**: `{bq['arch']}` · **Preset**: `{bq['preset'] or 'custom'}`", f"- **Petals**: {petals}", f"- **Digest**: `{bq['digest']}`", "", "## Reproduce", "", "```sh", bq["share"]["clone_cmd"], *(["locezos garden lock check"] if include_lock else []), boot, "```", ""]), encoding="utf-8")
         if bad := [f"{r}: {lbl}" for r, fp in _iter_regular_files(stage) for txt in (fp.read_text(encoding="utf-8", errors="replace"),) for lbl, rx in mixin_lib.PRIVACY_PATTERNS if rx.search(txt)]:
             raise ValueError(f"privacy guard refused bouquet export ({len(bad)} issue(s)): {'; '.join(bad[:6])}")
         exported_files = [r for r, _ in _iter_regular_files(stage)]
@@ -509,24 +509,15 @@ def export_bouquet(ctx: Context, spec: HostSpec, dest: Path | str, *, include_lo
             shutil.copytree(stage, dst)
     return {"host": spec.host, "dest": str(dst), "format": "tar.gz" if is_tar else "dir", "files": exported_files, "excluded": sorted(set(excluded)), "include_lock": include_lock, "single_file": as_single, "digest": bq["digest"]}
 
-def cmd_bouquet(ctx: Context, args: argparse.Namespace) -> None:
+def cmd_export(ctx: Context, args: argparse.Namespace) -> None:
     spec, as_json, single_file, (_, brand) = system.resolve_host(ctx, args.host), bool(getattr(args, "json", False)), bool(getattr(args, "single_file", False)), _cli_names(ctx)
-    if export_dest := getattr(args, "export", None):
-        try:
-            res = export_bouquet(ctx, spec, Path(export_dest).expanduser(), include_lock=not bool(getattr(args, "no_lock", False)), single_file=single_file)
-        except (FileExistsError, ValueError, OSError) as exc:
-            ui.die(str(exc))
-            return
-        if as_json:
-            _jprint(res)
-            return
-        ui.banner(f"✿ {brand} · Bouquet Export ✦ {spec.host}")
-        ui.ok(f"Exported   {res['dest']} ({res['format']}, {len(res['files'])} file(s))" + (f" · excluded {len(res['excluded'])} sensitive path(s)" if res["excluded"] else ""))
+    try:
+        res = export_bouquet(ctx, spec, Path(args.dest).expanduser(), include_lock=not bool(getattr(args, "no_lock", False)), single_file=single_file)
+    except (FileExistsError, ValueError, OSError) as exc:
+        ui.die(str(exc))
         return
-    if single_file:
-        ui.die("--single-file requires --export <path>")
-    data = collect_bouquet(ctx, spec)
     if as_json:
-        _jprint(data)
-    else:
-        print(f"\n{render_bouquet_card(data)}\n")
+        _jprint(res)
+        return
+    ui.banner(f"✿ {brand} · Garden Export ✦ {spec.host}")
+    ui.ok(f"Exported   {res['dest']} ({res['format']}, {len(res['files'])} file(s))" + (f" · excluded {len(res['excluded'])} sensitive path(s)" if res["excluded"] else ""))

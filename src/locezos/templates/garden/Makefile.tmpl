@@ -1,7 +1,7 @@
 HOST ?= $$(shell hostname)
 CLI  := $prog --garden $$(CURDIR) --host $$(HOST)
 
-.PHONY: help link card status bloom bloom-dry weave weave-world prune diff gather seal
+.PHONY: help link card status bloom bloom-dry weave weave-world prune diff gather
 
 help:
 	@echo "$repo_name — $brand garden repository"
@@ -38,10 +38,7 @@ prune:
 	@$$(CLI) prune
 
 diff:
-	@$$(CLI) diff
+	@$$(CLI) bloom --dry-run --diff
 
 gather:
 	@$$(CLI) gather
-
-seal:
-	@$$(CLI) seal

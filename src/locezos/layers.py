@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass, make_dataclass
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,6 +34,7 @@ ETC_HOOK_RULES: tuple[EtcHookRule, ...] = (
     _hr((), (("fonts",),), "fontconfig", ("fc-cache", "-f"), "fc-cache"),
 )
 
+_URL_CREDS_RE = re.compile(r"^(https?://)[^/@\s]+@")
 _sha256_bytes = lambda data: hashlib.sha256(data).hexdigest()
 kernel_config_path = lambda spec: spec.host_dir / "kernel" / "config"
 etc_change_dicts = lambda ctx, changes, *, include_mode=False: [{"action": c.action, "dst": str(c.dst), "src": ctx.rel_display(c.src) if c.src else None, **({"mode": f"{c.mode:o}"} if include_mode else {})} for c in changes]
@@ -192,6 +195,29 @@ def inspect_host_state(ctx: Context, spec: HostSpec, *, _probes=None) -> dict[st
     svcs, es = _drain_host_probes(*probes)
     return {"portage": pdiff, "etc": ec, "etc_hooks": plan_etc_hooks(etc_changed_rels(ec)), "services": svcs, "eselect": es, "kernel": kern}
 
+def _card_extras(ctx: Context, spec: HostSpec, active_mixins: list[str]) -> tuple[list[str], dict[str, object] | None, dict[str, str] | None]:
+    aset, vdir = set(active_mixins), spec.host_dir / "secrets"
+    binpkg_on = grimoire.unified_binhost_enabled(spec.host_dir) if grimoire.is_unified_host(spec.host_dir) else ((spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file() or "binpkg" in aset)
+    veil_on = (spec.host_dir / "veil.pub").is_file() or (vdir.is_dir() and not vdir.is_symlink() and any(vdir.glob("*.age")))
+    badges = [b for b, on in (("binpkg", binpkg_on), ("hardening", "hardening" in aset), ("boot-uki", "boot-uki" in aset), ("veil", veil_on)) if on]
+    lock_info: dict[str, object] | None = None
+    if (lp := ctx.garden_root / "locezos.lock").is_file():
+        amber_mod = importlib.import_module(".amber", __package__)
+        try:
+            drifts = amber_mod.check_amber_lock(ctx, lp)
+            lock_info = {"present": True, "status": "locked" if not drifts else "drifted", "drift_count": len(drifts)}
+        except ValueError:
+            lock_info = {"present": True, "status": "invalid", "drift_count": 0}
+    share_info: dict[str, str] | None = None
+    if ctx.is_split_garden and (git_p := ctx.garden_root / ".git").exists():
+        cfg_p = git_p / "config"
+        has_origin = (not cfg_p.is_file()) or ('[remote "origin"]' in cfg_p.read_text(encoding="utf-8", errors="replace"))
+        if has_origin and (raw_u := _URL_CREDS_RE.sub(r"\1", (system.git_out(ctx.garden_root, "remote", "get-url", "origin") or "").strip())):
+            g_url = ("https://github.com/" + raw_u.removeprefix("git@github.com:")) if raw_u.startswith("git@github.com:") else raw_u
+            prog = ctx.prog if (config.CMD_NAME_RE.match(ctx.prog) and "." not in ctx.prog) else "locezos"
+            share_info = {"garden_url": g_url, "clone_cmd": f"{prog} garden clone {g_url} && {prog} seed host --from {spec.host}"}
+    return badges, lock_info, share_info
+
 def collect_card_data(ctx: Context, host: str) -> dict:
     spec = system.resolve_host(ctx, host)
     probes = _spawn_host_probes(spec)
@@ -207,7 +233,17 @@ def collect_card_data(ctx: Context, host: str) -> dict:
     plbl, prepo = (cur_p.split("profiles/", 1)[-1] if "profiles/" in cur_p else cur_p), (cur_p.split("/repos/", 1)[1].split("/profiles/", 1)[0] if "/repos/" in cur_p and "/profiles/" in cur_p else ctx.garden_repo_dst.name)
     sok, sfail, u = sum(1 for r in svcs if r.is_ok and not r.is_failed), sum(1 for r in svcs if r.is_failed), os.uname()
     code = "drift" if tot else ("service_failed" if sfail else ("weave_pending" if missing else ("kernel_diff" if ks.state == "DIFF" else "in_full_bloom")))
-    return {"host": spec.host, "brand": ctx.brand, "arch": u.machine, "kernel": u.release, "kernel_state": ks.state, "profile": f"{prepo}:{plbl}", "profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing_packages": len(missing), "services_ok": sok, "services_total": len(svcs), "services_failed": sfail, "eselect": {r.module: r.current for r in es}, "mixins": system.active_mixin_names(spec), "drift": {"portage": pd, "etc": ed, "services": sd, "eselect": esd, "kernel_seed": kseed}, "drift_total": tot, "status": code}
+    active_mixins = system.active_mixin_names(spec)
+    badges, lock_info, share_info = _card_extras(ctx, spec, active_mixins)
+    return {
+        "host": spec.host, "brand": ctx.brand, "arch": u.machine, "kernel": u.release, "kernel_state": ks.state,
+        "profile": f"{prepo}:{plbl}", "profile_count": len(prof) if prof is not None else None, "world_count": len(world),
+        "missing_packages": len(missing), "services_ok": sok, "services_total": len(svcs), "services_failed": sfail,
+        "eselect": {r.module: r.current for r in es}, "mixins": active_mixins, "badges": badges,
+        **({"lock": lock_info} if lock_info is not None else {}),
+        **({"share": share_info} if share_info is not None else {}),
+        "drift": {"portage": pd, "etc": ed, "services": sd, "eselect": esd, "kernel_seed": kseed}, "drift_total": tot, "status": code,
+    }
 
 def _declared_etc_hashes(ctx: Context, spec: HostSpec, *, skip: set[str] | frozenset[str] = frozenset()) -> dict[str, str]:
     etc_map, tvars = system.render_etc_map(ctx, spec)
@@ -354,7 +390,17 @@ def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
         ml.append(m) if (not ml or len(ml[-1]) + 3 + len(m) > 46) else ml.__setitem__(-1, f"{ml[-1]} · {m}")
     ml = ml or ["(none)"]
     hdr = ui.paint("sakura", f"✿ {ctx.brand}") + ui.paint("mist", " · ") + ui.paint("star", d["host"]) + (ui.paint("mist", " (powered by LocezOS)") if ctx.prog != "locezos" else "")
-    lines = [hdr, ui.paint("petal", "─" * ui.rule_width(hdr, min_width=48, margin=len(art[0]) + 2)), f"{ui.paint('sakura', 'Kernel  ')} {kv}", f"{ui.paint('sakura', 'Profile ')} {d['profile']}", f"{ui.paint('sakura', 'Packages')} {pkg_v}", f"{ui.paint('sakura', 'Services')} {svc_v}", f"{ui.paint('sakura', 'eselect ')} {', '.join(f'{k}={v}' for k, v in d['eselect'].items()) or 'none'}", f"{ui.paint('sakura', 'Mixins  ')} {ui.paint('star', ml[0])}", *(f"         {ui.paint('star', x)}" for x in ml[1:]), f"{ui.paint('sakura', 'Status  ')} {sm[d['status']]}"]
+    extra_lines: list[str] = []
+    if d.get("badges"):
+        extra_lines.append(f"{ui.paint('sakura', 'Badges  ')} {ui.paint('mint', ' '.join(f'✦{b}' for b in d['badges']))}")
+    if lk := d.get("lock"):
+        lst = str(lk.get("status", "unlocked"))
+        lcol = "mint" if lst == "locked" else ("coral" if lst == "invalid" else "gold")
+        llbl = f"drifted ({lk['drift_count']})" if lst == "drifted" and lk.get("drift_count") else lst
+        extra_lines.append(f"{ui.paint('sakura', 'Lock    ')} {ui.paint(lcol, llbl)}")
+    if sh := d.get("share"):
+        extra_lines.append(f"{ui.paint('sakura', 'Share   ')} {ui.paint('mist', sh['clone_cmd'])}")
+    lines = [hdr, ui.paint("petal", "─" * ui.rule_width(hdr, min_width=48, margin=len(art[0]) + 2)), f"{ui.paint('sakura', 'Kernel  ')} {kv}", f"{ui.paint('sakura', 'Profile ')} {d['profile']}", f"{ui.paint('sakura', 'Packages')} {pkg_v}", f"{ui.paint('sakura', 'Services')} {svc_v}", f"{ui.paint('sakura', 'eselect ')} {', '.join(f'{k}={v}' for k, v in d['eselect'].items()) or 'none'}", f"{ui.paint('sakura', 'Mixins  ')} {ui.paint('star', ml[0])}", *(f"         {ui.paint('star', x)}" for x in ml[1:]), *extra_lines, f"{ui.paint('sakura', 'Status  ')} {sm[d['status']]}"]
     print("\n" + "\n".join(f"{ui.paint('petal', art[i]) if i < len(art) else ' ' * len(art[0])}  {lines[i] if i < len(lines) else ''}" for i in range(max(len(art), len(lines)))) + "\n")
 
 def _show_diff_scope(ctx: Context, spec: HostSpec, scope: str) -> None:
@@ -406,13 +452,11 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
         layer.reconcile(ctx, spec, dry_run=True, explicit=False)
     portage.check_world_drift(ctx)
 
-def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    ui.banner(f"✿ {ctx.brand} · Bloom ✦ host: {spec.host} [{'preview:' + args.target if args.dry_run else args.target}]")
-    changed = any([l.reconcile(ctx, spec, dry_run=args.dry_run, explicit=(args.target == l.name)) for l in (LAYERS if args.target == "all" else (LAYER_MAP[args.target],))])
-    if args.dry_run and getattr(args, "diff", False) and changed and args.target in ("all", "portage", "etc", "kernel"):
+def bloom_layers(ctx: Context, spec: HostSpec, target: str = "all", *, dry_run: bool = False, show_diff: bool = False) -> bool:
+    ui.banner(f"✿ {ctx.brand} · Bloom ✦ host: {spec.host} [{'preview:' + target if dry_run else target}]")
+    changed = any([l.reconcile(ctx, spec, dry_run=dry_run, explicit=(target == l.name)) for l in (LAYERS if target == "all" else (LAYER_MAP[target],))])
+    if dry_run and show_diff and changed and target in ("all", "portage", "etc", "kernel"):
         ui.heading("Inline unified diff")
-        _show_diff_scope(ctx, spec, args.target)
-    print("\n" + ((ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} bloom' to transform! ✧") if changed else ui.paint("mint", "✧ Already in full bloom! Nothing to change. ✧")) if args.dry_run else (ui.paint("sakura", f"🌸 ✦ Transformation complete! {spec.host} has bloomed beautifully. ✦") if changed else ui.paint("mint", f"✧ {spec.host} is already in full bloom! ✧"))))
-    if args.target in ("all", "portage") and (missing := portage.load_profile_and_world(ctx)[2]):
-        print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))
+        _show_diff_scope(ctx, spec, target)
+    print("\n" + ((ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} bloom' to transform! ✧") if changed else ui.paint("mint", "✧ Already in full bloom! Nothing to change. ✧")) if dry_run else (ui.paint("sakura", f"🌸 ✦ Transformation complete! {spec.host} has bloomed beautifully. ✦") if changed else ui.paint("mint", f"✧ {spec.host} is already in full bloom! ✧"))))
+    return changed

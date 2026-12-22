@@ -29,10 +29,34 @@ def _populate(ap, parser, node: dict, *, host_default: str | None = None, only_s
         for names, kw in grp_args:
             _add(grp, names, kw)
     if subs := node.get("subs"):
-        sp = parser.add_subparsers(dest=node["sub_dest"], required=bool(node.get("sub_req")))
+        sp = parser.add_subparsers(dest=node["sub_dest"], required=bool(node.get("sub_req")), parser_class=ap.ArgumentParser)
         chosen = {only_sub: subs[only_sub]} if (only_sub and only_sub in subs) else subs
         for name, child in chosen.items():
-            _populate(ap, sp.add_parser(name, help=child.get("help")), child)
+            pkw = {"help": ap.SUPPRESS if child.get("hidden") else child.get("help")}
+            if "description" in child:
+                pkw["description"] = child["description"]
+            _populate(ap, sp.add_parser(name, **pkw), child)
+
+def _format_root_help(prog: str, desc: str) -> str:
+    subs = completions.CLI_SCHEMA["subs"]
+    lines = [
+        f"usage: {prog} [-h] [-V] [-H HOST] [-G GARDEN] <command> ...",
+        "",
+        desc,
+        "",
+        "Options:",
+        "  -h, --help            Show this help message and exit",
+        "  -V, --version         Show LocezOS version and exit",
+        "  -H, --host HOST       Target host under hosts/",
+        "  -G, --garden GARDEN   Host garden repository path",
+    ]
+    for group_title, cmds in completions.CLI_GROUPS:
+        lines.extend(["", f"{group_title}:"])
+        for name in cmds:
+            if (node := subs.get(name)) and not node.get("hidden"):
+                lines.append(f"  {name:<10} {node.get('help', '')}")
+    lines.extend(["", f"Run '{prog} <command> --help' for subcommands and options.", ""])
+    return "\n".join(lines)
 
 def build_parser(*, prog: str | None = None, brand: str | None = None, only_sub: str | None = None):
     ap = _argparse()
@@ -46,7 +70,10 @@ def build_parser(*, prog: str | None = None, brand: str | None = None, only_sub:
     rp = prog or os.path.basename(sys.argv[0]) or "locezos"
     rb = brand or ("LocezOS" if rp == "locezos" else rp)
     desc = "✿ LocezOS — Declarative multi-host Gentoo system manager ✦" if rp == "locezos" else f"✿ {rb} — Declarative Gentoo system manager (powered by LocezOS) ✦"
-    p = ap.ArgumentParser(prog=rp, description=desc)
+    class _RootParser(ap.ArgumentParser):
+        def format_help(self) -> str:
+            return _format_root_help(self.prog, self.description or desc)
+    p = _RootParser(prog=rp, description=desc)
     p.add_argument("-V", "--version", action=_LazyVersionAction, brand=rb, help="Show LocezOS version and exit")
     _populate(ap, p, completions.CLI_SCHEMA, host_default=os.uname().nodename, only_sub=only_sub)
     return p
@@ -66,7 +93,11 @@ def _scan_globals(argv: list[str]) -> tuple[int | None, str, str | None]:
 
 def parse_cli_args(parser, argv: list[str]):
     norm, (idx, _, _) = list(argv), _scan_globals(argv)
-    if idx is not None and norm[idx : idx + 2] == ["mix", "use"] and not any(t in ("-h", "--help") for t in norm[idx + 2 :]):
+    if idx is not None and norm[idx] == "seed":
+        tail = norm[idx + 1 :]
+        if tail and tail[0] not in ("host", "garden") and not any(t in ("-h", "--help") for t in tail):
+            norm = [*norm[: idx + 1], "garden", *tail]
+    elif idx is not None and norm[idx : idx + 2] == ["mix", "use"] and not any(t in ("-h", "--help") for t in norm[idx + 2 :]):
         opts, pos, sep = [], [], False
         for tok in norm[idx + 2 :]:
             if not sep and tok == "--":

@@ -1,4 +1,4 @@
-"""CLI subcommands for host composition (`locezos mix`): show, inspect, search, add, rm, pick, use, service, adopt, overlay, ui."""
+"""CLI subcommands for host composition (`locezos mix`): show, list, inspect, search, add, rm, pick, use, service, adopt, overlay, ui."""
 
 from __future__ import annotations
 
@@ -107,7 +107,9 @@ def apply_after_mix(ctx: Context, spec: HostSpec, action: str, *, new_overlays: 
             layers_mod.LAYER_MAP[lname].reconcile(ctx, spec, dry_run=False, explicit=False)
 
 def cmd_mix(ctx: Context, args) -> None:
-    spec, action = system.resolve_host(ctx, args.host), args.mix_action or "show"
+    if (action := args.mix_action or "show") == "list":
+        return mixin_lib.cmd_mixins(ctx, args)
+    spec = system.resolve_host(ctx, args.host)
     if action in ("show", "inspect", "ui", "search"):
         return _cmd_show(ctx, spec) if action == "show" else (_cmd_inspect(ctx, spec, args.mixin) if action == "inspect" else (_cmd_search(ctx, spec, args.query, pick=args.pick, apply=args.apply, yes=args.yes) if action == "search" else importlib.import_module(".mix_tui", __package__).launch_mix_tui(ctx, spec, section=args.section, with_overlays=args.with_overlays, apply=args.apply, yes=args.yes)))
     arch, new_ov, chg_m = mix_ops.detect_host_arch(ctx, spec), [], False

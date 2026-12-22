@@ -27,7 +27,7 @@ def _filter_file(path: Path, drop_fn) -> bool:
     return True
 def _require_mixin(ctx: Context, name: str) -> mixin_lib.MixinInfo:
     if (info := mixin_lib.discover_mixins(ctx).get(name)) is None:
-        ui.die(f"unknown mixin '{name}' (run '{ctx.prog} mixins' to list available)")
+        ui.die(f"unknown mixin '{name}' (run '{ctx.prog} mix list' to list available)")
     return info
 def merge_use_flags(existing: list[str], incoming: list[str], *, replace: bool = False) -> list[str]:
     by_base = {fl.lstrip("-"): fl for fl in [*([] if replace else existing), *incoming]}

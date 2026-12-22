@@ -1,4 +1,4 @@
-"""Zero-dependency Linux hardware probing via /proc and /sys for smart `locezos init` tuning."""
+"""Zero-dependency Linux hardware probing via /proc and /sys for smart `locezos seed host` tuning."""
 
 from __future__ import annotations
 
@@ -160,4 +160,4 @@ def cmd_probe(ctx: Context, args: argparse.Namespace) -> None:
         ui.info("GPU      none / headless")
     ui.ok("Caps     " + " · ".join(f"{k} {'✓' if v else '✗'}" for k, v in (("EFI", hw.is_efi), ("Battery", hw.has_battery), ("Bluetooth", hw.has_bluetooth), ("Wi-Fi", hw.has_wifi))))
     if not hw.is_container and 0 < hw.ram_gib <= LOW_RAM_ZRAM_GIB:
-        ui.info("Tuning   Low RAM (<=4.5 GiB) -> 'init' auto-enables 'zram' mixin when binpkg is on")
+        ui.info("Tuning   Low RAM (<=4.5 GiB) -> 'seed host' auto-enables 'zram' mixin when binpkg is on")

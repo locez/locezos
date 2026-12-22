@@ -1,13 +1,13 @@
-"""Package management & maintenance subcommands: weave, prune, gather, seal, crossdev, check."""
+"""Package management & maintenance subcommands: bloom, weave, prune, gather, crossdev."""
 
 from __future__ import annotations
 
 import argparse
-import datetime
+from pathlib import Path
 import shutil
 import subprocess
 
-from . import layers, portage, system, ui
+from . import chrono, layers, portage, system, ui
 from .context import Context
 
 def _portage_prep(ctx: Context, spec, *, dry_run: bool) -> None:
@@ -65,14 +65,32 @@ def run_prune(ctx: Context, spec, *, dry_run: bool = False) -> None:
     system.run(cmd, sudo=not dry_run)
     print("\n" + (ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} prune' to trim! ✧") if dry_run else ui.paint("sakura", f"✦ Pruning complete! {spec.host} is neat and tidy. ✦")))
 
-cmd_weave = lambda ctx, args: run_weave(ctx, system.resolve_host(ctx, args.host), scope=args.scope, sync=args.sync, yes=args.yes, dry_run=args.dry_run)
-cmd_prune = lambda ctx, args: run_prune(ctx, system.resolve_host(ctx, args.host), dry_run=args.dry_run)
+def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
+    target = getattr(args, "target", "all") or "all"
+    dry_run, show_diff = bool(getattr(args, "dry_run", False)), bool(getattr(args, "diff", False))
+    no_ring, note = bool(getattr(args, "no_ring", False)), getattr(args, "note", None)
+    want_weave, yes = bool(getattr(args, "weave", False)), bool(getattr(args, "yes", False))
+    rings_dir, etc_root = getattr(args, "rings_dir", None), Path(getattr(args, "etc_root", None) or "/etc")
+    chrono.bloom_and_record(ctx, spec, target, dry_run=dry_run, show_diff=show_diff, no_ring=no_ring, note=note, rings_dir=rings_dir, etc_root=etc_root)
+    if want_weave:
+        if dry_run:
+            ui.info(f"[WEAVE] Would run '{ctx.prog} weave'")
+        else:
+            run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
+    elif target in ("all", "portage") and (missing := portage.load_profile_and_world(ctx)[2]):
+        print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))
 
-def cmd_seal(ctx: Context, args: argparse.Namespace) -> None:
-    archive = f"/root/{ctx.prog}-seal-{system.resolve_host(ctx, args.host).host}-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.tar.gz"
-    ui.heading(f"Sealing /etc/portage & world -> {archive}")
-    system.run(["tar", "-czf", archive, "-C", "/", "etc/portage", "var/lib/portage/world"], sudo=True)
-    ui.ok(f"Sealed archive saved to {archive}")
+def cmd_weave(ctx: Context, args: argparse.Namespace) -> None:
+    if getattr(args, "bloom", False):
+        rings_dir, etc_root = getattr(args, "rings_dir", None), Path(getattr(args, "etc_root", None) or "/etc")
+        chrono.bloom_and_record(ctx, system.resolve_host(ctx, args.host), "all", dry_run=args.dry_run, show_diff=False, no_ring=False, note=None, rings_dir=rings_dir, etc_root=etc_root)
+    if args.scope == "crossdev":
+        cmd_crossdev(ctx, args)
+        return
+    run_weave(ctx, system.resolve_host(ctx, args.host), scope=args.scope, sync=args.sync, yes=args.yes, dry_run=args.dry_run)
+
+cmd_prune = lambda ctx, args: run_prune(ctx, system.resolve_host(ctx, args.host), dry_run=args.dry_run)
 
 def cmd_gather(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
@@ -107,8 +125,3 @@ def cmd_crossdev(ctx: Context, args: argparse.Namespace) -> None:
     for line in entries:
         ui.heading(f"{'' if args.dry_run else 'sudo '}crossdev {line}")
         system.run(["crossdev", *(["--show-target-cfg"] if args.dry_run else []), *line.split()], sudo=not args.dry_run)
-
-def cmd_check(_ctx: Context, _args: argparse.Namespace) -> None:
-    for cmd in (["emerge", "-pvuDN", "--ask=n", "--with-bdeps=y", "@world"], ["eix-test-obsolete"]):
-        ui.heading(" ".join(cmd))
-        system.run(cmd)

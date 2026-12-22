@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import gzip
 import io
@@ -13,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import ai, chrono, cli, config, deploy, doctor, fleet, layers, packages, portage, realm, system, veil
+from locezos import ai, chrono, cli, config, deploy, doctor, fleet, hardware, layers, mixins, packages, portage, realm, system, veil
 from locezos.context import Context
 
 _TESTS_DIR = str(Path(__file__).resolve().parent)
@@ -298,34 +299,51 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             self.assertTrue(doc_data["ok"])
             self.assertEqual(doc_data["hosts"][0]["host"], "alpha")
 
-            # AI-native `context --json` and `verify --json` (pass + fail on schema error)
+            # AI-native `status context --json`, `status probe --json`, `doctor lint --strict`, and `doctor verify --json`
             cbuf = io.StringIO()
             with (
                 mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
                 contextlib.redirect_stdout(cbuf),
             ):
-                ai.cmd_context(ctx, parser.parse_args(["--host", "alpha", "context", "--json", "--no-doctor", "--no-probe"]))
+                ai.cmd_context(ctx, cli.parse_cli_args(parser, ["--host", "alpha", "status", "context", "--json", "--no-doctor", "--no-probe"]))
             csnap = json.loads(cbuf.getvalue())
             self.assertEqual(csnap["host"], "alpha")
             self.assertIn("placement_rules", csnap)
             self.assertIn("available_mixins", csnap)
 
+            pbuf = io.StringIO()
+            with contextlib.redirect_stdout(pbuf):
+                hardware.cmd_probe(ctx, cli.parse_cli_args(parser, ["status", "probe", "--json"]))
+            self.assertIn("arch", json.loads(pbuf.getvalue()))
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                mixins.cmd_lint(ctx, cli.parse_cli_args(parser, ["doctor", "lint", "--strict"]))
+
             vbuf = io.StringIO()
             with contextlib.redirect_stdout(vbuf):
-                ai.cmd_verify(ctx, parser.parse_args(["--host", "alpha", "verify", "--json"]))
+                ai.cmd_verify(ctx, cli.parse_cli_args(parser, ["--host", "alpha", "doctor", "verify", "--json"]))
             vrep = json.loads(vbuf.getvalue())
             self.assertTrue(vrep["ok"])
             self.assertTrue(vrep["lint"]["ok"])
 
-            # Introduce invalid host.toml key -> verify --json must fail cleanly with exit 1
+            # Introduce invalid host.toml key -> doctor verify --json must fail cleanly with exit 1
             (garden / "hosts" / "alpha" / "host.toml").write_text("[network]\nbad_field = 1\n", encoding="utf-8")
             vbuf2 = io.StringIO()
             with contextlib.redirect_stdout(vbuf2), self.assertRaises(SystemExit) as cm:
-                ai.cmd_verify(ctx, parser.parse_args(["--host", "alpha", "verify", "--json"]))
+                ai.cmd_verify(ctx, cli.parse_cli_args(parser, ["--host", "alpha", "doctor", "verify", "--json"]))
             self.assertEqual(cm.exception.code, 1)
             vrep2 = json.loads(vbuf2.getvalue())
             self.assertFalse(vrep2["ok"])
             self.assertGreaterEqual(vrep2["lint"]["errors"], 1)
+
+            # garden update: --local calls cmd_update directly; multi-host fleet fans out with `garden update --local`
+            with mock.patch.object(fleet, "cmd_update") as m_upd:
+                fleet.cmd_garden(ctx, cli.parse_cli_args(parser, ["--host", "alpha", "garden", "update", "--local", "--no-bloom", "--dry-run"]))
+            m_upd.assert_called_once()
+            seen_ssh: list[list[str]] = []
+            with mock.patch.object(system, "run", side_effect=lambda cmd, **_kw: seen_ssh.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")):
+                fleet._run_fleet_action(ctx, hosts["beta"], "update", dry_run=True, no_bloom=True)
+            self.assertIn("garden update --local --no-bloom --dry-run", seen_ssh[0][-1])
 
     def test_services_layer_batches_systemctl_and_weave_autounmask_hint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -393,7 +411,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             ch = layers.EtcChange("UPDATE", live, src, 0o644, b"key=new\n")
             buf = io.StringIO()
             with mock.patch.object(layers, "plan_etc", return_value=[ch]), contextlib.redirect_stdout(buf):
-                layers.cmd_bloom(ctx, parser.parse_args(["--host", "box", "bloom", "etc", "--dry-run", "--diff"]))
+                packages.cmd_bloom(ctx, parser.parse_args(["--host", "box", "bloom", "etc", "--dry-run", "--diff"]))
             out = buf.getvalue()
             self.assertIn("Inline unified diff", out)
             self.assertIn("-key=old", out)
@@ -438,7 +456,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                     doctor.cmd_doctor(ctx, parser.parse_args(["--host", "box", "doctor", "--strict", *extra]))
                 self.assertEqual(cm.exception.code, 1)
 
-    def test_realm_and_veil_layers_bloom_and_awaken_plan(self) -> None:
+    def test_realm_and_veil_layers_bloom_and_verify(self) -> None:
         self.assertIn("realm", layers.LAYER_MAP)
         self.assertIn("veil", layers.LAYER_MAP)
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,7 +484,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             m_veil.assert_not_called()
             self.assertEqual(buf.getvalue(), "")
 
-            # Host with realm + storage + veil secrets: layers delegate, services include fstrim.timer, awaken plan surfaces both
+            # Host with realm + storage + veil secrets: layers delegate, services include fstrim.timer, bloom & verify pass
             (garden / "hosts" / "plain" / "host.toml").write_text(
                 '[system]\nhostname = "plain"\ntimezone = "UTC"\n\n[storage]\ntrim = true\n', encoding="utf-8"
             )
@@ -485,27 +503,30 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 mock.patch.object(veil, "reveal_secrets", return_value=True) as m_veil,
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                layers.cmd_bloom(ctx, parser.parse_args(["--host", "plain", "bloom", "realm"]))
-                layers.cmd_bloom(ctx, parser.parse_args(["--host", "plain", "bloom", "veil"]))
+                packages.cmd_bloom(ctx, parser.parse_args(["--host", "plain", "bloom", "realm"]))
+                packages.cmd_bloom(ctx, parser.parse_args(["--host", "plain", "bloom", "veil"]))
             m_realm.assert_called_once_with(ctx, spec, dry_run=False, explicit=True)
             m_veil.assert_called_once_with(ctx, spec, dry_run=False, explicit=True)
 
-            etc_root = base / "etc"
+            # bloom (all) records a Ring when realm/veil changed, and doctor verify validates both cleanly
+            rings_dir, etc_root = base / "rings", base / "etc"
             etc_root.mkdir()
             with (
+                mock.patch.object(portage, "apply_portage", return_value=False),
+                mock.patch.object(layers, "plan_etc", return_value=[]),
                 mock.patch.object(layers, "inspect_services", return_value=[]),
                 mock.patch.object(layers, "inspect_eselect", return_value=[]),
+                mock.patch.object(realm, "reconcile_realm", return_value=True),
+                mock.patch.object(veil, "reveal_secrets", return_value=True),
                 mock.patch.object(portage, "load_profile_and_world", return_value=({"app-misc/mc"}, set(), [])),
+                contextlib.redirect_stdout(io.StringIO()),
             ):
-                plan = chrono.build_awaken_plan(ctx, spec, rings_dir=base / "rings", include_weave=False, etc_root=etc_root)
-            self.assertEqual(plan["veil_secrets_count"], 1)
-            self.assertGreaterEqual(len(plan["realm_changes"]), 1)  # type: ignore[arg-type]
-            json.dumps(plan)  # must be strictly JSON-serializable
-            pbuf = io.StringIO()
-            with contextlib.redirect_stdout(pbuf):
-                chrono.print_awaken_plan(plan, ctx)
-            self.assertIn("realm", pbuf.getvalue())
-            self.assertIn("1 encrypted secret(s)", pbuf.getvalue())
+                packages.cmd_bloom(ctx, argparse.Namespace(host="plain", target="all", dry_run=False, diff=False, no_ring=False, note="realm+veil", weave=False, yes=False, rings_dir=rings_dir, etc_root=etc_root))
+            self.assertEqual([r["id"] for r in chrono.list_rings(rings_dir)], [1])
+
+            vrep = ai.run_verify(ctx, spec, strict_lint=True)
+            self.assertTrue(vrep["ok"])
+            self.assertTrue(vrep["lint"]["ok"])  # type: ignore[index]
 
     def test_pure_unified_host_eselect_card_status_diff_bloom_and_ai(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -590,10 +611,10 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 self.assertTrue(vrep["ok"], f"verify failed: {vrep}")
                 self.assertTrue(vrep["lint"]["ok"])  # type: ignore[index]
 
-            # diff & bloom --dry-run --diff show compiled portage diff and unified /etc diff
+            # Internal cmd_diff helper & `bloom portage --dry-run --diff` show compiled portage diff
             dbuf = io.StringIO()
             with contextlib.redirect_stdout(dbuf):
-                layers.cmd_diff(ctx, parser.parse_args(["--host", "unibox", "diff", "portage"]))
+                layers.cmd_diff(ctx, argparse.Namespace(host="unibox", scope="portage"))
             self.assertIn("MAKEOPTS=\"-j4 -l4\"", dbuf.getvalue())
             self.assertIn("mirrors.ustc.edu.cn", dbuf.getvalue())
 
@@ -604,7 +625,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
                 mock.patch.object(portage, "load_profile_and_world", return_value=({"app-editors/neovim"}, set(), [])),
                 contextlib.redirect_stdout(bbuf),
             ):
-                layers.cmd_bloom(ctx, parser.parse_args(["--host", "unibox", "bloom", "portage", "--dry-run", "--diff"]))
+                packages.cmd_bloom(ctx, parser.parse_args(["--host", "unibox", "bloom", "portage", "--dry-run", "--diff"]))
             self.assertIn("Inline unified diff", bbuf.getvalue())
             self.assertIn("MAKEOPTS=\"-j4 -l4\"", bbuf.getvalue())
 

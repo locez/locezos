@@ -1,4 +1,4 @@
-"""Self-update (`locezos update`), garden clone/link & parallel multi-host fleet orchestration."""
+"""Garden updates (`locezos garden update`), clone/link & parallel multi-host fleet orchestration."""
 
 from __future__ import annotations
 
@@ -52,17 +52,21 @@ def _pull_git_repo(label: str, repo_dir: Path, *, dry_run: bool) -> bool:
     ui.ok(f"Updated {label}: {before} -> {after}" if before != after else f"{label}: already up to date ({after})")
     return before != after
 
-def cmd_update(ctx: Context, args: argparse.Namespace) -> None:
-    spec = system.resolve_host(ctx, args.host)
-    ui.banner(f"✿ {ctx.brand} · Update ✦ host: {spec.host}{' [preview]' if args.dry_run else ''}")
+def _pull_all_repos(ctx: Context, *, dry_run: bool) -> None:
     ui.heading("Syncing LocezOS & garden git repositories")
     for label, root, _ in ctx.repo_roots:
-        _pull_git_repo(label, root, dry_run=args.dry_run)
-    if not args.no_bloom:
+        _pull_git_repo(label, root, dry_run=dry_run)
+
+def cmd_update(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
+    dry, no_bloom = bool(getattr(args, "dry_run", False)), bool(getattr(args, "no_bloom", False))
+    ui.banner(f"✿ {ctx.brand} · Update ✦ host: {spec.host}{' [preview]' if dry else ''}")
+    _pull_all_repos(ctx, dry_run=dry)
+    if not no_bloom:
         spec = system.resolve_host(ctx, args.host)
         for layer in layers.LAYERS:
-            layer.reconcile(ctx, spec, dry_run=args.dry_run, explicit=False)
-    if not args.dry_run:
+            layer.reconcile(ctx, spec, dry_run=dry, explicit=False)
+    if not dry:
         layers.cmd_card(ctx, argparse.Namespace(host=args.host, json=False))
 
 def _ssh_cmd(fh: FleetHost, argv: list[str]) -> list[str]:
@@ -93,10 +97,11 @@ def _probe_fleet_host(ctx: Context, fh: FleetHost, *, kind: str = "card") -> dic
         return {"reachable": True, "local": True, **layers.collect_card_data(ctx, fh.name)}
     except (SystemExit, Exception) as exc:
         return _err_row(fh, str(exc) or "host config not found", True)
-def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool, interactive: bool = False) -> tuple[str, int, str]:
-    extra = ["--dry-run"] if dry_run else []
+def _run_fleet_action(ctx: Context, fh: FleetHost, subcmd: str, *, dry_run: bool, interactive: bool = False, no_bloom: bool = False) -> tuple[str, int, str]:
+    extra = [*([ "--no-bloom" ] if (subcmd == "update" and no_bloom) else []), *(["--dry-run"] if dry_run else [])]
+    argv = ["garden", "update", "--local", *extra] if subcmd == "update" else [subcmd, *extra]
     try:
-        cmd = [sys.executable, "-m", "locezos", "--garden", str(ctx.garden_root), "--host", fh.name, subcmd, *extra] if fh.local else _ssh_cmd(fh, [subcmd, *extra])
+        cmd = [sys.executable, "-m", "locezos", "--garden", str(ctx.garden_root), "--host", fh.name, *argv] if fh.local else _ssh_cmd(fh, argv)
         cp = system.run(cmd, check=False, capture=not (fh.local and interactive))
         return fh.name, cp.returncode, "" if (fh.local and interactive) else (cp.stdout + cp.stderr).strip()
     except Exception as exc:
@@ -143,8 +148,22 @@ def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:
             _link_garden(dest)
         return
     fnames = [h.strip() for h in args.hosts.split(",") if h.strip()] if getattr(args, "hosts", None) else None
-    if not (fleet := load_fleet_hosts(ctx, fnames)):
-        ui.die(f"no hosts found in {ctx.garden_root} (run '{ctx.prog} init' first)")
+    dry, no_bloom = bool(getattr(args, "dry_run", False)), bool(getattr(args, "no_bloom", False))
+    if action == "update":
+        if getattr(args, "local", False):
+            cmd_update(ctx, argparse.Namespace(host=args.host, no_bloom=no_bloom, dry_run=dry))
+            return
+        fleet = load_fleet_hosts(ctx, fnames)
+        if not fleet:
+            ui.banner(f"✿ {ctx.brand} · Garden Update{' [preview]' if dry else ''}")
+            _pull_all_repos(ctx, dry_run=dry)
+            return
+        if (len(fleet) == 1 and fleet[0].local) or (fnames is None and len(fleet) == 1 and not (ctx.garden_root / "garden.toml").is_file() and fleet[0].name == getattr(args, "host", None)):
+            cmd_update(ctx, argparse.Namespace(host=fleet[0].name, no_bloom=no_bloom, dry_run=dry))
+            return
+    else:
+        if not (fleet := load_fleet_hosts(ctx, fnames)):
+            ui.die(f"no hosts found in {ctx.garden_root} (run '{ctx.prog} seed host' first)")
     if action in ("status", "doctor"):
         is_doc = action == "doctor"
         rows = _pmap(lambda fh: _probe_fleet_host(ctx, fh, kind="doctor" if is_doc else "card"), fleet, 8)
@@ -153,13 +172,13 @@ def cmd_garden(ctx: Context, args: argparse.Namespace) -> None:
         if is_doc and getattr(args, "strict", False) and not all_ok:
             raise SystemExit(1)
         return
-    dry, failures = bool(getattr(args, "dry_run", False)), 0
+    failures = 0
     ui.banner(f"✿ {ctx.brand} · Garden {action.title()} ✦ {len(fleet)} host(s){' [preview]' if dry else ''}")
     fg = [fh for fh in fleet if fh.local and not dry and os.geteuid() != 0 and sys.stdin.isatty()]
     for fh in fg:
         ui.heading(f"{fh.name} (local interactive)")
-        failures += int(_run_fleet_action(ctx, fh, action, dry_run=dry, interactive=True)[1] != 0)
-    for name, rc, out in _pmap(lambda fh: _run_fleet_action(ctx, fh, action, dry_run=dry), [fh for fh in fleet if fh not in fg], 4):
+        failures += int(_run_fleet_action(ctx, fh, action, dry_run=dry, interactive=True, no_bloom=no_bloom)[1] != 0)
+    for name, rc, out in _pmap(lambda fh: _run_fleet_action(ctx, fh, action, dry_run=dry, no_bloom=no_bloom), [fh for fh in fleet if fh not in fg], 4):
         ui.heading(f"{name} ({'ok' if rc == 0 else f'exit {rc}'})")
         failures += int(rc != 0)
         if out:

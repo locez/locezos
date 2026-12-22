@@ -18,7 +18,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import grimoire, hardware, mix_ops, mixins, realm, system, wish
+from locezos import cli, grimoire, hardware, mix_ops, mixins, realm, system, wish
 from locezos.context import Context
 
 from helpers import DEFAULT_AMD64_VM_HW, make_temp_repo
@@ -459,6 +459,87 @@ class TestWishApplyAndNonInteractive(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
                 wish.cmd_wish(ctx, SimpleNamespace(host="badport", preset="server", arch="amd64", portable=True, ssh_port=99999, non_interactive=True))
             self.assertEqual(cm.exception.code, 1)
+
+    def test_cmd_seed_host_routing_tty_scripted_and_conflict_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _make_wish_garden(Path(tmp), split=True)
+            parser = cli.build_parser()
+            tty_in = SimpleNamespace(isatty=lambda: True)
+            notty_in = SimpleNamespace(isatty=lambda: False)
+
+            class _TtyBuf(io.StringIO):
+                def isatty(self) -> bool:
+                    return True
+
+            # 1. Interactive TTY without scripted flags launches wish TUI (cancel writes nothing; cast writes unified host.toml)
+            with (
+                mock.patch.object(sys, "stdin", tty_in),
+                mock.patch.object(sys, "stdout", _TtyBuf()),
+                mock.patch.object(wish, "run_wish_tui", return_value="cancel") as m_tui,
+            ):
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "ttyghost", "--portable"]))
+            m_tui.assert_called_once()
+            self.assertFalse((ctx.garden_root / "hosts" / "ttyghost").exists())
+
+            with (
+                mock.patch.object(sys, "stdin", tty_in),
+                mock.patch.object(sys, "stdout", _TtyBuf()),
+                mock.patch.object(wish, "run_wish_tui", return_value="cast") as m_tui2,
+            ):
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "ttycast", "--portable"]))
+            m_tui2.assert_called_once()
+            self.assertTrue((ctx.garden_root / "hosts" / "ttycast" / "host.toml").is_file())
+            self.assertFalse((ctx.garden_root / "profiles" / "hosts" / "ttycast").exists())
+
+            # 2. Wish identity flags (--username/--timezone/--ssh-key) route to non-interactive wish cast (unified & --classic)
+            with (
+                mock.patch.object(sys, "stdin", tty_in),
+                mock.patch.object(sys, "stdout", _TtyBuf()),
+                mock.patch.object(wish, "run_wish_tui") as m_tui_skip,
+            ):
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, [
+                    "seed", "host", "idbox", "--portable", "--timezone", "Asia/Tokyo",
+                    "--username", "alice", "--sudo", "wheel", "--ssh-key", "github:locez", "--ssh-port", "2222",
+                ]))
+            m_tui_skip.assert_not_called()
+            id_data = tomllib.loads((ctx.garden_root / "hosts" / "idbox" / "host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(id_data["system"]["timezone"], "Asia/Tokyo")
+            self.assertEqual(id_data["users"]["alice"]["ssh_keys"], ["github:locez"])
+            self.assertEqual(id_data["network"]["ssh_port"], 2222)
+            self.assertFalse((ctx.garden_root / "profiles" / "hosts" / "idbox").exists())
+
+            with (
+                mock.patch.object(sys, "stdin", notty_in),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, [
+                    "seed", "host", "idclassic", "--portable", "--classic", "--username", "alice", "--timezone", "UTC",
+                ]))
+            self.assertTrue((ctx.garden_root / "profiles" / "hosts" / "idclassic" / "parent").is_file())
+            self.assertFalse(grimoire.is_unified_host(ctx.garden_root / "hosts" / "idclassic"))
+
+            # 3. Non-TTY without --preset routes to init_host (default preset=server, unified=True)
+            with (
+                mock.patch.object(sys, "stdin", notty_in),
+                mock.patch.object(wish, "run_wish_tui") as m_tui_ci,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "cibox", "--portable"]))
+            m_tui_ci.assert_not_called()
+            self.assertTrue(grimoire.is_unified_host(ctx.garden_root / "hosts" / "cibox"))
+
+            # 4. Combining wish identity flags with init-only flags (--from/--mixins/--no-binpkg/--v3) exits 1 cleanly
+            for bad_argv in (
+                ["seed", "host", "bad1", "--username", "alice", "--from", "cibox", "--portable"],
+                ["seed", "host", "bad2", "--timezone", "UTC", "--mixins", "base", "--portable"],
+                ["seed", "host", "bad3", "--ssh-key", "github:locez", "--no-binpkg", "--portable"],
+            ):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm_c:
+                    wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, bad_argv))
+                self.assertEqual(cm_c.exception.code, 1)
+                self.assertIn("cannot combine", err.getvalue())
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
 
 
 class TestWishWizardTuiHeadless(unittest.TestCase):

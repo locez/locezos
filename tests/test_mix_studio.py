@@ -154,6 +154,9 @@ class TestMixAndStudio(unittest.TestCase):
             insp_hard = self._run_mix(ctx, "mybox", ["inspect", "hardening"])
             self.assertIn("/etc/nftables.conf", insp_hard)
             self.assertNotIn(".tmpl", insp_hard)
+            list_out = self._run_mix(ctx, "mybox", ["list", "--tier", "core", "--pure"])
+            self.assertIn("base", list_out)
+            self.assertNotIn("gaming", list_out)
             with mock.patch.object(mix_ops, "search_packages", return_value=[("gui-wm/gamescope", "Micro-compositor")]):
                 self.assertIn("[mixin: gaming]", self._run_mix(ctx, "mybox", ["search", "gamescope"]))
 

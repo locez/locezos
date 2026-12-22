@@ -1,4 +1,4 @@
-"""AI-native interfaces: `locezos context` (single-shot snapshot) & `locezos verify` (pre-approval gate)."""
+"""AI-native interfaces: `locezos status context` (single-shot snapshot) & `locezos doctor verify` (pre-approval gate)."""
 
 from __future__ import annotations
 

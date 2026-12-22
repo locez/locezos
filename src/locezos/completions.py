@@ -22,35 +22,67 @@ _f = lambda ns, h="", **kw: _o(ns, h, action="store_true", **kw)
 _c = lambda h, handler=None, args=(), **kw: {"help": h, **({"handler": handler} if handler else {}), **({"args": list(args)} if args else {}), **kw}
 
 _DRY, _JSON, _YES = _f(("-n", "--dry-run"), "Preview changes"), _f("--json", "Output JSON"), _f(("-y", "--yes"), "Non-interactive")
-_JSON_S, _FILE_S = _f("--json", "Output JSON", default="_SUPPRESS_"), _o("--file", "Amber lockfile path", default="_SUPPRESS_")
-_APPLY, _STRICT, _WOV = _f(("-a", "--apply"), "Bloom & apply"), _f("--strict", "Warnings fail"), _f("--with-overlays", "Auto-declare overlays")
-_GH = _o("--hosts", "Comma-separated fleet hosts", default=None)
+_DRY_S, _JSON_S, _STRICT_S, _FILE_S = _f(("-n", "--dry-run"), "Preview changes", default="_SUPPRESS_"), _f("--json", "Output JSON", default="_SUPPRESS_"), _f("--strict", "Warnings fail", default="_SUPPRESS_"), _o("--file", "Lockfile path", default="_SUPPRESS_")
+_APPLY, _WOV = _f(("-a", "--apply"), "Bloom & apply"), _f("--with-overlays", "Auto-declare overlays")
+_GH = _o("--hosts", "Comma-separated fleet hosts", default="_SUPPRESS_")
 _PROV = (_o("--preset", "Host preset", default="server"), _o("--mixins", "Comma-separated mixins"), _f("--no-binpkg", "Compile from source"), _o("--binhost", choices=("official", "ustc", "tuna"), default="official"), _o("--ssh-port", type="int", default=22))
+
+CLI_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Create & Compose", ("seed", "wish", "mix")),
+    ("Apply & Maintain", ("bloom", "weave", "prune", "gather")),
+    ("Inspect & Diagnose", ("card", "status", "doctor")),
+    ("History, Secrets & Fleet", ("rings", "veil", "garden")),
+)
 
 CLI_SCHEMA: dict = {
     "args": [_o(("-H", "--host"), "Target host under hosts/", default=None), _o(("-G", "--garden"), "Host garden repository path")],
     "sub_dest": "command", "sub_req": True,
     "subs": {
-        "awaken": _c("✿ Plan, bloom, weave & record an immutable Ring", "chrono:cmd_awaken", [_DRY, _f("--bloom-only", "Skip package weave"), _f("--world", "Weave full @world"), _f(("-s", "--sync"), "Sync repos first"), _o("--note", "Annotate this Ring", default=None), _YES, _JSON]),
-        "rings": _c("✿ Inspect, diff & prune immutable Ring generations", "chrono:cmd_rings", [_JSON_S], defaults={"rings_action": "list", "json": False}, sub_dest="rings_action", subs={
-            "list": _c("List recorded Rings", args=[_JSON_S]),
-            "diff": _c("Diff two Rings", args=[_o("a", "First ring ID", nargs="?", type="int", default=None), _o("b", "Second ring ID", nargs="?", type="int", default=None), _JSON_S]),
-            "prune": _c("Prune old Rings & unreferenced blobs", args=[_o("--keep", "Rings to retain", type="int", default=10), _DRY, _JSON_S]),
-        }),
-        "rewind": _c("✦ Atomically rewind managed /etc to an earlier Ring", "chrono:cmd_rewind", [_o("target_id", "Target ring ID (default: previous)", nargs="?", type="int", default=None), _DRY, _YES, _JSON]),
-        "veil": _c("✦ Manage age-encrypted host secrets", "veil:cmd_veil", [_JSON_S], defaults={"veil_action": "status", "json": False}, sub_dest="veil_action", subs={
-            "init": _c("Initialize host Veil recipient & key", args=[_o("--ssh", "Existing SSH public key path", default=None), _o("--key", "Identity key path", default=None), _f("--force", "Overwrite existing recipient/key")]),
-            "seal": _c("Encrypt a secret into hosts/<host>/secrets/", args=[_o("name", "Secret name"), _o("src_file", "Plaintext file (default: stdin)", nargs="?", default=None), _o("--recipient", "Explicit age/SSH recipient", default=None)]),
-            "reveal": _c("Decrypt secrets to /run/secrets (0400)", args=[_o("name", "Single secret name", nargs="?", default=None), _o("--out-dir", "Output directory", default=None), _o("--key", "Identity key path", default=None), _DRY]),
-            "status": _c("Show Veil recipients & secret status", args=[_o("--out-dir", "Output directory", default=None), _o("--key", "Identity key path", default=None), _JSON_S]),
-        }),
-        "amber": _c("✦ Lock, verify & sync reproducible garden snapshots", "amber:cmd_amber", [_FILE_S, _JSON_S], defaults={"amber_action": "lock", "file": None, "json": False}, sub_dest="amber_action", subs={
-            "lock": _c("Freeze garden state to locezos.lock", args=[_FILE_S, _JSON_S]),
-            "check": _c("Verify garden against locezos.lock", args=[_STRICT, _FILE_S, _JSON_S]),
-            "sync": _c("Checkout locked git revisions", args=[_DRY, _f("--force", "Allow dirty tree checkout"), _FILE_S, _JSON_S]),
-        }),
-        "bouquet": _c("✿ Render or export a sanitized shareable host bouquet", "amber:cmd_bouquet", [_o("--export", "Export path (dir or .tar.gz)", default=None), _f("--no-lock", "Omit locezos.lock from export"), _f("--single-file", "Export a single distilled host.toml file alongside referenced assets", default=False), _JSON]),
-        "distill": _c("✿ Distill classic host files into single-file host.toml", "grimoire:cmd_distill", [_DRY, _f("--show-compiled", "Preview compiled Portage files"), _f("--prune-legacy", "Remove superseded legacy host files"), _o("--out", "Output path (default: hosts/<host>/host.toml)", default=None), _JSON]),
+        "seed": _c(
+            "✦ Seed a garden repo or scaffold a new host (`seed host`)",
+            "init_host:cmd_seed",
+            [_o("--name", "Garden repo name", default="_SUPPRESS_"), _f("--no-link", "Do not link as default garden", default="_SUPPRESS_"), _f("--force", "Overwrite existing scaffold files", default="_SUPPRESS_")],
+            description="Seed a personal garden repository ('locezos seed [dir]') or scaffold a new host ('locezos seed host [name]').",
+            defaults={"seed_action": "garden", "path": None, "name": None, "no_link": False, "force": False},
+            sub_dest="seed_action",
+            subs={
+                "garden": _c(
+                    "Seed a standalone personal garden repo (default)",
+                    "init_host:cmd_seed",
+                    args=[_o("path", "Garden directory (default: ~/locezos-blooms)", nargs="?", default=None), _o("--name", "Garden repo name", default="_SUPPRESS_"), _f("--no-link", "Do not link as default garden", default="_SUPPRESS_"), _f("--force", "Overwrite existing scaffold files", default="_SUPPRESS_")],
+                ),
+                "host": _c(
+                    "Scaffold or cast a new host (unified host.toml or --classic)",
+                    "wish:cmd_seed_host",
+                    args=[
+                        _o("wish_host", "Target host name", nargs="?", metavar="name", default=None),
+                        _o(("-H", "--host"), "Target host name", dest="init_host", default=None),
+                        _o("--preset", "Host preset", default=None),
+                        _o("--mixins", "Comma-separated mixins", default=None),
+                        _o("--from", "Clone mixins & config from an existing host", dest="from_host", default=None),
+                        _o("--arch", "Target architecture", choices=("auto", "amd64", "arm64"), default="auto"),
+                        _o(("--binhost", "--mirror"), "Binary host mirror", dest="binhost", choices=("official", "ustc", "tuna"), default="official"),
+                        _f("--no-binpkg", "Compile from source"),
+                        _WOV,
+                        _o("--ssh-port", "SSH daemon port", type="int", default=None),
+                        _o("--timezone", "IANA timezone", default=None),
+                        _o("--locale", "System locale", default=None),
+                        _o("--keymap", "Console keymap", default=None),
+                        _o("--username", "Primary user account", default=None),
+                        _o("--shell", "Primary user login shell", default=None),
+                        _o("--sudo", "Primary user sudo mode", choices=("wheel", "nopasswd", "none"), default=None),
+                        _o("--ssh-key", "SSH public key or github:<handle>", default=None),
+                        _f("--non-interactive", "Skip TUI wizard and scaffold directly"),
+                        _f("--force", "Overwrite existing host config"),
+                    ],
+                    mutex=[
+                        [_f("--v3", "Enable x86-64-v3"), _f("--no-v3", "Disable x86-64-v3")],
+                        [_f("--probe", "Probe local hardware"), _f("--portable", "Use offline portable defaults")],
+                        [_f("--unified", "Generate single-file hosts/<host>/host.toml (default)"), _f("--classic", "Generate classic multi-file profiles/hosts/<host>/ layout")],
+                    ],
+                ),
+            },
+        ),
         "wish": _c("✿ Poetic interactive setup wizard for new hosts", "wish:cmd_wish", [
             _o("wish_host", "Target host name", nargs="?", metavar="host", default=None),
             _o(("-H", "--host"), "Target host name", dest="host", default="_SUPPRESS_"),
@@ -71,49 +103,88 @@ CLI_SCHEMA: dict = {
             _f("--non-interactive", "Skip TUI and cast directly"),
             _f("--force", "Overwrite existing host config"),
         ]),
-        "bloom": _c("✦ Reconcile declared layers (default: all)", "layers:cmd_bloom", [_o("target", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel", "realm", "veil"), default="all"), _DRY, _f("--diff", "Show inline diffs during --dry-run", default=False)]),
-        "weave": _c("✦ Sync Portage & weave packages", "packages:cmd_weave", [_o("scope", nargs="?", choices=("profile", "world"), default="profile"), _f(("-s", "--sync"), "Sync repos first"), _YES, _DRY]),
-        "prune": _c("✦ Deselect redundant world entries & depclean", "packages:cmd_prune", [_DRY]),
-        "card": _c("✿ Display host card & active mixins", "layers:cmd_card", [_JSON]),
-        "status": _c("✧ Inspect drift across every layer & @world", "layers:cmd_status", [_JSON]),
-        "doctor": _c("✦ Run Gentoo & LocezOS health checks", "doctor:cmd_doctor", [_JSON, _STRICT]),
-        "context": _c("✧ Emit host & garden context snapshot", "ai:cmd_context", [_JSON, _f("--no-doctor"), _f("--no-probe")]),
-        "verify": _c("✦ Pre-approval gate: lint + bloom dry-run + git", "ai:cmd_verify", [_f("--weave"), _f("--no-strict"), _JSON]),
-        "probe": _c("✧ Inspect local hardware", "hardware:cmd_probe", [_JSON]),
-        "update": _c("✦ Git-pull repos & bloom configs", "fleet:cmd_update", [_f("--no-bloom"), _DRY]),
-        "garden": _c("✿ Parallel fleet orchestration & garden management", "fleet:cmd_garden", [
-            _o("--hosts", default="_SUPPRESS_"), _f("--json", default="_SUPPRESS_"), _f("--strict", default="_SUPPRESS_"), _f(("-n", "--dry-run"), default="_SUPPRESS_"),
-        ], defaults={"garden_action": "status", "hosts": None, "json": False, "strict": False, "dry_run": False, "no_link": False}, sub_dest="garden_action", subs={
-            "status": _c("Parallel fleet status", args=[_GH, _JSON]), "doctor": _c("Parallel fleet health checks", args=[_GH, _JSON, _STRICT]),
-            "bloom": _c("Bloom across fleet", args=[_GH, _DRY]), "update": _c("Update & bloom across fleet", args=[_GH, _DRY]),
-            "clone": _c("Clone a shared garden repo and link it", args=[_o("url"), _o("dest", nargs="?"), _f("--no-link")]),
-            "link": _c("Bind a garden directory as default", args=[_o("path", nargs="?")]),
-        }),
-        "diff": _c("Show unified diff against live system", "layers:cmd_diff", [_o("scope", nargs="?", choices=("all", "portage", "etc", "kernel"), default="all")]),
-        "gather": _c("✦ Gather autounmask & kernel .config", "packages:cmd_gather", [_o("scope", nargs="?", choices=("all", "portage", "kernel"), default="all"), _f("--running")]),
-        "seal": _c("✦ Seal /etc/portage & world to /root/", "packages:cmd_seal"),
-        "crossdev": _c("Provision or preview crossdev toolchains", "packages:cmd_crossdev", [_DRY]),
-        "seed": _c("✦ Seed a standalone personal garden repo", "init_host:cmd_seed", [_o("path", nargs="?"), _o("--name"), _f("--no-link"), _f("--force")]),
-        "init": _c("✦ Scaffold a new host profile & config", "init_host:cmd_init", [_o(("-H", "--host"), dest="init_host"), *_PROV, _o("--from", dest="from_host", default=None), _WOV, _o("--arch", choices=("auto", "amd64", "arm64"), default="auto"), _f("--unified", "Create a single-file hosts/<host>/host.toml manifest", default=False), _f("--force")], mutex=[[_f("--v3"), _f("--no-v3")], [_f("--probe"), _f("--portable")]]),
-        "deploy": _c("✦ Deploy to a remote host over SSH", "deploy:cmd_deploy", [_o("target"), _o(("-H", "--host"), dest="name_host"), _o("--name", dest="alias"), *_PROV, _o("--ssh-key"), _f("--reinstall"), _o("--repo-url"), _o("--garden-url"), _f("--skip-weave"), _f("--no-pull-back"), _YES, _DRY]),
         "mix": _c("✿ Compose mixins, packages, USE, services, network & overlays", "mix:cmd_mix", defaults={"mix_action": "show"}, sub_dest="mix_action", subs={
-            "show": _c("Show host composition"), "add": _c("Add mixin(s)/package(s)", args=[_o("targets", nargs="+"), _WOV, _APPLY, _YES]),
+            "show": _c("Show host composition (default)"),
+            "list": _c("List available mixins & presets", "mixins:cmd_mixins", args=[_o("--arch", "Filter by arch", choices=("amd64", "arm64")), _o("--tier", "Filter by tier", choices=("core", "desktop", "extra", "garden")), _f("--pure", "Pure ::gentoo mixins only")]),
+            "add": _c("Add mixin(s)/package(s)", args=[_o("targets", nargs="+"), _WOV, _APPLY, _YES]),
             "rm": _c("Remove/exclude mixin(s)/package(s)", args=[_o("targets", nargs="+"), _APPLY]),
             "pick": _c("Cherry-pick package(s) from a mixin", args=[_o("mixin"), _o("packages", nargs="+"), _WOV, _APPLY, _YES]),
             "use": _c("Set/remove per-package USE flags", args=[_o("atom"), _o("flags", nargs="*"), _f("--rm"), _APPLY, _YES]),
             "service": _c("Manage systemd service overrides", args=[_o("svc_action", choices=("enable", "disable", "rm")), _o("units", nargs="+"), _f("--user"), _APPLY]),
             "adopt": _c("Adopt ad-hoc @world packages", args=[_o("packages", nargs="*"), _f("--all"), _APPLY]),
-            "inspect": _c("Inspect a mixin", args=[_o("mixin")]), "ui": _c("Interactive Mix Studio TUI", args=[_o("section", nargs="?"), _WOV, _APPLY, _YES]),
+            "inspect": _c("Inspect a mixin", args=[_o("mixin")]),
+            "ui": _c("Interactive Mix Studio TUI", args=[_o("section", nargs="?"), _WOV, _APPLY, _YES]),
             "search": _c("Fast Portage package search", args=[_o("query"), _f("--pick"), _APPLY, _YES]),
             "overlay": _c("Manage custom overlays", sub_dest="overlay_action", sub_req=True, subs={
                 "add": _c("Declare an overlay", args=[_o("name"), _o("uri", nargs="?"), _o("--sync-type", default="git"), _f("--all-keywords"), _APPLY]),
                 "rm": _c("Remove a host overlay", args=[_o("name"), _APPLY]),
             }),
         }),
-        "mixins": _c("✿ List available mixins", "mixins:cmd_mixins", [_o("--arch", choices=("amd64", "arm64")), _o("--tier", choices=("core", "desktop", "extra", "garden")), _f("--pure")]),
-        "lint": _c("✦ Validate Portage profiles & manifests", "mixins:cmd_lint", [_STRICT]),
-        "completions": _c("✦ Generate Fish/Zsh/Bash completions", "completions:cmd_completions", [_o("shell", nargs="?", choices=("fish", "zsh", "bash"), default="fish"), _o("--name"), _f("--write")]),
-        "check": _c("Run emerge pretend @world & eix-test-obsolete", "packages:cmd_check"),
+        "bloom": _c("✦ Reconcile declared layers & record an immutable Ring", "packages:cmd_bloom", [
+            _o("target", "Layer to reconcile (default: all)", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel", "realm", "veil"), default="all"),
+            _DRY,
+            _f("--diff", "Show inline diffs during --dry-run", default=False),
+            _f("--no-ring", "Skip recording an immutable Ring", default=False),
+            _o("--note", "Annotate the recorded Ring", default=None),
+            _f("--weave", "Also weave @profile packages after blooming", default=False),
+            _YES,
+        ]),
+        "weave": _c("✦ Sync Portage & weave @profile, @world, or crossdev", "packages:cmd_weave", [
+            _o("scope", "Weave target (default: profile)", nargs="?", choices=("profile", "world", "crossdev"), default="profile"),
+            _f(("-s", "--sync"), "Sync repos first"),
+            _f("--bloom", "Run bloom before weaving"),
+            _YES,
+            _DRY,
+        ]),
+        "prune": _c("✦ Deselect redundant world entries & depclean", "packages:cmd_prune", [_DRY]),
+        "gather": _c("✦ Gather autounmask fragments & kernel .config", "packages:cmd_gather", [_o("scope", "Scope to gather (default: all)", nargs="?", choices=("all", "portage", "kernel"), default="all"), _f("--running", "Read /proc/config.gz")]),
+        "card": _c("✿ Display host card, badges, lock & active mixins", "layers:cmd_card", [_JSON]),
+        "status": _c("✧ Inspect drift, hardware (`probe`), or AI context (`context`)", "layers:cmd_status", [_JSON_S], defaults={"status_action": "drift", "json": False}, sub_dest="status_action", subs={
+            "drift": _c("Inspect layer & @world drift (default)", "layers:cmd_status", args=[_JSON_S]),
+            "probe": _c("Inspect local hardware & build budget", "hardware:cmd_probe", args=[_JSON_S]),
+            "context": _c("Emit host & garden context snapshot", "ai:cmd_context", args=[_JSON_S, _f("--no-doctor", "Skip doctor checks"), _f("--no-probe", "Skip hardware probe")]),
+        }),
+        "doctor": _c("✦ Run health checks, strict lint (`lint`), or pre-apply gate (`verify`)", "doctor:cmd_doctor", [_JSON_S, _STRICT_S], defaults={"doctor_action": "check", "json": False, "strict": False}, sub_dest="doctor_action", subs={
+            "check": _c("Run Gentoo & LocezOS health checks (default)", "doctor:cmd_doctor", args=[_JSON_S, _STRICT_S]),
+            "lint": _c("Validate Portage profiles, manifests & privacy", "mixins:cmd_lint", args=[_STRICT_S]),
+            "verify": _c("Pre-approval gate: lint + bloom dry-run + git", "ai:cmd_verify", args=[_f("--weave", "Run emerge -pv @profile"), _f("--no-strict", "Allow lint warnings"), _JSON_S]),
+        }),
+        "rings": _c("✿ Inspect, diff, rollback & prune immutable Ring generations", "chrono:cmd_rings", [_JSON_S], defaults={"rings_action": "list", "json": False}, sub_dest="rings_action", subs={
+            "list": _c("List recorded Rings (default)", args=[_JSON_S]),
+            "diff": _c("Diff two Rings", args=[_o("a", "First ring ID", nargs="?", type="int", default=None), _o("b", "Second ring ID", nargs="?", type="int", default=None), _JSON_S]),
+            "rollback": _c("Atomically roll back managed /etc to an earlier Ring", args=[_o("target_id", "Target ring ID (default: previous)", nargs="?", type="int", default=None), _DRY, _YES, _JSON_S]),
+            "prune": _c("Prune old Rings & unreferenced blobs", args=[_o("--keep", "Rings to retain", type="int", default=10), _DRY, _JSON_S]),
+        }),
+        "veil": _c("✦ Manage age-encrypted host secrets", "veil:cmd_veil", [_JSON_S], defaults={"veil_action": "status", "json": False}, sub_dest="veil_action", subs={
+            "init": _c("Initialize host Veil recipient & key", args=[_o("--ssh", "Existing SSH public key path", default=None), _o("--key", "Identity key path", default=None), _f("--force", "Overwrite existing recipient/key")]),
+            "seal": _c("Encrypt a secret into hosts/<host>/secrets/", args=[_o("name", "Secret name"), _o("src_file", "Plaintext file (default: stdin)", nargs="?", default=None), _o("--recipient", "Explicit age/SSH recipient", default=None)]),
+            "reveal": _c("Decrypt secrets to /run/secrets (0400)", args=[_o("name", "Single secret name", nargs="?", default=None), _o("--out-dir", "Output directory", default=None), _o("--key", "Identity key path", default=None), _DRY]),
+            "status": _c("Show Veil recipients & secret status", args=[_o("--out-dir", "Output directory", default=None), _o("--key", "Identity key path", default=None), _JSON_S]),
+        }),
+        "garden": _c(
+            "✿ Manage fleet, updates, deploy, lockfile, export & host migration",
+            "fleet:cmd_garden",
+            [_GH, _JSON_S, _STRICT_S, _DRY_S],
+            defaults={"garden_action": "status", "hosts": None, "json": False, "strict": False, "dry_run": False, "no_link": False, "no_bloom": False},
+            sub_dest="garden_action",
+            subs={
+                "status": _c("Parallel fleet status (default)", args=[_GH, _JSON_S]),
+                "doctor": _c("Parallel fleet health checks", args=[_GH, _JSON_S, _STRICT_S]),
+                "bloom": _c("Bloom across fleet", args=[_GH, _DRY_S]),
+                "update": _c("Git-pull repos & bloom (local or fleet)", args=[_GH, _f("--no-bloom", "Skip blooming after git pull"), _f("--local", "Update local machine only"), _DRY_S]),
+                "clone": _c("Clone a shared garden repo and link it", args=[_o("url", "Git repository URL"), _o("dest", "Destination directory", nargs="?", default=None), _f("--no-link", "Do not link as default garden")]),
+                "link": _c("Bind a garden directory as default", args=[_o("path", "Garden directory (default: cwd)", nargs="?", default=None)]),
+                "deploy": _c("Deploy to a remote host over SSH", "deploy:cmd_deploy", args=[_o("target", "SSH target or garden.toml host alias"), _o(("-H", "--host"), "Target host name", dest="name_host"), _o("--name", "Remote CLI alias", dest="alias"), *_PROV, _o("--ssh-key", "SSH public key or path"), _f("--reinstall", "Wipe & reinstall Gentoo"), _o("--repo-url", "Upstream locezos git URL"), _o("--garden-url", "Personal garden git URL"), _f("--skip-weave", "Skip remote weave"), _f("--no-pull-back", "Do not pull scaffolded host back"), _YES, _DRY_S]),
+                "lock": _c("Lock, verify & sync locezos.lock", "amber:cmd_amber", [_FILE_S, _JSON_S, _STRICT_S, _DRY_S, _f("--force", "Allow dirty tree checkout", default="_SUPPRESS_")], defaults={"amber_action": "lock", "file": None, "force": False}, sub_dest="amber_action", subs={
+                    "lock": _c("Freeze garden state to locezos.lock (default)", args=[_FILE_S, _JSON_S]),
+                    "check": _c("Verify garden against locezos.lock", args=[_STRICT_S, _FILE_S, _JSON_S]),
+                    "sync": _c("Checkout locked git revisions", args=[_DRY_S, _f("--force", "Allow dirty tree checkout", default="_SUPPRESS_"), _FILE_S, _JSON_S]),
+                }),
+                "export": _c("Export a sanitized shareable host recipe bundle", "amber:cmd_export", args=[_o("dest", "Export path (dir or .tar.gz)"), _f("--no-lock", "Omit locezos.lock from export"), _f("--single-file", "Export a single distilled host.toml alongside referenced assets", default=False), _JSON_S]),
+                "migrate": _c("Migrate classic multi-file host into single-file host.toml", "grimoire:cmd_distill", args=[_DRY_S, _f("--show-compiled", "Preview compiled Portage files"), _f("--prune-legacy", "Remove superseded legacy host files"), _o("--out", "Output path (default: hosts/<host>/host.toml)", default=None), _JSON_S]),
+            },
+        ),
+        "completions": _c("✦ Generate Fish/Zsh/Bash completions", "completions:cmd_completions", [_o("shell", nargs="?", choices=("fish", "zsh", "bash"), default="fish"), _o("--name"), _f("--write")], hidden=True),
     },
 }
 
@@ -332,7 +403,7 @@ def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str, path: list[str]) 
                 elif sec and s.startswith("summary") and "=" in s:
                     out[sec] = s.split("=", 1)[1].strip().strip('"')
         return [(p, d) for p, d in sorted(out.items()) if p.startswith(cur)]
-    if opt in ("-G", "--garden", "--ssh", "--key", "--out-dir", "--out", "--file", "--export") or (opt == "--ssh-key" and path != ["wish"]):
+    if opt in ("-G", "--garden", "--ssh", "--key", "--out-dir", "--out", "--file") or (opt == "--ssh-key" and path not in (["wish"], ["seed", "host"])):
         return [(FILE_DIRECTIVE, "")]
     return [(str(c), "") for c in kw["choices"] if str(c).startswith(cur)] if (kw := _vopts(node).get(opt)) and kw.get("choices") else []
 def _cats_short(cur: str) -> list[tuple[str, str]]:
@@ -354,12 +425,17 @@ def compute_completions(prev_tokens: list[str], cur: str, *, framework_root=None
     if cur.startswith("-"):
         fl = [(o, str(kw.get("help", ""))) for ns, kw in _nargs(node) if ns[0].startswith("-") and not any(s in used for s in ns) for o in ns if o.startswith(cur)]
         return [*_use_cands(pos, cur), *fl] if path == ["mix", "use"] and pos and not cur.startswith("--") else fl
-    if subs := node.get("subs"):
+    if (subs := node.get("subs")) and not pos:
         pdir = os.path.join(g, "plugins")
-        return [(k, v.get("help", "")) for k, v in subs.items() if k.startswith(cur)] + ([(p, "✦ Garden plugin") for p in _scan(pdir, dirs=False, skip_dot=True) if os.access(os.path.join(pdir, p), os.X_OK) and p.startswith(cur)] if not path else [])
-    if (path in (["seed"], ["garden", "link"]) and not pos) or (path in (["garden", "clone"], ["veil", "seal"]) and len(pos) == 1):
+        res = [(k, v.get("help", "")) for k, v in subs.items() if not v.get("hidden") and k.startswith(cur)]
+        if path == ["seed"]:
+            res.append((FILE_DIRECTIVE, ""))
+        if not path:
+            res.extend((p, "✦ Garden plugin") for p in _scan(pdir, dirs=False, skip_dot=True) if os.access(os.path.join(pdir, p), os.X_OK) and p.startswith(cur))
+        return res
+    if (path in (["seed", "garden"], ["garden", "link"], ["garden", "export"]) and not pos) or (path in (["garden", "clone"], ["veil", "seal"]) and len(pos) == 1):
         return [(FILE_DIRECTIVE, "")]
-    if (path == ["rewind"] and not pos) or (path == ["rings", "diff"] and len(pos) < 2):
+    if (path == ["rings", "rollback"] and not pos) or (path == ["rings", "diff"] and len(pos) < 2):
         return [(r, "Ring") for r in _rings() if r not in set(pos) and r.startswith(cur)]
     if path in (["veil", "reveal"], ["veil", "seal"]) and not pos:
         return [(s, "Veil secret") for s in _secrets(g, host) if s.startswith(cur)]

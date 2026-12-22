@@ -20,7 +20,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import config, grimoire, layers, portage, system
+from locezos import cli, config, grimoire, layers, portage, system
 from locezos.context import Context
 
 from helpers import make_host_ctx, make_temp_repo
@@ -650,12 +650,13 @@ class TestDistillLegacyHostAndPrune(unittest.TestCase):
             self.assertEqual(distilled["etc"]["long-bytes.conf"], {"source": "etc/long-bytes.conf"})
             self.assertEqual(distilled["etc"]["logo.bin"], {"source": "etc/logo.bin"})
 
-            # cmd_distill --dry-run --json --show-compiled does NOT modify files
+            # `garden migrate --dry-run --json --show-compiled` does NOT modify files
+            parser = cli.build_parser()
             jbuf = io.StringIO()
             with contextlib.redirect_stdout(jbuf):
                 grimoire.cmd_distill(
                     ctx,
-                    argparse.Namespace(host="legacybox", dry_run=True, show_compiled=True, prune_legacy=False, json=True, out=None),
+                    cli.parse_cli_args(parser, ["--host", "legacybox", "garden", "migrate", "--dry-run", "--show-compiled", "--json"]),
                 )
             jrep = json.loads(jbuf.getvalue())
             self.assertTrue(jrep["dry_run"])

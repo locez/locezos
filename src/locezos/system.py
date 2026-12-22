@@ -183,7 +183,7 @@ def resolve_host(ctx: Context, host: str) -> HostSpec:
     hosts_base, host_dir, prof_dir = ctx.garden_root / "hosts", ctx.garden_root / "hosts" / host, ctx.garden_root / "profiles" / "hosts" / host
     if not host_dir.is_dir() or not host_dir.resolve().is_relative_to(hosts_base.resolve()):
         avail = config.list_hosts(ctx.garden_root)
-        ui.die(f"unknown host '{host}' ({f'available: {", ".join(avail)}' if avail else f'no hosts in {ctx.garden_root} — pass --garden <repo> or run {ctx.prog!r} init'})")
+        ui.die(f"unknown host '{host}' ({f'available: {", ".join(avail)}' if avail else f'no hosts in {ctx.garden_root} — pass --garden <repo> or run {ctx.prog!r} seed host'})")
     if not prof_dir.is_dir() and not grimoire.is_unified_host(host_dir):
         ui.die(f"missing profile directory: {prof_dir}")
     return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir, host_dir=host_dir))

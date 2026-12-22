@@ -5,7 +5,7 @@ SKILLSDIR ?=
 SUDO      := $(shell [ $$(id -u) -eq 0 ] || echo sudo)
 CLI       := ./bin/locezos --host $(HOST)
 
-.PHONY: help install install-skills _install-skills-auto completions test bench lint mixins card status bloom bloom-dry bloom-diff weave weave-world prune diff gather seal crossdev crossdev-dry check verify context wish distill awaken awaken-dry rings rewind veil amber bouquet
+.PHONY: help install install-skills _install-skills-auto completions test bench lint verify context mixins card status doctor bloom bloom-dry bloom-diff diff weave weave-world crossdev crossdev-dry prune gather wish veil rings rollback lock migrate
 
 help:
 	@$(CLI) --help
@@ -20,10 +20,16 @@ bench:
 	@PYTHONPATH=src python3 tests/bench_perf.py
 
 lint:
-	@$(CLI) lint --strict
+	@$(CLI) doctor lint --strict
+
+verify:
+	@$(CLI) doctor verify
+
+context:
+	@$(CLI) status context --json
 
 mixins:
-	@$(CLI) mixins
+	@$(CLI) mix list
 
 install:
 	@$(SUDO) ln -sfn "$(CURDIR)/bin/locezos" "$(BINDIR)/$(NAME)"
@@ -76,17 +82,14 @@ _install-skills-auto:
 install-skills:
 	@$(MAKE) --no-print-directory _install-skills-auto SKILLSDIR="$(or $(SKILLSDIR),$(HOME)/.agents/skills)"
 
-verify:
-	@$(CLI) verify
-
-context:
-	@$(CLI) context --json
-
 card:
 	@$(CLI) card
 
 status:
 	@$(CLI) status
+
+doctor:
+	@$(CLI) doctor
 
 bloom:
 	@$(CLI) bloom
@@ -97,56 +100,41 @@ bloom-dry:
 bloom-diff:
 	@$(CLI) bloom --dry-run --diff
 
+diff:
+	@$(CLI) bloom --dry-run --diff
+
 weave:
 	@$(CLI) weave
 
 weave-world:
 	@$(CLI) weave world
 
+crossdev:
+	@$(CLI) weave crossdev
+
+crossdev-dry:
+	@$(CLI) weave crossdev --dry-run
+
 prune:
 	@$(CLI) prune
-
-diff:
-	@$(CLI) diff
 
 gather:
 	@$(CLI) gather
 
-seal:
-	@$(CLI) seal
-
-crossdev:
-	@$(CLI) crossdev
-
-crossdev-dry:
-	@$(CLI) crossdev --dry-run
-
-check:
-	@$(CLI) check
-
 wish:
 	@$(CLI) wish
-
-distill:
-	@$(CLI) distill
-
-awaken:
-	@$(CLI) awaken
-
-awaken-dry:
-	@$(CLI) awaken --dry-run
-
-rings:
-	@$(CLI) rings
-
-rewind:
-	@$(CLI) rewind
 
 veil:
 	@$(CLI) veil
 
-amber:
-	@$(CLI) amber
+rings:
+	@$(CLI) rings
 
-bouquet:
-	@$(CLI) bouquet
+rollback:
+	@$(CLI) rings rollback
+
+lock:
+	@$(CLI) garden lock
+
+migrate:
+	@$(CLI) garden migrate

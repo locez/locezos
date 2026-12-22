@@ -91,7 +91,7 @@ def _reinstall_and_wait(target: str, port: int, args: argparse.Namespace, *, hos
 def _run_remote_weave(ctx: Context, target: str, port: int, args: argparse.Namespace, *, alias: str, host_name: str, accept_new: bool) -> bool:
     def _warn_detached(prefix: str) -> None:
         ui.warn(f"{prefix} — remote weave continues safely inside tmux session 'locezos-deploy' on {target}")
-        ui.info(f"Reattach: ssh -t -p {port} -- {shlex.quote(target)} tmux attach -t locezos-deploy  |  or re-run '{ctx.prog} deploy {target}'")
+        ui.info(f"Reattach: ssh -t -p {port} -- {shlex.quote(target)} tmux attach -t locezos-deploy  |  or re-run '{ctx.prog} garden deploy {target}'")
     ui.info("Running remote weave inside resumable tmux session 'locezos-deploy' (safe across SSH drops)")
     start_cp = ssh_run_script(target, port, "weave_tmux.sh", ["start", alias, host_name, "--yes" if args.yes else ""], accept_new=accept_new, check=False)
     if start_cp.returncode == 127:
@@ -146,9 +146,9 @@ def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
         ui.heading("Deployment plan")
         ui.warn(f"[REINSTALL] Wipe & install Gentoo (systemd) via bin456789/reinstall ({config.REINSTALL_URLS[args.binhost]})") if need_reinstall else ui.ok("Remote is already Gentoo — skipping reinstall (in-place deployment)")
         ui.info(f"Repo URL: {repo_url} -> ~/locezos (CLI alias: {alias})" + (f" · Garden: {garden_url} -> ~/{remote_rel_dir}" if garden_url else ""))
-        ui.ok(f"Using existing local host config: {ctx.rel_display(ctx.garden_root / 'hosts' / host_name)}") if local_exists else ui.info(f"Will scaffold host on target: {alias} init --host {host_name} --probe --preset {args.preset} --binhost {args.binhost}")
+        ui.ok(f"Using existing local host config: {ctx.rel_display(ctx.garden_root / 'hosts' / host_name)}") if local_exists else ui.info(f"Will scaffold host on target: {alias} seed host {host_name} --probe --preset {args.preset} --binhost {args.binhost}")
         ui.info(f"Will run: {alias} --host {host_name} bloom portage && bloom etc{'' if args.skip_weave else ' && weave --sync (in tmux)'} && bloom services && card")
-        print("\n" + ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} deploy {args.target}' to deploy! ✧"))
+        print("\n" + ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} garden deploy {args.target}' to deploy! ✧"))
         return
     accept_new = need_reinstall
     if need_reinstall:
@@ -161,7 +161,7 @@ def cmd_deploy(ctx: Context, args: argparse.Namespace) -> None:
         _rsync_host_paths(ctx, target, port, host_name, remote_rel_dir, push=True, accept_new=accept_new)
     else:
         ui.heading(f"Scaffolding host '{host_name}' on remote")
-        ssh_run_cmd(target, port, [alias, "init", "--host", host_name, "--probe", "--preset", args.preset, "--binhost", args.binhost, "--ssh-port", str(port), "--force", *(["--mixins", args.mixins] if args.mixins else []), *(["--no-binpkg"] if args.no_binpkg else [])], accept_new=accept_new)
+        ssh_run_cmd(target, port, [alias, "seed", "host", host_name, "--probe", "--preset", args.preset, "--binhost", args.binhost, "--ssh-port", str(port), "--force", *(["--mixins", args.mixins] if args.mixins else []), *(["--no-binpkg"] if args.no_binpkg else [])], accept_new=accept_new)
     ui.heading(f"Blooming & weaving {host_name} on {target}")
     for layer in ("portage", "etc"):
         ssh_run_cmd(target, port, [alias, "--host", host_name, "bloom", layer], accept_new=accept_new)

@@ -19,7 +19,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import cli, config, hardware, init_host, mixins, system
+from locezos import cli, config, hardware, init_host, mixins, system, wish
 from locezos.context import Context
 
 from helpers import DEFAULT_AMD64_VM_HW, make_temp_repo
@@ -296,19 +296,19 @@ class TestPropHardwareAndInit(unittest.TestCase):
 
             # Cross-host without --probe or --portable MUST exit 1 (B74)
             with p_sock, p_uname, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
-                init_host.cmd_init(ctx, parser.parse_args(["init", "--host", host, "--preset", preset, "--arch", arch]))
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "--classic", "--host", host, "--preset", preset, "--arch", arch]))
             self.assertEqual(cm.exception.code, 1)
 
-            # Portable init succeeds cleanly without leaking local hardware
+            # Portable classic `seed host --classic` succeeds cleanly without leaking local hardware
             argv = [
-                "init", "--host", host, "--portable",
+                "seed", "host", "--classic", "--host", host, "--portable",
                 "--preset", preset, "--arch", arch,
                 "--binhost", binhost, "--ssh-port", str(ssh_port),
             ]
             if no_binpkg:
                 argv.append("--no-binpkg")
             with p_sock, p_uname, contextlib.redirect_stdout(io.StringIO()):
-                init_host.cmd_init(ctx, parser.parse_args(argv))
+                wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, argv))
 
             hdir = repo / "hosts" / host
             pdir = repo / "profiles" / "hosts" / host
@@ -330,9 +330,9 @@ class TestPropHardwareAndInit(unittest.TestCase):
 
             # Re-running with --force --no-binpkg removes stale binrepos.conf & never duplicates profiles.desc (B17, B18)
             with p_sock, p_uname, contextlib.redirect_stdout(io.StringIO()):
-                init_host.cmd_init(
+                wish.cmd_seed_host(
                     ctx,
-                    parser.parse_args(["init", "--host", host, "--portable", "--preset", "minimal", "--arch", arch, "--no-binpkg", "--force"]),
+                    cli.parse_cli_args(parser, ["seed", "host", "--classic", "--host", host, "--portable", "--preset", "minimal", "--arch", arch, "--no-binpkg", "--force"]),
                 )
             self.assertFalse((hdir / "binrepos.conf").exists())
             self.assertFalse((hdir / "package.accept_keywords" / "00-overlays").exists())
@@ -348,9 +348,9 @@ class TestPropHardwareAndInit(unittest.TestCase):
             # arm64 + --v3 must fail (B17); arm64 + gaming must fail (B29)
             if arch == "arm64":
                 with p_sock, p_uname, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    init_host.cmd_init(ctx, parser.parse_args(["init", "--host", host, "--portable", "--arch", "arm64", "--v3", "--force"]))
+                    wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "--classic", "--host", host, "--portable", "--arch", "arm64", "--v3", "--force"]))
                 with p_sock, p_uname, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    init_host.cmd_init(ctx, parser.parse_args(["init", "--host", host, "--portable", "--arch", "arm64", "--mixins", "base,gaming", "--force"]))
+                    wish.cmd_seed_host(ctx, cli.parse_cli_args(parser, ["seed", "host", "--classic", "--host", host, "--portable", "--arch", "arm64", "--mixins", "base,gaming", "--force"]))
 
     @property_test(
         examples=_examples(15),
@@ -369,13 +369,13 @@ class TestPropHardwareAndInit(unittest.TestCase):
             with mock.patch.object(config, "GARDEN_CONFIG_PATHS", (cfg_file,)):
                 # Cannot seed inside framework_root or with invalid/reserved repo name
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    init_host.cmd_seed(ctx, parser.parse_args(["seed", str(fw)]))
+                    init_host.cmd_seed(ctx, cli.parse_cli_args(parser, ["seed", str(fw)]))
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    init_host.cmd_seed(ctx, parser.parse_args(["seed", str(base / "bad"), "--name", bad_repo]))
+                    init_host.cmd_seed(ctx, cli.parse_cli_args(parser, ["seed", str(base / "bad"), "--name", bad_repo]))
 
                 dest = base / repo_name
                 with contextlib.redirect_stdout(io.StringIO()):
-                    init_host.cmd_seed(ctx, parser.parse_args(["seed", str(dest), "--no-link"]))
+                    init_host.cmd_seed(ctx, cli.parse_cli_args(parser, ["seed", str(dest), "--no-link"]))
                 self.assertEqual((dest / "profiles" / "repo_name").read_text(encoding="utf-8").strip(), repo_name)
                 self.assertEqual(mixins.lint_repo(Context(fw, dest), dest, is_upstream=False), [])
 

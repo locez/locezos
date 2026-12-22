@@ -5,7 +5,7 @@ Encodes all 70 formal invariants specified in `docs/INVARIANTS.md`:
   - 33 regression & counterexample invariants (`TestCounterexampleInvariants`, covering
     `CE-01`..`CE-23` and Wave-2 regressions `NEW-CE-01`..`NEW-CE-06`)
   - 15 Phase-4 ("Garden Awakening") modern OS invariants (`TestModernOSInvariants`,
-    `INV-M1`..`INV-M15`, covering resolved `CE-M1`..`CE-M6` & 29-module/31-cmd closure)
+    `INV-M1`..`INV-M15`, covering resolved `CE-M1`..`CE-M6` & 29-module/13-cmd poetic CLI closure)
   - 6 Phase-5 ("Grimoire" unified single-file `host.toml`) invariants
     (`TestGrimoireInvariants`, `INV-G1`..`INV-G6`).
 
@@ -71,6 +71,27 @@ def _snapshot_tree(root: Path) -> dict[str, bytes]:
         for p in sorted(root.rglob("*"))
         if p.is_file() and not p.is_symlink()
     }
+
+
+_VISIBLE_CLI_CMDS: tuple[str, ...] = (
+    "seed", "wish", "mix", "bloom", "weave", "prune", "gather",
+    "card", "status", "doctor", "rings", "veil", "garden",
+)
+_RETIRED_CLI_CMDS: tuple[str, ...] = (
+    "awaken", "bouquet", "amber", "distill", "rewind", "init", "lint",
+    "verify", "diff", "deploy", "update", "mixins", "probe", "context",
+    "check", "seal", "crossdev",
+)
+
+
+def _iter_parser_handlers(parser: argparse.ArgumentParser, path: tuple[str, ...] = (), inherited: str | None = None):
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, sp in action.choices.items():
+                handler = sp.get_default("handler") or inherited
+                cur = (*path, name)
+                yield cur, handler
+                yield from _iter_parser_handlers(sp, cur, handler)
 
 
 def _quiet(fn, *args, **kwargs):
@@ -305,15 +326,20 @@ class TestProvedInvariants(unittest.TestCase):
             ctx1 = make_host_ctx(Path(tmp) / "a", "existing", split=True)
             ctx2 = make_host_ctx(Path(tmp) / "b", "existing", split=True)
             p = cli.build_parser()
-            ns = cli.parse_cli_args(p, ["init", "--host", "newhost", "--portable", "--preset", "minimal"])
+            ns_uni = cli.parse_cli_args(p, ["seed", "host", "newhost", "--portable", "--preset", "minimal"])
+            ns_cls = cli.parse_cli_args(p, ["seed", "host", "classicbox", "--portable", "--preset", "minimal", "--classic"])
             with mock.patch.object(hardware, "probe_hardware", side_effect=AssertionError("must not probe")):
-                _quiet(init_host.cmd_init, ctx1, ns)
-                _quiet(init_host.cmd_init, ctx2, ns)
-            self.assertEqual(
-                (ctx1.garden_root / "hosts/newhost/make.conf").read_text(encoding="utf-8"),
-                (ctx2.garden_root / "hosts/newhost/make.conf").read_text(encoding="utf-8"),
-            )
-            self.assertIn('MAKEOPTS="-j2 -l2"', (ctx1.garden_root / "hosts/newhost/make.conf").read_text(encoding="utf-8"))
+                _quiet(cli.resolve_handler(ns_uni.handler), ctx1, ns_uni)
+                _quiet(cli.resolve_handler(ns_uni.handler), ctx2, ns_uni)
+                _quiet(cli.resolve_handler(ns_cls.handler), ctx1, ns_cls)
+                _quiet(cli.resolve_handler(ns_cls.handler), ctx2, ns_cls)
+            uni1 = (ctx1.garden_root / "hosts/newhost/host.toml").read_text(encoding="utf-8")
+            self.assertEqual(uni1, (ctx2.garden_root / "hosts/newhost/host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(tomllib.loads(uni1)["hardware"]["make_jobs"], 2)
+            self.assertEqual(tomllib.loads(uni1)["hardware"]["emerge_jobs"], 2)
+            cls1 = (ctx1.garden_root / "hosts/classicbox/make.conf").read_text(encoding="utf-8")
+            self.assertEqual(cls1, (ctx2.garden_root / "hosts/classicbox/make.conf").read_text(encoding="utf-8"))
+            self.assertIn('MAKEOPTS="-j2 -l2"', cls1)
 
     def _scan_pkg_ast(self) -> tuple[dict[str, set[str]], list[str], list[str], list[str]]:
         pkg = config.PACKAGE_ROOT
@@ -371,9 +397,7 @@ class TestProvedInvariants(unittest.TestCase):
             graph[mod] = deps
 
         p = cli.build_parser()
-        sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
-        for sp in sub.choices.values():
-            h = sp.get_default("handler")
+        for _, h in _iter_parser_handlers(p):
             if h and ":" in h:
                 m = h.split(":", 1)[0]
                 if m != "cli" and m in graph:
@@ -408,9 +432,27 @@ class TestProvedInvariants(unittest.TestCase):
     def test_inv_c3_all_cli_handlers_and_fish_completion_sync(self) -> None:
         p = cli.build_parser()
         sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
-        for name, sp in sub.choices.items():
-            h = sp.get_default("handler")
-            self.assertTrue(callable(cli.resolve_handler(h)), f"{name} -> {h} not callable")
+        visible = tuple(k for k, v in completions.CLI_SCHEMA["subs"].items() if not v.get("hidden"))
+        hidden = {k for k, v in completions.CLI_SCHEMA["subs"].items() if v.get("hidden")}
+        self.assertEqual(visible, _VISIBLE_CLI_CMDS)
+        self.assertEqual(hidden, {"completions"})
+        self.assertEqual(set(sub.choices), set(_VISIBLE_CLI_CMDS) | {"completions"})
+        help_txt = p.format_help()
+        self.assertNotIn("completions", help_txt)
+        for cmd in _VISIBLE_CLI_CMDS:
+            self.assertIn(cmd, help_txt)
+        top_cands = [v for v, _ in completions.compute_completions([], "")]
+        self.assertEqual(top_cands, list(_VISIBLE_CLI_CMDS))
+        for path, h in _iter_parser_handlers(p):
+            self.assertIsNotNone(h, f"{' '.join(path)} missing handler")
+            self.assertTrue(callable(cli.resolve_handler(h)), f"{' '.join(path)} -> {h} not callable")
+        for retired in _RETIRED_CLI_CMDS:
+            self.assertNotIn(retired, sub.choices, f"retired top-level command still registered: {retired}")
+            self.assertNotIn(retired, top_cands, f"retired top-level command in completions: {retired}")
+            with mock.patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main([retired])
+            self.assertEqual(cm.exception.code, 2, f"retired top-level command {retired!r} must exit 2")
         checked_in = (config.REPO_ROOT / "hosts/common/etc/fish/completions/locezos.fish").read_text(encoding="utf-8")
         self.assertEqual(checked_in, completions.render_completions("fish", "locezos"))
 
@@ -853,20 +895,21 @@ class TestCounterexampleInvariants(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = make_host_ctx(Path(tmp), "web-01", arch="amd64", split=True)
             p = cli.build_parser()
-            # 1. Invalid --ssh-port must be rejected
-            ns_bad = cli.parse_cli_args(p, ["init", "--host", "badssh", "--portable", "--preset", "minimal", "--ssh-port", "99999"])
-            with self.assertRaises(SystemExit):
-                _quiet(init_host.cmd_init, ctx, ns_bad)
+            # 1. Invalid --ssh-port must be rejected (both default unified and --classic)
+            for extra in ((), ("--classic",)):
+                ns_bad = cli.parse_cli_args(p, ["seed", "host", "badssh", "--portable", "--preset", "minimal", "--ssh-port", "99999", *extra])
+                with self.assertRaises(SystemExit):
+                    _quiet(cli.resolve_handler(ns_bad.handler), ctx, ns_bad)
 
             # 2. Prefix collision: hosts/web must still be added when hosts/web-01 exists
-            ns_web = cli.parse_cli_args(p, ["init", "--host", "web", "--portable", "--preset", "minimal"])
-            _quiet(init_host.cmd_init, ctx, ns_web)
+            ns_web = cli.parse_cli_args(p, ["seed", "host", "web", "--portable", "--preset", "minimal", "--classic"])
+            _quiet(cli.resolve_handler(ns_web.handler), ctx, ns_web)
             desc_entries = [l.split()[1] for l in (ctx.garden_root / "profiles/profiles.desc").read_text(encoding="utf-8").splitlines() if len(l.split()) >= 2 and not l.startswith("#")]
             self.assertIn("hosts/web", desc_entries)
 
             # 3. --force --arch arm64 must update profiles.desc arch
-            ns_arm = cli.parse_cli_args(p, ["init", "--host", "web-01", "--portable", "--arch", "arm64", "--preset", "minimal", "--force"])
-            _quiet(init_host.cmd_init, ctx, ns_arm)
+            ns_arm = cli.parse_cli_args(p, ["seed", "host", "web-01", "--portable", "--arch", "arm64", "--preset", "minimal", "--classic", "--force"])
+            _quiet(cli.resolve_handler(ns_arm.handler), ctx, ns_arm)
             self.assertEqual(mix_ops.detect_host_arch(ctx, system.resolve_host(ctx, "web-01")), "arm64")
 
     def test_inv_h5_ce18_doctor_strict_text_matches_json_exit_code(self) -> None:
@@ -1073,14 +1116,17 @@ class TestCounterexampleInvariants(unittest.TestCase):
             )
             (ctx.garden_root / "hosts/srcbox/host.toml").write_text('[network]\nforward_policy = "drop"\n', encoding="utf-8")
             p = cli.build_parser()
-            ns = cli.parse_cli_args(p, ["init", "--host", "dstbox", "--from", "srcbox", "--ssh-port", "2222", "--portable"])
-            _quiet(init_host.cmd_init, ctx, ns)
-            dst_vars = system.build_etc_template_vars(ctx, system.resolve_host(ctx, "dstbox"))
-            self.assertEqual(dst_vars["fwd_policy"], "drop")
-            self.assertEqual(dst_vars["ssh_port"], "2222")
+            for target, extra in (("dstbox", ()), ("dstcls", ("--classic",))):
+                ns = cli.parse_cli_args(p, ["seed", "host", target, "--from", "srcbox", "--ssh-port", "2222", "--portable", *extra])
+                _quiet(cli.resolve_handler(ns.handler), ctx, ns)
+                dst_vars = system.build_etc_template_vars(ctx, system.resolve_host(ctx, target))
+                self.assertEqual(dst_vars["fwd_policy"], "drop")
+                self.assertEqual(dst_vars["ssh_port"], "2222")
 
-            ns_self = cli.parse_cli_args(p, ["init", "--host", "srcbox", "--from", "srcbox", "--portable", "--force"])
-            _quiet(init_host.cmd_init, ctx, ns_self)
+            ns_self_cls = cli.parse_cli_args(p, ["seed", "host", "srcbox", "--from", "srcbox", "--portable", "--classic", "--force"])
+            _quiet(cli.resolve_handler(ns_self_cls.handler), ctx, ns_self_cls)
+            ns_self_uni = cli.parse_cli_args(p, ["seed", "host", "dstbox", "--from", "dstbox", "--portable", "--force"])
+            _quiet(cli.resolve_handler(ns_self_uni.handler), ctx, ns_self_uni)
 
     def test_inv_b7_new_ce05_reconcile_etc_manifest_bootstrap_includes_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1208,13 +1254,31 @@ class TestModernOSInvariants(unittest.TestCase):
             self.assertEqual(r1_path.read_bytes(), r1_bytes)
             self.assertEqual((rings_dir / "ring-0002.json").read_bytes(), r2_bytes)
 
-            # awaken --dry-run must perform zero mutations
+            # bloom --dry-run and bloom --no-ring must perform zero Ring writes; real bloom auto-records Ring #4
+            p = cli.build_parser()
+            fake_layers = tuple(
+                layers.Layer(l.name, (lambda c, s, *, dry_run, explicit=False, _n=l.name: _n == "etc"))
+                for l in layers.LAYERS
+            )
+            fake_lmap = {l.name: l for l in fake_layers}
             snap_rings = _snapshot_tree(rings_dir)
             snap_etc = _snapshot_tree(etc_root)
-            ns = argparse.Namespace(host="box", dry_run=True, bloom_only=True, world=False, sync=False, yes=False, json=False, note=None, rings_dir=str(rings_dir), etc_root=str(etc_root))
-            _quiet(chrono.cmd_awaken, ctx, ns)
-            self.assertEqual(_snapshot_tree(rings_dir), snap_rings)
-            self.assertEqual(_snapshot_tree(etc_root), snap_etc)
+            with mock.patch.object(layers, "LAYERS", fake_layers), mock.patch.object(layers, "LAYER_MAP", fake_lmap):
+                for argv in (
+                    ["--host", "box", "bloom", "--dry-run"],
+                    ["--host", "box", "bloom", "--no-ring"],
+                ):
+                    ns = cli.parse_cli_args(p, argv)
+                    ns.rings_dir, ns.etc_root = rings_dir, etc_root
+                    _quiet(cli.resolve_handler(ns.handler), ctx, ns)
+                    self.assertEqual(_snapshot_tree(rings_dir), snap_rings)
+                    self.assertEqual(_snapshot_tree(etc_root), snap_etc)
+                ns_auto = cli.parse_cli_args(p, ["--host", "box", "bloom", "--note", "auto"])
+                ns_auto.rings_dir, ns_auto.etc_root = rings_dir, etc_root
+                _quiet(cli.resolve_handler(ns_auto.handler), ctx, ns_auto)
+            self.assertEqual(chrono.current_ring_id(rings_dir), 4)
+            self.assertEqual(r1_path.read_bytes(), r1_bytes)
+            self.assertEqual((rings_dir / "ring-0002.json").read_bytes(), r2_bytes)
 
     def test_inv_m2_chrono_rewind_containment_sha256_and_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1299,10 +1363,18 @@ class TestModernOSInvariants(unittest.TestCase):
             self.assertIn("c.conf", res["kept_modified"])
             self.assertEqual(chrono.current_ring_id(rings_dir), 1)
 
-            # Idempotent second rewind
+            # Idempotent second rewind (both API and `rings rollback` CLI)
             res2 = chrono.rewind_to_ring(ctx, 1, rings_dir=rings_dir, etc_root=etc_root, sudo=False)
             self.assertEqual(res2["restored"], [])
             self.assertEqual(res2["removed"], [])
+            ns_rb = cli.parse_cli_args(cli.build_parser(), ["rings", "rollback", "1", "--dry-run", "--json"])
+            ns_rb.rings_dir, ns_rb.etc_root = rings_dir, etc_root
+            buf_rb = io.StringIO()
+            with redirect_stdout(buf_rb):
+                cli.resolve_handler(ns_rb.handler)(ctx, ns_rb)
+            rb_data = json.loads(buf_rb.getvalue())
+            self.assertEqual(rb_data["to_ring"], 1)
+            self.assertTrue(rb_data["dry_run"])
 
     def test_inv_m3_chrono_prune_safety_and_corrupt_ring_diff_totality(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1777,8 +1849,18 @@ class TestModernOSInvariants(unittest.TestCase):
         )
         self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
         self.assertIn("[dry-run]", cp_ok.stdout)
+        self.assertIn("seed host starlight", cp_ok.stdout)
+        self.assertIn("weave --bloom", cp_ok.stdout)
+        cp_nw = subprocess.run(
+            ["sh", str(bs), "--dry-run", "--no-weave", "--host", "starlight", "--preset", "minimal"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cp_nw.returncode, 0, cp_nw.stderr)
+        self.assertIn("--no-weave", cp_nw.stdout)
+        self.assertNotIn("weave --bloom", cp_nw.stdout)
 
-    def test_inv_m15_closure_29_modules_31_cmds_24_mixins_6_presets(self) -> None:
+    def test_inv_m15_closure_29_modules_13_cmds_24_mixins_6_presets(self) -> None:
         # 1. Exactly 29 Python modules (incl. grimoire) with acyclic DAG and zero encapsulation violations
         py_mods = sorted(p.stem for p in config.PACKAGE_ROOT.glob("*.py"))
         self.assertEqual(len(py_mods), 29, f"Expected 29 modules, got {len(py_mods)}: {py_mods}")
@@ -1788,22 +1870,42 @@ class TestModernOSInvariants(unittest.TestCase):
         self.assertEqual(len(graph), 29)
         self.assertEqual((func_local, priv_from, priv_attr), ([], [], []))
 
-        # 2. Exactly 31 CLI subcommands resolving to callable handlers & dynamic completions
+        # 2. Exactly 13 visible poetic top-level commands + hidden `completions`, all subcommands callable, 17 retired rejected
         p = cli.build_parser()
         sub = next(a for a in p._actions if isinstance(a, argparse._SubParsersAction))
-        self.assertEqual(len(sub.choices), 31)
-        for new_cmd in ("awaken", "rings", "rewind", "veil", "amber", "bouquet", "wish", "distill"):
-            self.assertIn(new_cmd, sub.choices)
-            self.assertTrue(callable(cli.resolve_handler(sub.choices[new_cmd].get_default("handler"))))
+        visible = tuple(k for k, v in completions.CLI_SCHEMA["subs"].items() if not v.get("hidden"))
+        self.assertEqual(visible, _VISIBLE_CLI_CMDS)
+        self.assertEqual(len(visible), 13)
+        self.assertEqual({k for k, v in completions.CLI_SCHEMA["subs"].items() if v.get("hidden")}, {"completions"})
+        self.assertNotIn("completions", p.format_help())
+        self.assertEqual([v for v, _ in completions.compute_completions([], "")], list(_VISIBLE_CLI_CMDS))
+        for path, h in _iter_parser_handlers(p):
+            self.assertTrue(callable(cli.resolve_handler(h)), f"{' '.join(path)} -> {h} not callable")
+        for retired in _RETIRED_CLI_CMDS:
+            self.assertNotIn(retired, sub.choices)
         bloom_targets = [v for v, _ in completions.compute_completions(["bloom"], "")]
         self.assertIn("realm", bloom_targets)
         self.assertIn("veil", bloom_targets)
-        distill_opts = [v for v, _ in completions.compute_completions(["distill"], "-")]
+        for opt in ("--no-ring", "--note", "--weave", "--diff"):
+            self.assertIn(opt, [v for v, _ in completions.compute_completions(["bloom"], "--")])
+        self.assertEqual({v for v, _ in completions.compute_completions(["weave"], "")}, {"profile", "world", "crossdev"})
+        self.assertIn("--bloom", [v for v, _ in completions.compute_completions(["weave"], "--")])
+        self.assertIn("list", [v for v, _ in completions.compute_completions(["mix"], "")])
+        self.assertEqual({v for v, _ in completions.compute_completions(["status"], "")}, {"drift", "probe", "context"})
+        self.assertEqual({v for v, _ in completions.compute_completions(["doctor"], "")}, {"check", "lint", "verify"})
+        self.assertEqual({v for v, _ in completions.compute_completions(["rings"], "")}, {"list", "diff", "rollback", "prune"})
+        self.assertEqual(
+            {v for v, _ in completions.compute_completions(["garden"], "")},
+            {"status", "doctor", "bloom", "update", "clone", "link", "deploy", "lock", "export", "migrate"},
+        )
+        self.assertEqual({v for v, _ in completions.compute_completions(["garden", "lock"], "")}, {"lock", "check", "sync"})
+        migrate_opts = [v for v, _ in completions.compute_completions(["garden", "migrate"], "-")]
         for opt in ("--dry-run", "--show-compiled", "--prune-legacy", "--out", "--json"):
-            self.assertIn(opt, distill_opts)
-        self.assertIn("--unified", [v for v, _ in completions.compute_completions(["init"], "--u")])
+            self.assertIn(opt, migrate_opts)
+        self.assertIn("--unified", [v for v, _ in completions.compute_completions(["seed", "host"], "--u")])
+        self.assertIn("--classic", [v for v, _ in completions.compute_completions(["seed", "host"], "--c")])
         self.assertIn("--classic", [v for v, _ in completions.compute_completions(["wish"], "--c")])
-        self.assertIn("--single-file", [v for v, _ in completions.compute_completions(["bouquet"], "--s")])
+        self.assertIn("--single-file", [v for v, _ in completions.compute_completions(["garden", "export"], "--s")])
 
         # 3. Exactly 24 upstream mixins & 6 presets passing strict lint + tailscale UDP 41641 auto-open
         real_ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
@@ -1823,10 +1925,10 @@ class TestModernOSInvariants(unittest.TestCase):
             (t / "profiles/repo_name").write_text("audit-garden\n", encoding="utf-8")
             gctx = Context(config.REPO_ROOT, t)
             for pname in sorted(presets):
-                ns = cli.parse_cli_args(p, ["init", "--host", f"h-{pname}", "--portable", "--arch", "amd64", "--preset", pname, "--with-overlays"])
-                _quiet(init_host.cmd_init, gctx, ns)
-                ns_u = cli.parse_cli_args(p, ["init", "--unified", "--host", f"u-{pname}", "--portable", "--arch", "amd64", "--preset", pname])
-                _quiet(init_host.cmd_init, gctx, ns_u)
+                ns_c = cli.parse_cli_args(p, ["seed", "host", f"h-{pname}", "--portable", "--arch", "amd64", "--preset", pname, "--classic", "--with-overlays"])
+                _quiet(cli.resolve_handler(ns_c.handler), gctx, ns_c)
+                ns_u = cli.parse_cli_args(p, ["seed", "host", f"u-{pname}", "--portable", "--arch", "amd64", "--preset", pname])
+                _quiet(cli.resolve_handler(ns_u.handler), gctx, ns_u)
             self.assertEqual(mixins.lint_repo(gctx, t, is_upstream=False), [])
             # tailscale + hardening auto-opens UDP 41641 in nftables.conf.tmpl
             (t / "profiles/hosts/h-minimal/parent").write_text(
@@ -2233,12 +2335,15 @@ class TestGrimoireInvariants(unittest.TestCase):
             self.assertEqual(distilled["hardware"]["emerge_jobs"], 4)
             self.assertTrue(distilled["hardware"]["v3"])
 
-            # Refuses --prune-legacy with non-default --out
+            # Refuses --prune-legacy with non-default --out (exercised via `garden migrate` CLI)
+            p_cli = cli.build_parser()
+            ns_bad_out = cli.parse_cli_args(p_cli, ["--host", "legacy", "garden", "migrate", "--prune-legacy", "--out", str(base / "elsewhere.toml")])
             with self.assertRaises(SystemExit):
-                _quiet(grimoire.cmd_distill, ctx, argparse.Namespace(host="legacy", dry_run=False, show_compiled=False, prune_legacy=True, json=False, out=str(base / "elsewhere.toml")))
+                _quiet(cli.resolve_handler(ns_bad_out.handler), ctx, ns_bad_out)
 
             # 2. --prune-legacy removes superseded legacy files & preserves sourced files, veil.pub, secrets/, kernel/, zz-autounmask
-            _quiet(grimoire.cmd_distill, ctx, argparse.Namespace(host="legacy", dry_run=False, show_compiled=False, prune_legacy=True, json=False, out=None))
+            ns_mig = cli.parse_cli_args(p_cli, ["--host", "legacy", "garden", "migrate", "--prune-legacy"])
+            _quiet(cli.resolve_handler(ns_mig.handler), ctx, ns_mig)
             self.assertFalse(pdir.exists())
             self.assertFalse((hdir / "make.conf").exists())
             self.assertFalse((hdir / "services").exists())

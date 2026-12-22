@@ -438,3 +438,35 @@ def cmd_wish(ctx: Context, args: object) -> None:
         return ui.info("Wish cancelled — no files were modified.")
     ui.banner(f"✿ {ctx.brand} · Wish Cast ✦ host: {draft.host_name} [{draft.preset}]")
     apply_wish(ctx, draft, force=bool(getattr(args, "force", False)))
+
+def cmd_seed_host(ctx: Context, args: object) -> None:
+    """CLI handler for `locezos seed host [name]` (interactive wish TUI or non-interactive scaffolding)."""
+    explicit_host = getattr(args, "wish_host", None) or getattr(args, "init_host", None)
+    target_host = explicit_host or getattr(args, "host", None)
+    preset, from_host, mixins_arg = getattr(args, "preset", None), getattr(args, "from_host", None), getattr(args, "mixins", None)
+    no_binpkg, v3, no_v3 = bool(getattr(args, "no_binpkg", False)), bool(getattr(args, "v3", False)), bool(getattr(args, "no_v3", False))
+    probe, portable, classic = bool(getattr(args, "probe", False)), bool(getattr(args, "portable", False)), bool(getattr(args, "classic", False))
+    non_interactive = bool(getattr(args, "non_interactive", False))
+    has_init_only = bool(from_host or mixins_arg or no_binpkg or v3 or no_v3)
+    has_wish_id = any(getattr(args, k, None) is not None for k in ("timezone", "locale", "keymap", "username", "shell", "sudo", "ssh_key"))
+    if has_init_only and has_wish_id:
+        ui.die("cannot combine --timezone/--locale/--keymap/--username/--shell/--sudo/--ssh-key with --from/--mixins/--no-binpkg/--v3")
+    if has_wish_id or (sys.stdin.isatty() and sys.stdout.isatty() and not non_interactive and preset is None and not has_init_only and not probe):
+        wish_ns = SimpleNamespace(
+            wish_host=explicit_host, host=target_host, preset=preset, arch=getattr(args, "arch", "auto"),
+            portable=portable, binhost=getattr(args, "binhost", "official"), mirror=getattr(args, "binhost", "official"),
+            with_overlays=bool(getattr(args, "with_overlays", False)),
+            timezone=getattr(args, "timezone", None), locale=getattr(args, "locale", None), keymap=getattr(args, "keymap", None),
+            username=getattr(args, "username", None), shell=getattr(args, "shell", None), sudo=getattr(args, "sudo", None),
+            ssh_key=getattr(args, "ssh_key", None), ssh_port=getattr(args, "ssh_port", None),
+            classic=classic, non_interactive=has_wish_id or non_interactive, force=bool(getattr(args, "force", False)),
+        )
+        return cmd_wish(ctx, wish_ns)
+    ssh_port = getattr(args, "ssh_port", None)
+    init_ns = SimpleNamespace(
+        host=target_host, init_host=target_host, preset=preset or "server", mixins=mixins_arg, from_host=from_host,
+        no_binpkg=no_binpkg, binhost=getattr(args, "binhost", "official"), ssh_port=22 if ssh_port is None else ssh_port,
+        arch=getattr(args, "arch", "auto"), v3=v3, no_v3=no_v3, probe=probe, portable=portable,
+        with_overlays=bool(getattr(args, "with_overlays", False)), unified=not classic, force=bool(getattr(args, "force", False)),
+    )
+    init_host.cmd_init(ctx, init_ns)  # type: ignore[arg-type]
