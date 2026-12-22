@@ -7,12 +7,18 @@ import contextlib
 import io
 import os
 import subprocess
+import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, config, deploy, hardware, init_host, mix_ops, mixins, plugins, portage, system
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from locezos import cli, config, deploy, grimoire, hardware, init_host, mix_ops, mixins, plugins, portage, realm, system
 from locezos.context import Context
 
 from helpers import DEFAULT_AMD64_VM_HW, make_temp_repo
@@ -401,6 +407,139 @@ class TestHardwareProbeAndSmartInit(unittest.TestCase):
                 bad_ns = argparse.Namespace(**{**vars(dep_ns), **bad_kwargs})
                 with mock.patch.object(system, "run", side_effect=_fake_run), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     deploy.cmd_deploy(ctx, bad_ns)
+
+    def test_init_unified_portable_probed_overlays_force_and_from_clone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "blooms", repo_name="blooms", with_mixins=False)
+            ctx = Context(fw, garden)
+            avail = set(mixins.discover_mixins(ctx))
+
+            def _mk_ns(**over):
+                base_kw = dict(
+                    host="box", init_host="box", preset="server", mixins=None, from_host=None,
+                    no_binpkg=False, binhost="official", arch="amd64", ssh_port=22,
+                    v3=False, no_v3=False, probe=False, portable=True, force=False,
+                    with_overlays=False, unified=True,
+                )
+                base_kw.update(over)
+                return argparse.Namespace(**base_kw)
+
+            # 1) Pure single-file portable unified host + --force guard
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, _mk_ns(host="univps", init_host="univps", binhost="ustc", ssh_port=2222))
+            hdir = garden / "hosts" / "univps"
+            ht = hdir / "host.toml"
+            self.assertEqual(list(hdir.rglob("*")), [ht])
+            self.assertFalse((garden / "profiles" / "hosts" / "univps").exists())
+            data = tomllib.loads(ht.read_text(encoding="utf-8"))
+            self.assertEqual(data["host"]["arch"], "amd64")
+            self.assertEqual(data["host"]["base_profile"], "gentoo:default/linux/amd64/23.0/systemd")
+            self.assertIn("hardening", data["host"]["mixins"])
+            self.assertEqual(data["hardware"], {"make_jobs": 2, "emerge_jobs": 2, "v3": False, "binhost": "ustc", "gentoo_mirror": "ustc"})
+            self.assertEqual(data["portage"]["keywords"]["*/*::locez"], "~amd64")
+            self.assertEqual(data["network"]["ssh_port"], 2222)
+            self.assertEqual(grimoire.lint_unified_manifest(data, all_mixins=avail, reserved_repos=ctx.reserved_repos), [])
+            compiled = grimoire.compile_host_manifest(ctx, "univps", data)
+            self.assertIn("repos.conf/gentoo.conf", compiled.portage_files)
+            self.assertIn("binrepos.conf/gentoo.conf", compiled.portage_files)
+            self.assertEqual(mixins.lint_repo(ctx, garden, is_upstream=False), [])
+
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                init_host.cmd_init(ctx, _mk_ns(host="univps", init_host="univps"))
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, _mk_ns(host="univps", init_host="univps", preset="minimal", arch="arm64", no_binpkg=True, force=True))
+            arm_data = tomllib.loads(ht.read_text(encoding="utf-8"))
+            self.assertEqual(arm_data["host"]["arch"], "arm64")
+            self.assertEqual(arm_data["hardware"]["binhost"], "none")
+            self.assertNotIn("v3", arm_data["hardware"])
+            self.assertEqual(grimoire.lint_unified_manifest(arm_data, all_mixins=avail, reserved_repos=ctx.reserved_repos), [])
+            grimoire.compile_host_manifest(ctx, "univps", arm_data)
+
+            # 2) Probed laptop desktop unified host
+            laptop_hw = hardware.HardwareProfile(
+                arch="amd64", cpu_threads=12, cpu_vendor="GenuineIntel",
+                cpu_flags_line='CPU_FLAGS_X86="aes avx2 fma3"', x86_64_v3=True,
+                ram_gib=16.0, is_vm=False, is_container=False,
+                gpu_vendors=("intel", "nvidia"), video_cards=("intel", "nvidia"),
+                has_battery=True, has_bluetooth=True, has_wifi=True, is_efi=True,
+            )
+            with (
+                mock.patch("socket.gethostname", return_value="unilaptop"),
+                mock.patch.object(hardware, "probe_hardware", return_value=laptop_hw),
+                mock.patch.object(system, "detect_arch", return_value=("amd64", True)),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                init_host.cmd_init(ctx, _mk_ns(host="unilaptop", init_host="unilaptop", preset="desktop", portable=False))
+            lap_dir = garden / "hosts" / "unilaptop"
+            self.assertEqual(list(lap_dir.rglob("*")), [lap_dir / "host.toml"])
+            self.assertFalse((garden / "profiles" / "hosts" / "unilaptop").exists())
+            lap = tomllib.loads((lap_dir / "host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(lap["hardware"]["cpu_flags"], ["aes", "avx2", "fma3"])
+            self.assertEqual(lap["hardware"]["video_cards"], ["intel", "nvidia"])
+            self.assertIn("x11-drivers/nvidia-drivers", lap["portage"]["packages"])
+            self.assertEqual(lap["portage"]["use"]["kde-plasma/plasma-meta"], ["bluetooth"])
+            self.assertIn("bluetooth.service", lap["services"]["enable"])
+            self.assertEqual(grimoire.lint_unified_manifest(lap, all_mixins=avail, reserved_repos=ctx.reserved_repos), [])
+            grimoire.compile_host_manifest(ctx, "unilaptop", lap)
+
+            # 3) --unified --with-overlays writes overlays directly into host.toml (zero repos.conf files)
+            with (
+                mock.patch("socket.gethostname", return_value="workstation"),
+                mock.patch.object(mix_ops, "lookup_gentoo_overlay", side_effect=lambda n: ("git", f"https://example.invalid/{n}.git")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                init_host.cmd_init(ctx, _mk_ns(host="unigamer", init_host="unigamer", mixins="binpkg,base,gaming", with_overlays=True))
+            g_dir = garden / "hosts" / "unigamer"
+            self.assertEqual(list(g_dir.rglob("*")), [g_dir / "host.toml"])
+            g_data = tomllib.loads((g_dir / "host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(g_data["portage"]["overlays"]["steam-overlay"], "https://example.invalid/steam-overlay.git")
+            self.assertEqual(grimoire.lint_unified_manifest(g_data, all_mixins=avail, reserved_repos=ctx.reserved_repos), [])
+            self.assertIn("repos.conf/steam-overlay.conf", grimoire.compile_host_manifest(ctx, "unigamer", g_data).portage_files)
+
+            # 4) --unified --from clones from BOTH classic host AND unified host (plus self-clone --force!)
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, _mk_ns(host="clsbox", init_host="clsbox", mixins="binpkg,base,containers", ssh_port=2222, unified=False))
+            (garden / "profiles/hosts/clsbox/packages").write_text("-net-misc/telnet-bsd\napp-misc/fastfetch\n", encoding="utf-8")
+            (garden / "profiles/hosts/clsbox/package.use").write_text("media-video/mpv vaapi\n", encoding="utf-8")
+            (garden / "hosts/clsbox/services").write_text("docker.service\n-sshd.service\n", encoding="utf-8")
+            (garden / "hosts/clsbox/user-services").write_text("gpg-agent.socket\n", encoding="utf-8")
+            (garden / "hosts/clsbox/host.toml").write_text('[network]\nssh_port = 2222\nforward_policy = "drop"\n', encoding="utf-8")
+
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, _mk_ns(host="clone1", init_host="clone1", from_host="clsbox", ssh_port=2200))
+            c1_dir = garden / "hosts" / "clone1"
+            self.assertEqual(list(c1_dir.rglob("*")), [c1_dir / "host.toml"])
+            self.assertFalse((garden / "profiles" / "hosts" / "clone1").exists())
+            c1 = tomllib.loads((c1_dir / "host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(c1["host"]["mixins"], ["binpkg", "base", "containers"])
+            self.assertEqual(c1["portage"]["packages"], ["app-misc/fastfetch"])
+            self.assertEqual(c1["portage"]["exclude"], ["net-misc/telnet-bsd"])
+            self.assertEqual(c1["portage"]["use"], {"media-video/mpv": ["vaapi"]})
+            self.assertEqual(c1["services"]["enable"], ["docker.service"])
+            self.assertEqual(c1["services"]["disable"], ["sshd.service"])
+            self.assertEqual(c1["services"]["user_enable"], ["gpg-agent.socket"])
+            self.assertEqual(c1["network"], {"ssh_port": 2200, "forward_policy": "drop"})
+            self.assertEqual(grimoire.lint_unified_manifest(c1, all_mixins=avail, reserved_repos=ctx.reserved_repos), [])
+            grimoire.compile_host_manifest(ctx, "clone1", c1)
+
+            # Clone from the unified host itself (preserving ssh_port=2200 & forward_policy="drop") + self-clone --force
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, _mk_ns(host="clone2", init_host="clone2", from_host="clone1"))
+            c2_dir = garden / "hosts" / "clone2"
+            self.assertEqual(list(c2_dir.rglob("*")), [c2_dir / "host.toml"])
+            c2 = tomllib.loads((c2_dir / "host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(c2["network"], {"ssh_port": 2200, "forward_policy": "drop"})
+            self.assertEqual(c2["services"], c1["services"])
+            self.assertEqual(c2["portage"], c1["portage"])
+            self.assertEqual(grimoire.lint_unified_manifest(c2, all_mixins=avail, reserved_repos=ctx.reserved_repos), [])
+
+            with mock.patch("socket.gethostname", return_value="workstation"), contextlib.redirect_stdout(io.StringIO()):
+                init_host.cmd_init(ctx, _mk_ns(host="clone2", init_host="clone2", from_host="clone2", force=True))
+            self.assertEqual(tomllib.loads((c2_dir / "host.toml").read_text(encoding="utf-8"))["network"], {"ssh_port": 2200, "forward_policy": "drop"})
+            self.assertEqual(realm.lint_host_realm(c2), [])
+            self.assertEqual(mixins.lint_repo(ctx, garden, is_upstream=False), [])
 
 
 if __name__ == "__main__":

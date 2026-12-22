@@ -16,7 +16,7 @@ import tomllib
 from types import SimpleNamespace
 import unicodedata
 
-from . import config, hardware, init_host, mixins as mixin_lib, system, ui
+from . import config, grimoire, hardware, init_host, mix_ops, mixins as mixin_lib, system, ui
 from .context import Context
 
 STEPS = ("Host & Hardware", "Garden & Preset", "System & Identity", "Preview & Cast")
@@ -25,16 +25,11 @@ MIRRORS, SHELLS, SUDO_MODES = tuple(config.BINHOST_MIRRORS), ("/usr/bin/fish", "
 USER_NAME_RE, TIMEZONE_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}\Z"), re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*\Z")
 LOCALE_RE, KEYMAP_RE, SHELL_RE = re.compile(r"^[A-Za-z0-9_.@-]+\Z"), re.compile(r"^[A-Za-z0-9_.-]+\Z"), re.compile(r"^/[A-Za-z0-9_./+-]+\Z")
 SSH_PUBKEY_RE = re.compile(r"^(?:ssh-(?:ed25519|rsa)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+(?:[ \t]+[^\r\n\x00]*)?\Z")
-GITHUB_KEY_RE, _TOML_KEY_RE = re.compile(r"^github:[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"), re.compile(r"^[A-Za-z0-9_-]+\Z")
-_TOML_ESC = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+GITHUB_KEY_RE = re.compile(r"^github:[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
 _CTRL_TRANS, _TIER_ORDER = str.maketrans("\n\r\t", "   "), {"core": 0, "desktop": 1, "extra": 2, "garden": 3}
 _ENTER, _BS = ("\n", "\r", curses.KEY_ENTER), ("\x7f", "\b", curses.KEY_BACKSPACE)
 _CYCLES = {"mirror": (MIRRORS, "Mirror"), "user_shell": (SHELLS, "User shell"), "sudo_mode": (SUDO_MODES, "Sudo mode")}
 
-def _toml_str(s: str) -> str:
-    return '"' + "".join(_TOML_ESC.get(c, f"\\u{ord(c):04x}" if ord(c) < 0x20 or ord(c) == 0x7F else c) for c in s) + '"'
-def _toml_key(k: str) -> str:
-    return k if _TOML_KEY_RE.match(k) else _toml_str(k)
 def _fit(text: str, max_cols: int) -> tuple[str, int]:
     if max_cols <= 0:
         return "", 0
@@ -104,6 +99,9 @@ class WishDraft:
     ssh_pubkey: str = ""
     ssh_port: int = 22
     with_overlays: bool = False
+    classic: bool = False
+    trim: bool = True
+    btrfs_snapshots: str = "auto"
     hw: hardware.HardwareProfile | None = None
     native_arch: str = "amd64"
     presets: dict[str, tuple[str, ...]] = field(default_factory=dict)
@@ -111,7 +109,7 @@ class WishDraft:
     available_mixins: dict[str, mixin_lib.MixinInfo] = field(default_factory=dict)
 
     @classmethod
-    def create(cls, ctx: Context, *, host_name: str | None = None, preset: str | None = None, arch: str = "auto", portable: bool = False, mirror: str = "official", probe: bool = True, detect_env: bool = True) -> WishDraft:
+    def create(cls, ctx: Context, *, host_name: str | None = None, preset: str | None = None, arch: str = "auto", portable: bool = False, mirror: str = "official", probe: bool = True, detect_env: bool = True, classic: bool = False) -> WishDraft:
         presets, summaries = config.load_presets(ctx.framework_root, ctx.garden_root)
         available, (res_arch, is_native) = mixin_lib.discover_mixins(ctx), system.detect_arch(arch)
         native_arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, res_arch)
@@ -120,7 +118,7 @@ class WishDraft:
         raw_hn = host_name if host_name is not None else socket.gethostname()
         hn = raw_hn if (host_name is not None or (raw_hn != "common" and config.HOST_NAME_RE.match(raw_hn))) else "gentoo-host"
         chosen = preset if preset is not None else ("server" if "server" in presets else next(iter(presets), "minimal"))
-        return cls(hn, res_arch, use_portable, mirror, chosen, list(presets.get(chosen, ())), detect_timezone() if detect_env else "UTC", ssh_pubkey=detect_ssh_pubkey() if detect_env else "", hw=hw, native_arch=native_arch, presets=presets, preset_summaries=summaries, available_mixins=available)
+        return cls(hn, res_arch, use_portable, mirror, chosen, list(presets.get(chosen, ())), detect_timezone() if detect_env else "UTC", ssh_pubkey=detect_ssh_pubkey() if detect_env else "", classic=classic, hw=hw, native_arch=native_arch, presets=presets, preset_summaries=summaries, available_mixins=available)
     def compatible_mixins(self) -> list[mixin_lib.MixinInfo]:
         return sorted((m for m in self.available_mixins.values() if self.arch in m.arches), key=lambda m: (_TIER_ORDER.get(m.tier, 9), m.name))
     def selected_mixins(self) -> list[str]:
@@ -170,39 +168,99 @@ class WishDraft:
         errs = [m for bad, m in ((self.arch not in config.VALID_ARCHES, f"invalid arch '{self.arch}'"), (self.mirror not in MIRRORS, f"invalid mirror '{self.mirror}'"), (self.preset not in self.presets, f"unknown preset '{self.preset}'"), (bool(bad_arch), f"mixin(s) unavailable for {self.arch}: {', '.join(bad_arch)}"), (not self.selected_mixins(), "select at least one mixin")) if bad]
         return errs + [res[2] for k in ("host_name", "timezone", "locale", "keymap", "username", "user_shell", "sudo_mode", "ssh_pubkey", "ssh_port") if not (res := _check_field(k, getattr(self, k), strict=True))[0]]
 
-def render_host_toml(draft: WishDraft) -> str:
-    """Render declarative `[system]`, optional `[users.<name>]`, and `[network]` host.toml."""
-    lines = ["# Declarative host parameters (generated by `locezos wish`)", "[system]", f"hostname = {_toml_str(draft.host_name)}", f"timezone = {_toml_str(draft.timezone)}", f"locale = {_toml_str(draft.locale)}", f"keymap = {_toml_str(draft.keymap)}", *(['kernel = "uki"'] if "boot-uki" in draft.selected_mixins() else [])]
+def _effective_state(ctx: Context | None, draft: WishDraft) -> tuple[list[str], hardware.HardwareProfile | None, hardware.HardwareTuning]:
+    selected, hw_act = draft.selected_mixins(), draft.hw if (draft.hw and not draft.portable) else None
+    tuning = hardware.evaluate_hardware_rules(ctx, hw_act, selected_mixins=selected, preset_mode=not draft.has_custom_mixins()) if (ctx is not None and hw_act) else hardware.HardwareTuning((), (), (), (), ())
+    eff = list(dict.fromkeys([*selected, *(m for m in tuning.mixins if m in draft.available_mixins)]))
+    return eff, hw_act, tuning
+
+def _wish_realm_sections(draft: WishDraft, eff_mixins: list[str]) -> tuple[dict[str, object], dict[str, dict[str, object]] | None, dict[str, object], dict[str, object]]:
+    sys_sec: dict[str, object] = {"hostname": draft.host_name, "timezone": draft.timezone, "locale": draft.locale, "keymap": draft.keymap, **({"kernel": "uki"} if "boot-uki" in eff_mixins else {})}
+    users_sec: dict[str, dict[str, object]] | None = None
     if draft.username:
-        lines.extend(["", f"[users.{_toml_key(draft.username)}]", *(['groups = ["wheel"]'] if draft.sudo_mode != "none" else []), f"shell = {_toml_str(draft.user_shell)}", f"sudo = {_toml_str(draft.sudo_mode)}", *([f"ssh_keys = [{_toml_str(draft.ssh_pubkey)}]"] if draft.ssh_pubkey else [])])
-    text = "\n".join([*lines, "", "[network]", f"ssh_port = {draft.ssh_port}"]) + "\n"
+        ucfg: dict[str, object] = {**({"groups": ["wheel"]} if draft.sudo_mode != "none" else {}), "shell": draft.user_shell, "sudo": draft.sudo_mode, **({"ssh_keys": [draft.ssh_pubkey]} if draft.ssh_pubkey else {})}
+        users_sec = {draft.username: ucfg}
+    return sys_sec, users_sec, {"ssh_port": draft.ssh_port}, {"trim": draft.trim, "btrfs_snapshots": draft.btrfs_snapshots}
+
+def render_host_toml(draft: WishDraft, ctx: Context | None = None, *, overlay_uris: dict[str, str] | None = None) -> str:
+    """Render single-file unified `host.toml` (default) or classic realm-only `host.toml` (`draft.classic=True`)."""
+    eff, hw_act, tuning = _effective_state(ctx, draft)
+    sys_sec, users_sec, net_sec, storage_sec = _wish_realm_sections(draft, eff)
+    hdr = "# Declarative host manifest (generated by `locezos wish`)\n"
+    if draft.classic:
+        classic_data: dict[str, object] = {"system": sys_sec, **({"users": users_sec} if users_sec else {}), "network": net_sec}
+        text = hdr + grimoire.dump_host_toml(classic_data)
+        tomllib.loads(text)
+        return text
+    ov_map: dict[str, str] | None = None
+    if draft.with_overlays:
+        req_ovs = sorted({ov for m in eff if m in draft.available_mixins for ov in draft.available_mixins[m].overlays})
+        missing = [ov for ov in req_ovs if ov not in init_host.common_overlay_names(ctx)]
+        if overlay_uris is not None:
+            ov_map = {ov: overlay_uris[ov] for ov in missing if ov in overlay_uris} or None
+        elif missing:
+            reg = {r[0]: r[3] for r in mix_ops.load_overlay_registry()}
+            ov_map = {ov: reg.get(ov, "auto") for ov in missing}
+    data = init_host.build_unified_manifest(
+        ctx, host_name=draft.host_name, arch=draft.arch, mixins=eff, available=draft.available_mixins,
+        hw=hw_act, hw_tuning=tuning, binhost=draft.mirror, use_v3=bool(hw_act and hw_act.x86_64_v3) if draft.arch == "amd64" else False,
+        ssh_port=draft.ssh_port, overlays=ov_map, system_cfg=sys_sec, users_cfg=users_sec, network_cfg=net_sec, storage_cfg=storage_sec,
+    )
+    text = hdr + grimoire.dump_host_toml(data)
     tomllib.loads(text)
     return text
 
 def build_preview(ctx: Context, draft: WishDraft) -> dict[str, object]:
     """Compute Starlight Preview metadata (effective mixins, hardware tuning, files & host.toml)."""
-    selected, hw_act = draft.selected_mixins(), draft.hw if (draft.hw and not draft.portable) else None
-    tuning = hardware.evaluate_hardware_rules(ctx, hw_act, selected_mixins=selected, preset_mode=not draft.has_custom_mixins()) if hw_act else hardware.HardwareTuning((), (), (), (), ())
-    eff = list(dict.fromkeys([*selected, *(m for m in tuning.mixins if m in draft.available_mixins)]))
+    eff, hw_act, tuning = _effective_state(ctx, draft)
     jobs, ejobs = hardware.recommend_portage_jobs(hw_act.cpu_threads, hw_act.ram_gib) if hw_act else (2, 2)
     h, errs = draft.host_name or "<host>", draft.validate()
-    files = [f"profiles/hosts/{h}/{f}" for f in ("parent", "make.defaults", "packages")] + [f"hosts/{h}/{f}" for f in ("make.conf", "host.toml", "services", "etc/motd")] + ([f"hosts/{h}/binrepos.conf/gentoobinhost.conf"] if "binpkg" in eff else [])
-    return {"effective_mixins": eff, "hw_tuning": tuning, "jobs": jobs, "emerge_jobs": ejobs, "overlays": sorted({ov for m in eff for ov in draft.available_mixins[m].overlays}), "target_files": files, "exists": bool(draft.host_name and (ctx.garden_root / "hosts" / draft.host_name).exists()), "errors": errs, "host_toml": "" if errs else render_host_toml(draft)}
+    files = (
+        [f"profiles/hosts/{h}/{f}" for f in ("parent", "make.defaults", "packages")]
+        + [f"hosts/{h}/{f}" for f in ("make.conf", "host.toml", "services", "etc/motd")]
+        + ([f"hosts/{h}/binrepos.conf/gentoobinhost.conf"] if "binpkg" in eff else [])
+    ) if draft.classic else [f"hosts/{h}/host.toml"]
+    return {"effective_mixins": eff, "hw_tuning": tuning, "jobs": jobs, "emerge_jobs": ejobs, "overlays": sorted({ov for m in eff for ov in draft.available_mixins[m].overlays}), "target_files": files, "exists": bool(draft.host_name and ((ctx.garden_root / "hosts" / draft.host_name).exists() or (ctx.garden_root / "profiles/hosts" / draft.host_name).exists())), "errors": errs, "host_toml": "" if errs else render_host_toml(draft, ctx=ctx)}
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".toml.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 def apply_wish(ctx: Context, draft: WishDraft, *, force: bool = False) -> Path:
-    """Materialize a WishDraft via `init_host.cmd_init` and write declarative `hosts/<host>/host.toml`."""
+    """Materialize a WishDraft as a single-file unified `hosts/<host>/host.toml` (default) or classic layout (`draft.classic=True`)."""
     if errs := draft.validate():
         raise ValueError("invalid wish configuration: " + "; ".join(errs))
-    toml_text, selected = render_host_toml(draft), draft.selected_mixins()
-    use_portable = draft.portable or not system.detect_arch(draft.arch)[1]
-    init_args = SimpleNamespace(host=draft.host_name, init_host=draft.host_name, preset=draft.preset, mixins=",".join(selected) if draft.has_custom_mixins() else None, from_host=None, no_binpkg="binpkg" not in selected, binhost=draft.mirror, ssh_port=draft.ssh_port, arch=draft.arch, v3=False, no_v3=False, probe=not use_portable, portable=use_portable, with_overlays=draft.with_overlays, force=force)
-    init_host.cmd_init(ctx, init_args)  # type: ignore[arg-type]
-    host_toml = ctx.garden_root / "hosts" / draft.host_name / "host.toml"
-    host_toml.parent.mkdir(parents=True, exist_ok=True)
-    tmp = host_toml.with_suffix(f".toml.tmp.{os.getpid()}")
-    tmp.write_text(toml_text, encoding="utf-8")
-    os.replace(tmp, host_toml)
-    ui.ok(f"Wrote declarative host config -> {ctx.rel_display(host_toml)}")
+    host_dir, prof_dir = ctx.garden_root / "hosts" / draft.host_name, ctx.garden_root / "profiles/hosts" / draft.host_name
+    host_toml = host_dir / "host.toml"
+    if draft.classic:
+        toml_text, selected = render_host_toml(draft, ctx=ctx), draft.selected_mixins()
+        use_portable = draft.portable or not system.detect_arch(draft.arch)[1]
+        init_args = SimpleNamespace(host=draft.host_name, init_host=draft.host_name, preset=draft.preset, mixins=",".join(selected) if draft.has_custom_mixins() else None, from_host=None, no_binpkg="binpkg" not in selected, binhost=draft.mirror, ssh_port=draft.ssh_port, arch=draft.arch, v3=False, no_v3=False, probe=not use_portable, portable=use_portable, with_overlays=draft.with_overlays, unified=False, force=force)
+        init_host.cmd_init(ctx, init_args)  # type: ignore[arg-type]
+        _write_atomic(host_toml, toml_text)
+        ui.ok(f"Wrote declarative host config -> {ctx.rel_display(host_toml)}")
+        return host_toml
+    if (host_dir.exists() or prof_dir.exists()) and not force:
+        ui.die(f"host '{draft.host_name}' already exists (pass --force to overwrite)")
+    eff, _, tuning = _effective_state(ctx, draft)
+    resolved_ovs: dict[str, str] = {}
+    if draft.with_overlays:
+        common_ovs = init_host.common_overlay_names(ctx)
+        for ov in sorted({o for m in eff if m in draft.available_mixins for o in draft.available_mixins[m].overlays}):
+            if ov not in common_ovs:
+                if found := mix_ops.lookup_gentoo_overlay(ov):
+                    resolved_ovs[ov] = found[1]
+                else:
+                    ui.warn(f"Could not auto-resolve overlay '{ov}' — run '{ctx.prog} --host {draft.host_name} mix overlay add {ov} <git-uri>'")
+    _write_atomic(host_toml, render_host_toml(draft, ctx=ctx, overlay_uris=resolved_ovs))
+    for ov, uri in sorted(resolved_ovs.items()):
+        ui.ok(f"Auto-declared overlay '{ov}' ({uri}) -> {ctx.rel_display(host_toml)}")
+    ui.ok(f"Wrote unified single-file host manifest -> {ctx.rel_display(host_toml)}")
+    ui.ok(f"Selected mixins: {', '.join(eff)}")
+    for note in tuning.notes:
+        ui.ok(f"Auto-tuned: {note}")
     return host_toml
 
 class WishWizardApp:
@@ -360,7 +418,7 @@ def run_wish_tui(ctx: Context, draft: WishDraft) -> str:
 def cmd_wish(ctx: Context, args: object) -> None:
     """CLI handler for `locezos wish` (interactive TUI wizard or `--non-interactive`)."""
     portable = bool(getattr(args, "portable", False))
-    draft = WishDraft.create(ctx, host_name=getattr(args, "wish_host", None) or getattr(args, "host", None), preset=getattr(args, "preset", None), arch=getattr(args, "arch", None) or "auto", portable=portable, mirror=getattr(args, "binhost", None) or getattr(args, "mirror", None) or "official", probe=not portable)
+    draft = WishDraft.create(ctx, host_name=getattr(args, "wish_host", None) or getattr(args, "host", None), preset=getattr(args, "preset", None), arch=getattr(args, "arch", None) or "auto", portable=portable, mirror=getattr(args, "binhost", None) or getattr(args, "mirror", None) or "official", probe=not portable, classic=bool(getattr(args, "classic", False)))
     draft.with_overlays = bool(getattr(args, "with_overlays", False))
     for arg_name, key in (("timezone", "timezone"), ("locale", "locale"), ("keymap", "keymap"), ("username", "username"), ("shell", "user_shell"), ("sudo", "sudo_mode"), ("ssh_key", "ssh_pubkey"), ("ssh_port", "ssh_port")):
         if (val := getattr(args, arg_name, None)) is not None:

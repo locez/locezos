@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 
-from . import config, mix_ops, mixins as mixin_lib, system
+from . import config, grimoire, mix_ops, mixins as mixin_lib, system
 from .context import Context, HostSpec
 
 
@@ -19,12 +19,14 @@ class HostDraft:
 
     @classmethod
     def load(cls, ctx: Context, spec: HostSpec, *, available: dict[str, mixin_lib.MixinInfo] | None = None, manifests: dict[str, dict] | None = None) -> HostDraft:
-        orig_add, orig_excl = mix_ops.host_package_state(spec)
+        is_unified = grimoire.is_unified_host(spec.host_dir)
+        orig_add, orig_excl = mix_ops.read_host_packages(spec)
         net = cfg.get("network", {}) if isinstance((cfg := system.load_host_config(spec)).get("network"), dict) else {}
-        orig_ov, common_ov = {}, set()
+        orig_ov, common_ov, host_toml = {}, set(), spec.host_dir / "host.toml"
         for name, (st, uri, conf) in mix_ops.declared_overlays(spec).items():
             if name not in ctx.reserved_repos:
-                orig_ov.__setitem__(name, (st, uri)) if conf.parent == spec.host_dir / "repos.conf" and conf.stem == name else common_ov.add(name)
+                is_host_ov = (conf == host_toml) if is_unified else (conf.parent == spec.host_dir / "repos.conf" and conf.stem == name)
+                orig_ov.__setitem__(name, (st, uri)) if is_host_ov else common_ov.add(name)
         avail, m_net = (available if available is not None else mixin_lib.discover_mixins(ctx)), (manifests if manifests is not None else system.load_merged_toml(ctx, "profiles/mixins.toml"))
         m_pkgs, m_raw, m_chains, m_sys, m_usr = {}, {}, {}, {}, {}
         for m, info in avail.items():
@@ -37,9 +39,9 @@ class HostDraft:
                     eff.pop(ln[1:], None) if ln.startswith("-") else eff.__setitem__(ln, None)
             m_pkgs[m] = sorted(eff)
         orig = {
-            "mixins": system.active_mixin_names(spec), "added": orig_add, "excluded": orig_excl,
-            "use_rules": system.read_use_rules(spec.prof_dir / "package.use"),
-            "services": system.read_service_map(spec.host_dir / "services"), "user_services": system.read_service_map(spec.host_dir / "user-services"),
+            "mixins": mix_ops.read_host_mixins(spec), "added": orig_add, "excluded": orig_excl,
+            "use_rules": mix_ops.read_host_use_flags(spec),
+            "services": mix_ops.read_host_services(spec, user=False), "user_services": mix_ops.read_host_services(spec, user=True),
             "overlays": orig_ov, "ssh_port": system.parse_port(net.get("ssh_port", 22), "ssh_port in host.toml"),
             "open_tcp": [str(p) for p in net.get("open_tcp_ports", ())], "open_udp": [str(p) for p in net.get("open_udp_ports", ())],
             "fwd_policy": str(net.get("forward_policy", "drop")), "explicit_fwd": "forward_policy" in net and net["forward_policy"] is not None,
@@ -249,14 +251,8 @@ class HostDraft:
                 mix_ops.set_use_flags(ctx, spec, str(arg), [] if k == "use_rm" else self.use_rules[str(arg)], remove=(k == "use_rm"), replace=True)
             elif k == "svc":
                 mix_ops.set_service(ctx, spec, str(arg[0]), [str(arg[1])], user=bool(arg[2]))  # type: ignore[index]
-        if pkg_edits := [op for op in ops if op[2] in ("pkg_drop", "excl_add", "excl_drop")]:
-            hdr, atoms = mix_ops.read_packages_file(p := spec.prof_dir / "packages")
-            for _, _, k, arg in pkg_edits:
-                a = str(arg)
-                atoms = [x for x in atoms if x != (f"-{a}" if k == "excl_drop" else a)] if k != "excl_add" else ([*atoms, f"-{a}"] if f"-{a}" not in atoms else atoms)
-                if k != "excl_drop":
-                    mix_ops.prune_overlay_keywords(ctx, spec, lambda l, _a=a: not l.strip().startswith("#") and l.strip().startswith(f"{_a}::"), f"'{a}::*'")
-            mix_ops.write_packages_file(p, hdr, atoms, spec.host)
+        if pkg_edits := [(op[2], str(op[3])) for op in ops if op[2] in ("pkg_drop", "excl_add", "excl_drop")]:
+            mix_ops.apply_package_edits(ctx, spec, pkg_edits)
         if "net" in kinds:
             mix_ops.write_host_network_config(ctx, spec, ssh_port=self.ssh_port, open_tcp_ports=self.open_tcp, open_udp_ports=self.open_udp, forward_policy=self.fwd_policy, explicit_forward_policy=self.explicit_fwd)
         return {"changed_portage": bool(kinds & {"mixin_add", "mixin_rm", "ov_set", "ov_rm", "pkg_pick", "pkg_add", "pkg_ov", "pkg_drop", "excl_add", "excl_drop", "use_rm", "use_set"}), "changed_services": bool(kinds & {"mixin_add", "mixin_rm", "svc"}), "changed_etc": bool(kinds & {"mixin_add", "mixin_rm", "net"}), "did_add_or_use": bool(kinds & {"mixin_add", "pkg_pick", "pkg_add", "pkg_ov", "excl_drop", "use_set"}), "did_remove": bool(kinds & {"mixin_rm", "pkg_drop", "excl_add"}), "new_overlays": new_ov}

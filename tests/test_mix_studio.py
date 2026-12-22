@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import io
+import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from locezos import cli, draft as draft_lib, mix, mix_ops, mix_tui, mixins, portage, system
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 
-from helpers import make_host_ctx
+from locezos import cli, draft as draft_lib, grimoire, mix, mix_ops, mix_tui, mixins, portage, realm, system
+
+from helpers import make_host_ctx, make_temp_repo
 
 
 class TestMixAndStudio(unittest.TestCase):
@@ -239,6 +245,209 @@ class TestMixAndStudio(unittest.TestCase):
             self.assertEqual(portage._parse_metadata_use_desc(meta), {"archive": "Support via app-arch/libarchive"})
             self.assertLess(portage._ver_key("2.8.0_beta1"), portage._ver_key("2.8.0"))
             self.assertLess(portage._ver_key("2.8.0"), portage._ver_key("2.8.0_p1"))
+
+    def _make_unified_host_ctx(self, base: Path, host: str = "unibox"):
+        from locezos.context import Context
+
+        fw = make_temp_repo(base / "locezos")
+        (fw / "profiles" / "mixins" / "tools" / "packages").write_text("app-misc/mc\nnet-misc/telnet-bsd\n", encoding="utf-8")
+        (fw / "profiles" / "mixins" / "gaming" / "packages").write_text(
+            "app-i18n/librime\napp-i18n/librime-lua\ngames-action/minecraft-launcher\ngui-wm/gamescope\n",
+            encoding="utf-8",
+        )
+        (fw / "profiles" / "mixins" / "gaming" / "package.use").write_text(
+            "games-action/minecraft-launcher bwrap\ngui-wm/gamescope pipewire\n",
+            encoding="utf-8",
+        )
+        (fw / "profiles" / "mixins" / "gaming" / "package.accept_keywords").write_text(
+            "# Gaming unstable\napp-i18n/librime ~amd64\napp-i18n/librime-lua ~amd64\n>=gui-wm/gamescope-3.17 ~amd64\ngui-wm/gamescope ~amd64\n",
+            encoding="utf-8",
+        )
+        garden = make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False)
+        hdir = garden / "hosts" / host
+        hdir.mkdir(parents=True)
+        (hdir / "host.toml").write_text(
+            '[host]\narch = "amd64"\nbase_profile = "gentoo:default/linux/amd64/23.0/systemd"\nmixins = ["binpkg", "base", "tools"]\n\n'
+            '[hardware]\ncpu_flags = ["aes", "avx2"]\nmake_jobs = 8\nemerge_jobs = 4\nv3 = true\nbinhost = "official"\n\n'
+            '[portage]\npackages = ["app-editors/neovim"]\n'
+            '[portage.use]\n"media-video/mpv" = ["dvd"]\n'
+            '[portage.make_conf]\nFEATURES = "candy"\n\n'
+            '[services]\nenable = ["sshd.service"]\n'
+            '[services.eselect]\npinentry = "pinentry-qt6"\n\n'
+            '[system]\nhostname = "unibox"\ntimezone = "Asia/Tokyo"\nlocale = "en_US.UTF-8"\nkeymap = "us"\n\n'
+            '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n\n'
+            '[network]\nssh_port = 2222\n\n'
+            '[storage]\ntrim = true\nbtrfs_snapshots = "auto"\n\n'
+            '[etc."sysctl.d/99-custom.conf"]\ncontent = "vm.swappiness = 10\\n"\nmode = "0644"\n',
+            encoding="utf-8",
+        )
+        return Context(fw, garden)
+
+    def _assert_single_file_and_preserved(self, ctx, host: str, orig: dict) -> dict:
+        hdir = ctx.garden_root / "hosts" / host
+        self.assertEqual(list(hdir.rglob("*")), [hdir / "host.toml"])
+        self.assertFalse((ctx.garden_root / "profiles" / "hosts" / host).exists())
+        data = tomllib.loads((hdir / "host.toml").read_text(encoding="utf-8"))
+        for sec in ("hardware", "system", "users", "storage", "etc"):
+            self.assertEqual(data[sec], orig[sec], f"section [{sec}] was not preserved verbatim")
+        self.assertEqual(data["portage"]["make_conf"], orig["portage"]["make_conf"])
+        self.assertEqual(data["services"]["eselect"], orig["services"]["eselect"])
+        self.assertEqual(grimoire.lint_unified_manifest(data, all_mixins=set(mixins.discover_mixins(ctx)), reserved_repos=ctx.reserved_repos), [])
+        self.assertEqual(realm.lint_host_realm(data), [])
+        grimoire.compile_host_manifest(ctx, host, data)
+        self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
+        return data
+
+    def test_mix_ops_full_crud_on_pure_unified_host_zero_legacy_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._make_unified_host_ctx(Path(tmp))
+            spec = system.resolve_host(ctx, "unibox")
+            orig = grimoire.load_host_toml(spec.host_dir)
+
+            # Native readers on pure unified host (zero legacy files on disk)
+            self.assertEqual(mix_ops.detect_host_arch(ctx, spec), "amd64")
+            self.assertEqual(mix_ops.read_host_mixins(spec), ["binpkg", "base", "tools"])
+            self.assertEqual(mix_ops.read_host_packages(spec), ({"app-editors/neovim"}, set()))
+            self.assertEqual(mix_ops.read_host_use_flags(spec), {"media-video/mpv": ["dvd"]})
+            self.assertEqual(mix_ops.read_host_services(spec, user=False), {"sshd.service": False})
+            self.assertEqual(mix_ops.read_host_services(spec, user=True), {})
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                # Mixin add (with_overlays=True) & rm
+                with mock.patch.object(mix_ops, "lookup_gentoo_overlay", side_effect=lambda n: ("git", f"https://example.invalid/{n}.git")):
+                    added_ovs = mix_ops.add_mixin(ctx, spec, "amd64", "desktop-niri", with_overlays=True)
+                self.assertEqual(added_ovs, ["guru"])
+                self.assertIn("guru", mix_ops.declared_overlays(spec))
+                mix_ops.rm_mixin(ctx, spec, "desktop-niri")
+                spec = system.resolve_host(ctx, "unibox")
+
+                # Package add (normal + ::overlay), rm (inherited exclusion + host removal), restore
+                mix_ops.add_package(ctx, spec, "amd64", "app-misc/fastfetch")
+                mix_ops.add_package(ctx, spec, "amd64", "app-misc/coolpkg::guru")
+                mix_ops.rm_package(ctx, spec, "net-misc/telnet-bsd")
+                self.assertEqual(mix_ops.read_host_packages(spec), ({"app-editors/neovim", "app-misc/fastfetch", "app-misc/coolpkg"}, {"net-misc/telnet-bsd"}))
+                data = self._assert_single_file_and_preserved(ctx, "unibox", orig)
+                self.assertEqual(data["portage"]["keywords"]["app-misc/coolpkg::guru"], "~amd64")
+
+                mix_ops.add_package(ctx, spec, "amd64", "net-misc/telnet-bsd")
+                mix_ops.rm_package(ctx, spec, "app-misc/coolpkg")
+                self.assertNotIn("keywords", tomllib.loads((spec.host_dir / "host.toml").read_text(encoding="utf-8"))["portage"])
+
+                # pick_from_mixin writes packages + USE + keywords into host.toml cleanly
+                mix_ops.pick_from_mixin(ctx, spec, "gaming", ["gamescope", "librime"])
+                data = self._assert_single_file_and_preserved(ctx, "unibox", orig)
+                self.assertIn("gui-wm/gamescope", data["portage"]["packages"])
+                self.assertIn("app-i18n/librime", data["portage"]["packages"])
+                self.assertNotIn("app-i18n/librime-lua", data["portage"]["packages"])
+                self.assertEqual(data["portage"]["use"]["gui-wm/gamescope"], ["pipewire"])
+                self.assertEqual(data["portage"]["keywords"][">=gui-wm/gamescope-3.17"], "~amd64")
+
+                # USE flags merge, replace, and --rm
+                mix_ops.set_use_flags(ctx, spec, "media-video/mpv", ["vaapi", "-dvd"])
+                self.assertEqual(mix_ops.read_host_use_flags(spec)["media-video/mpv"], ["-dvd", "vaapi"])
+                mix_ops.set_use_flags(ctx, spec, "media-video/mpv", [], remove=True)
+                self.assertNotIn("media-video/mpv", mix_ops.read_host_use_flags(spec))
+
+                # System & user services enable, disable, rm
+                mix_ops.set_service(ctx, spec, "enable", ["docker"])
+                mix_ops.set_service(ctx, spec, "disable", ["docker"])
+                mix_ops.set_service(ctx, spec, "enable", ["gpg-agent.socket"], user=True)
+                self.assertEqual(mix_ops.read_host_services(spec, user=False), {"sshd.service": False, "docker.service": True})
+                self.assertEqual(mix_ops.read_host_services(spec, user=True), {"gpg-agent.socket": False})
+                mix_ops.set_service(ctx, spec, "rm", ["docker"])
+                self.assertNotIn("docker.service", mix_ops.read_host_services(spec, user=False))
+
+                # Overlay add (--all-keywords) & rm (word-boundary keyword cleanup!)
+                mix_ops.add_overlay(ctx, spec, "custom", uri="https://example.invalid/custom.git", all_keywords=True)
+                mix_ops.add_package(ctx, spec, "amd64", "app-misc/bar::custom2")
+                mix_ops.rm_overlay(ctx, spec, "custom")
+                data = self._assert_single_file_and_preserved(ctx, "unibox", orig)
+                self.assertNotIn("custom", data["portage"]["overlays"])
+                self.assertNotIn("*/*::custom", data["portage"]["keywords"])
+                self.assertIn("app-misc/bar::custom2", data["portage"]["keywords"])
+
+                # Network write + reset to defaults NEVER deletes unified host.toml!
+                mix_ops.write_host_network_config(ctx, spec, ssh_port=2200, open_tcp_ports=["80", "443"], open_udp_ports=["51820"], forward_policy="accept")
+                data = self._assert_single_file_and_preserved(ctx, "unibox", orig)
+                self.assertEqual(data["network"], {"ssh_port": 2200, "open_tcp_ports": [80, 443], "open_udp_ports": [51820], "forward_policy": "accept"})
+                mix_ops.write_host_network_config(ctx, spec, ssh_port=22, open_tcp_ports=[], open_udp_ports=[], forward_policy="drop")
+                data = self._assert_single_file_and_preserved(ctx, "unibox", orig)
+                self.assertNotIn("network", data)
+
+    def test_host_draft_full_roundtrip_on_pure_unified_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._make_unified_host_ctx(Path(tmp))
+            spec = system.resolve_host(ctx, "unibox")
+            orig = grimoire.load_host_toml(spec.host_dir)
+            raw_before = (spec.host_dir / "host.toml").read_text(encoding="utf-8")
+
+            draft = draft_lib.HostDraft.load(ctx, spec)
+            self.assertEqual(draft.diff_lines(), [])
+            self.assertEqual(draft.host_arch, "amd64")
+            self.assertEqual(draft.mixins, ["binpkg", "base", "tools"])
+            self.assertEqual(draft.added, {"app-editors/neovim"})
+            self.assertEqual(draft.use_rules, {"media-video/mpv": ["dvd"]})
+            self.assertEqual(draft.services, {"sshd.service": False})
+            self.assertEqual(draft.ssh_port, 2222)
+
+            # Reversible toggles produce exact zero diff
+            draft.toggle_mixin("tools")
+            draft.toggle_mixin("tools")
+            draft.toggle_service("docker.service")
+            draft.toggle_service("docker.service")
+            draft.toggle_service("gpg-agent.socket", user=True)
+            draft.toggle_service("gpg-agent.socket", user=True)
+            self.assertEqual(draft.diff_lines(), [])
+
+            # Stage full suite of mutations across all 6 Mix Studio tabs
+            draft.toggle_mixin("dev")
+            draft.remove_or_restore_host_override("app-editors/neovim", is_excluded=False)
+            draft.toggle_mixin_package("tools", "net-misc/telnet-bsd")
+            self.assertTrue(draft.add_overlay("custom", "git", "https://example.invalid/custom.git")[0])
+            self.assertTrue(draft.add_host_package("app-misc/foo::custom")[0])
+            self.assertTrue(draft.set_use_flags("media-video/mpv", "vaapi -dvd", replace=True)[0])
+            draft.toggle_service("docker.service")
+            draft.toggle_service("gpg-agent.socket", user=True)
+            self.assertTrue(draft.set_ssh_port("2200")[0])
+            self.assertTrue(draft.set_open_ports("tcp", "80, 443")[0])
+            self.assertTrue(draft.set_open_ports("udp", "51820")[0])
+            draft.toggle_forward_policy()
+
+            # Zero disk writes before commit!
+            self.assertEqual((spec.host_dir / "host.toml").read_text(encoding="utf-8"), raw_before)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                res = draft.commit(ctx, spec)
+            self.assertTrue(res["changed_portage"] and res["changed_services"] and res["changed_etc"])
+            self._assert_single_file_and_preserved(ctx, "unibox", orig)
+
+            # Exact round-trip faithfulness: HostDraft.load(commit(d)) == d with zero dirty diff!
+            reloaded = draft_lib.HostDraft.load(ctx, system.resolve_host(ctx, "unibox"))
+            self.assertEqual(reloaded.diff_lines(), [])
+            self.assertEqual(reloaded.mixins, draft.mixins)
+            self.assertEqual(reloaded.added, draft.added)
+            self.assertEqual(reloaded.excluded, draft.excluded)
+            self.assertEqual(reloaded.use_rules, draft.use_rules)
+            self.assertEqual(reloaded.services, draft.services)
+            self.assertEqual(reloaded.user_services, draft.user_services)
+            self.assertEqual(reloaded.overlays, draft.overlays)
+            self.assertEqual(
+                (reloaded.ssh_port, reloaded.open_tcp, reloaded.open_udp, reloaded.fwd_policy, reloaded.explicit_fwd),
+                (draft.ssh_port, draft.open_tcp, draft.open_udp, draft.fwd_policy, draft.explicit_fwd),
+            )
+
+            # Restore excluded pkg, remove overlay + pkg, reset network defaults -> still pure single-file!
+            reloaded.toggle_mixin_package("tools", "net-misc/telnet-bsd")
+            reloaded.remove_or_restore_host_override("app-misc/foo", is_excluded=False)
+            reloaded.remove_overlay("custom")
+            for f in ("ssh_port", "open_tcp", "open_udp", "forward_policy"):
+                reloaded.reset_network_field(f)
+            with contextlib.redirect_stdout(io.StringIO()):
+                reloaded.commit(ctx, system.resolve_host(ctx, "unibox"))
+            self._assert_single_file_and_preserved(ctx, "unibox", orig)
+            reloaded2 = draft_lib.HostDraft.load(ctx, system.resolve_host(ctx, "unibox"))
+            self.assertEqual(reloaded2.diff_lines(), [])
+            self.assertEqual((reloaded2.added, reloaded2.excluded, reloaded2.overlays, reloaded2.ssh_port), (set(), set(), {}, 22))
 
 
 if __name__ == "__main__":

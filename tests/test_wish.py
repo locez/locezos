@@ -18,7 +18,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import hardware, mixins, system, wish
+from locezos import grimoire, hardware, mix_ops, mixins, realm, system, wish
 from locezos.context import Context
 
 from helpers import DEFAULT_AMD64_VM_HW, make_temp_repo
@@ -235,6 +235,9 @@ class TestWishPureModelAndValidation(unittest.TestCase):
 
             rendered = wish.render_host_toml(d)
             parsed = tomllib.loads(rendered)
+            self.assertEqual(parsed["host"]["arch"], "amd64")
+            self.assertIn("boot-uki", parsed["host"]["mixins"])
+            self.assertEqual(parsed["hardware"]["binhost"], "official")
             self.assertEqual(parsed["system"]["hostname"], "star")
             self.assertEqual(parsed["system"]["timezone"], "Asia/Shanghai")
             self.assertEqual(parsed["system"]["kernel"], "uki")
@@ -243,6 +246,18 @@ class TestWishPureModelAndValidation(unittest.TestCase):
             self.assertEqual(parsed["users"]["alice"]["shell"], "/usr/bin/fish")
             self.assertEqual(parsed["users"]["alice"]["ssh_keys"], ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest "quoted" \\ comment'])
             self.assertEqual(parsed["network"]["ssh_port"], 2222)
+            self.assertEqual(parsed["storage"], {"trim": True, "btrfs_snapshots": "auto"})
+            self.assertEqual(grimoire.lint_unified_manifest(parsed, all_mixins=set(d.available_mixins), reserved_repos=ctx.reserved_repos), [])
+            self.assertEqual(realm.lint_host_realm(parsed), [])
+
+            # Classic mode omits [host]/[hardware]/[storage] and emits realm + network only
+            d_classic = wish.WishDraft.create(ctx, host_name="star", preset="workstation", arch="amd64", portable=True, detect_env=False, classic=True)
+            d_classic.set_field("username", "alice")
+            parsed_classic = tomllib.loads(wish.render_host_toml(d_classic))
+            self.assertFalse(grimoire.is_unified_data(parsed_classic))
+            self.assertNotIn("host", parsed_classic)
+            self.assertEqual(parsed_classic["system"]["kernel"], "uki")
+            self.assertEqual(realm.lint_host_realm(parsed_classic), [])
 
             # Without username: omits [users] cleanly; with sudo=none: omits groups
             d.set_field("username", "")
@@ -272,32 +287,86 @@ class TestWishApplyAndNonInteractive(unittest.TestCase):
             with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
                 host_toml = wish.apply_wish(ctx, d)
 
+            # Default wish creates ONLY hosts/starbox/host.toml (zero legacy profile/host clutter!)
             self.assertEqual(host_toml, ctx.garden_root / "hosts" / "starbox" / "host.toml")
-            self.assertTrue(host_toml.is_file())
+            self.assertEqual(list((ctx.garden_root / "hosts" / "starbox").rglob("*")), [host_toml])
+            self.assertFalse((ctx.garden_root / "profiles" / "hosts" / "starbox").exists())
+            self.assertTrue(grimoire.is_unified_host(ctx.garden_root / "hosts" / "starbox"))
+
             parsed = tomllib.loads(host_toml.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["host"]["arch"], "amd64")
+            self.assertIn("zram", parsed["host"]["mixins"])
+            self.assertIn("boot-uki", parsed["host"]["mixins"])
+            self.assertEqual(parsed["hardware"]["binhost"], "ustc")
+            self.assertEqual(parsed["hardware"]["gentoo_mirror"], "ustc")
             self.assertEqual(parsed["system"], {"hostname": "starbox", "timezone": "Asia/Tokyo", "locale": "en_US.UTF-8", "keymap": "us", "kernel": "uki"})
             self.assertEqual(parsed["users"]["alice"]["ssh_keys"], ["github:locez"])
             self.assertEqual(parsed["network"]["ssh_port"], 2222)
+            self.assertEqual(parsed["storage"], {"trim": True, "btrfs_snapshots": "auto"})
 
-            parent = (ctx.garden_root / "profiles" / "hosts" / "starbox" / "parent").read_text(encoding="utf-8")
-            self.assertIn("locezos:mixins/zram", parent)
-            self.assertIn("locezos:mixins/boot-uki", parent)
-            self.assertIn("mirrors.ustc.edu.cn", (ctx.garden_root / "hosts" / "starbox" / "make.conf").read_text(encoding="utf-8"))
-
-            # Strict lint passes with zero errors and zero warnings!
+            # Unified manifest lint + realm lint + compilation + repo lint all pass with 0 issues!
+            self.assertEqual(grimoire.lint_unified_manifest(parsed, all_mixins=set(d.available_mixins), reserved_repos=ctx.reserved_repos), [])
+            self.assertEqual(realm.lint_host_realm(parsed), [])
+            compiled = grimoire.compile_host_manifest(ctx, "starbox", parsed)
+            parent_text = compiled.profile_files["parent"].decode("utf-8")
+            self.assertIn("locezos:mixins/zram", parent_text)
+            self.assertIn("locezos:mixins/boot-uki", parent_text)
+            self.assertIn("mirrors.ustc.edu.cn", compiled.portage_files["make.conf"].decode("utf-8"))
             self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
 
-            # Cross-module etc templates pick up ssh_port = 2222 from generated host.toml
+            # Cross-module etc templates pick up ssh_port = 2222 from generated unified host.toml
             spec = system.resolve_host(ctx, "starbox")
             etc_map = system.collect_etc_map(spec)
             nft = system.read_etc_content(ctx, spec, etc_map[Path("nftables.conf")]).decode("utf-8")
             self.assertIn("tcp dport { 2222 } accept", nft)
+
+            # Unified wish with_overlays=True writes overlays into [portage.overlays] only (no repos.conf files)
+            d_ov = wish.WishDraft.create(ctx, host_name="niribox", preset="minimal", arch="amd64", portable=True, detect_env=False)
+            d_ov.toggle_mixin("desktop-niri")
+            d_ov.with_overlays = True
+            with (
+                mock.patch.object(mix_ops, "lookup_gentoo_overlay", side_effect=lambda n: ("git", f"https://example.invalid/{n}.git")),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                ov_toml = wish.apply_wish(ctx, d_ov)
+            self.assertEqual(list((ctx.garden_root / "hosts" / "niribox").rglob("*")), [ov_toml])
+            ov_parsed = tomllib.loads(ov_toml.read_text(encoding="utf-8"))
+            self.assertEqual(ov_parsed["portage"]["overlays"]["guru"], "https://example.invalid/guru.git")
+            self.assertEqual(grimoire.lint_unified_manifest(ov_parsed, all_mixins=set(d_ov.available_mixins), reserved_repos=ctx.reserved_repos), [])
+            self.assertEqual(realm.lint_host_realm(ov_parsed), [])
+            ov_compiled = grimoire.compile_host_manifest(ctx, "niribox", ov_parsed)
+            self.assertIn("repos.conf/guru.conf", ov_compiled.portage_files)
 
             # Re-applying without force fails cleanly; force=True succeeds
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 wish.apply_wish(ctx, d, force=False)
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 wish.apply_wish(ctx, d, force=True)
+
+    def test_apply_wish_classic_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _make_wish_garden(Path(tmp), split=True)
+            args_classic = SimpleNamespace(
+                host="classicbox", preset="server", arch="amd64", portable=True,
+                binhost="ustc", username="alice", timezone="Asia/Tokyo", ssh_port=2222,
+                ssh_key="github:locez", non_interactive=True, classic=True, force=False,
+            )
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                wish.cmd_wish(ctx, args_classic)
+
+            hdir = ctx.garden_root / "hosts" / "classicbox"
+            pdir = ctx.garden_root / "profiles" / "hosts" / "classicbox"
+            self.assertFalse(grimoire.is_unified_host(hdir))
+            self.assertTrue((pdir / "parent").is_file())
+            self.assertTrue((hdir / "make.conf").is_file())
+            self.assertIn("mirrors.ustc.edu.cn", (hdir / "make.conf").read_text(encoding="utf-8"))
+            parsed = tomllib.loads((hdir / "host.toml").read_text(encoding="utf-8"))
+            self.assertNotIn("host", parsed)
+            self.assertEqual(parsed["system"]["hostname"], "classicbox")
+            self.assertEqual(parsed["network"]["ssh_port"], 2222)
+            self.assertEqual(realm.lint_host_realm(parsed), [])
+            self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
 
     def test_apply_wish_probed_hardware_and_invalid_guard_zero_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -316,10 +385,20 @@ class TestWishApplyAndNonInteractive(unittest.TestCase):
                 d = wish.WishDraft.create(ctx, host_name="smallvps", preset="server", arch="amd64", portable=False, detect_env=False)
                 prev = wish.build_preview(ctx, d)
                 self.assertIn("zram", prev["effective_mixins"])  # type: ignore[operator]
+                self.assertEqual(prev["target_files"], ["hosts/smallvps/host.toml"])
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    wish.apply_wish(ctx, d)
-                self.assertIn("../../mixins/zram", (ctx.garden_root / "profiles" / "hosts" / "smallvps" / "parent").read_text(encoding="utf-8"))
-                self.assertIn('CPU_FLAGS_X86="aes avx2"', (ctx.garden_root / "profiles" / "hosts" / "smallvps" / "make.defaults").read_text(encoding="utf-8"))
+                    ht = wish.apply_wish(ctx, d)
+                self.assertEqual(list((ctx.garden_root / "hosts" / "smallvps").rglob("*")), [ht])
+                self.assertFalse((ctx.garden_root / "profiles" / "hosts" / "smallvps").exists())
+                parsed = tomllib.loads(ht.read_text(encoding="utf-8"))
+                self.assertIn("zram", parsed["host"]["mixins"])
+                self.assertEqual(parsed["hardware"]["cpu_flags"], ["aes", "avx2"])
+                self.assertTrue(parsed["hardware"]["v3"])
+                self.assertEqual(grimoire.lint_unified_manifest(parsed, all_mixins=set(d.available_mixins), reserved_repos=ctx.reserved_repos), [])
+                self.assertEqual(realm.lint_host_realm(parsed), [])
+                compiled = grimoire.compile_host_manifest(ctx, "smallvps", parsed)
+                self.assertIn("../../mixins/zram", compiled.profile_files["parent"].decode("utf-8"))
+                self.assertIn('CPU_FLAGS_X86="aes avx2"', compiled.profile_files["make.defaults"].decode("utf-8"))
 
             # Invalid draft raises ValueError before creating any files
             bad = wish.WishDraft.create(ctx, host_name="common", preset="server", arch="amd64", portable=True, detect_env=False)
@@ -441,28 +520,38 @@ class TestWishWizardTuiHeadless(unittest.TestCase):
             self.assertEqual(d.ssh_port, 2222)
             self.assertTrue(d.with_overlays)
 
-            # Step 3: Preview & Cast (scroll down to inspect [network] section, then cast!)
+            # Step 3: Preview & Cast (unified single-file host.toml preview + scroll to inspect all sections!)
             _feed(app, ["\t"])
             self.assertEqual(app.step, 3)
             prev_top = win.text()
             self.assertIn("Step 4/4 · Starlight", prev_top)
+            self.assertIn("• hosts/nebula/host.toml", prev_top)
+            self.assertIn("[host]", prev_top)
+            self.assertIn("[hardware]", prev_top)
             self.assertIn("[system]", prev_top)
-            self.assertIn('kernel = "uki"', prev_top)
-            self.assertIn("[users.alice]", prev_top)
-            _feed(app, ["j"] * 10)
+            _feed(app, ["j"] * 20)
             prev_bot = win.text()
+            self.assertIn('kernel = "uki"', prev_bot)
+            self.assertIn("[users.alice]", prev_bot)
             self.assertIn("[network]", prev_bot)
             self.assertIn("ssh_port = 2222", prev_bot)
+            self.assertIn("[storage]", prev_bot)
             _feed(app, ["k", "k"])
             self.assertEqual(app.step_key("c"), "cast")
 
-            # Apply the wizard's draft and verify spotless repo
+            # Apply the wizard's draft and verify pure single-file unified host passes all checks
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 toml_path = wish.apply_wish(ctx, d)
+            self.assertEqual(list((ctx.garden_root / "hosts" / "nebula").rglob("*")), [toml_path])
+            self.assertFalse((ctx.garden_root / "profiles" / "hosts" / "nebula").exists())
             parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["host"]["arch"], "amd64")
             self.assertEqual(parsed["system"]["hostname"], "nebula")
             self.assertEqual(parsed["users"]["alice"]["shell"], "/bin/bash")
             self.assertEqual(parsed["users"]["alice"]["sudo"], "nopasswd")
+            self.assertEqual(grimoire.lint_unified_manifest(parsed, all_mixins=set(d.available_mixins), reserved_repos=ctx.reserved_repos), [])
+            self.assertEqual(realm.lint_host_realm(parsed), [])
+            grimoire.compile_host_manifest(ctx, "nebula", parsed)
             self.assertEqual(mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False), [])
 
     def test_tui_cancel_blocks_invalid_cast_and_narrow_cjk_safety(self) -> None:
