@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from . import config, realm, system, ui, veil
+from . import config, grimoire, realm, system, ui, veil
 from .context import Context
 
 VALID_TIERS, VALID_ARCHES, ATOM_RE = config.VALID_TIERS, config.VALID_ARCHES, config.ATOM_RE
@@ -100,10 +100,34 @@ def _iter_tables(tbl: dict, allowed: frozenset[str], loc_fmt: str, issues: list[
             continue
         issues.extend(("ERROR", loc, f"unknown key {k!r} (allowed: {', '.join(sorted(allowed))})") for k in sorted(set(val) - allowed))
         yield name, val, loc
-def _privacy_files(hdir: Path) -> list[Path]:
-    out = [hdir / "host.toml"] if (hdir / "host.toml").is_file() else []
+def _privacy_files(hdir: Path, hd: dict | None = None) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    def _add(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    if (ht := hdir / "host.toml").is_file():
+        _add(ht)
     if (etc_d := hdir / "etc").is_dir():
-        out.extend(p for p in sorted(etc_d.rglob("*")) if p.is_file())
+        for p in sorted(etc_d.rglob("*")):
+            if p.is_file():
+                _add(p)
+    if isinstance(hd, dict) and isinstance(et := hd.get("etc"), dict):
+        hres = hdir.resolve()
+        for ent in et.values():
+            if isinstance(ent, dict) and isinstance(src := ent.get("source"), str) and src and not src.startswith("/") and ".." not in Path(src).parts:
+                raw_p = hdir / src
+                try:
+                    cand = raw_p.resolve()
+                    if cand.is_relative_to(hres) and cand.is_file():
+                        _add(raw_p)
+                except OSError:
+                    continue
     if (sec_d := hdir / "secrets").is_dir() and not sec_d.is_symlink():
         for p in sorted(sec_d.rglob("*")):
             if not p.is_file() or p.is_symlink():
@@ -113,7 +137,7 @@ def _privacy_files(hdir: Path) -> list[Path]:
                     continue
             except OSError:
                 continue
-            out.append(p)
+            _add(p)
     return out
 def _valid_hw_atom(pred: str) -> bool:
     p = pred.strip().removeprefix("not:").strip()
@@ -186,7 +210,9 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
         _check_net(meta, loc, "open_tcp", "open_udp", issues)
     if is_upstream:
         issues.extend(("ERROR", f"profiles/mixins/{n}", "mixin directory is missing from profiles/mixins.toml") for n in actual if n not in (manifest or {}))
-    known_mixins = set(actual) | ({p.name for p in _dirs(ctx.framework_root / "profiles/mixins")} if not is_upstream else set())
+    up_info = _scan_mixins(root if is_upstream else ctx.framework_root, source=ctx.repo_dst.name, parent_prefix="../../mixins/", default_tier="core")
+    all_mixin_info = up_info if is_upstream else {**up_info, **_scan_mixins(root, source=ctx.garden_repo_name, parent_prefix="../../mixins/", default_tier="garden", upstream=up_info)}
+    known_mixins = set(all_mixin_info)
     for _, pcfg, loc in _iter_tables(_read_toml(root / "profiles/presets.toml", "profiles/presets.toml", issues) or {}, _KEYS["preset"], "profiles/presets.toml[{}]", issues, "preset entry"):
         if not (_str_list(pcfg.get("mixins")) and pcfg["mixins"]):
             issues.append(("ERROR", loc, "preset must declare a non-empty 'mixins' list of strings"))
@@ -207,15 +233,24 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
         else:
             issues.extend(("ERROR", loc, f"invalid port {cfg['port']!r} (expected integer 1-65535)") for _, cfg, loc in _iter_tables(hosts, _KEYS["garden"], "garden.toml[hosts.{}]", issues, "host entry") if "port" in cfg and not _port_int(cfg["port"]))
     for hdir in _dirs(root / "hosts"):
+        hd: dict | None = None
         if hdir.name != "common" and (hd := _read_toml(hdir / "host.toml", f"hosts/{hdir.name}/host.toml", issues)) is not None:
             if (net := hd.get("network")) is not None:
                 for _, ntbl, loc in _iter_tables({"network": net}, _KEYS["net"], f"hosts/{hdir.name}/host.toml[{{}}]", issues, "'network'"):
                     _check_net(ntbl, loc, "open_tcp_ports", "open_udp_ports", issues, check_ssh=True)
             issues.extend((sev, f"hosts/{hdir.name}/host.toml", msg) for sev, msg in realm.lint_host_realm(hd))
+            if grimoire.is_unified_data(hd) or "host" in hd:
+                issues.extend((sev, f"hosts/{hdir.name}/host.toml", msg) for sev, msg in grimoire.lint_unified_manifest(hd, all_mixins=known_mixins, reserved_repos=ctx.reserved_repos, host_dir=hdir))
+            if grimoire.is_unified_data(hd):
+                htbl = hd["host"]
+                if (harch := htbl.get("arch")) in VALID_ARCHES and isinstance(htbl.get("mixins"), list):
+                    for m in htbl["mixins"]:
+                        if isinstance(m, str) and (mi := all_mixin_info.get(m)) is not None and harch not in mi.arches:
+                            issues.append(("ERROR", f"hosts/{hdir.name}/host.toml", f"[host] mixin '{m}' does not support arch '{harch}' (supported: {', '.join(mi.arches)})"))
         for sev, raw_msg in veil.lint_secrets_dir(hdir):
             subloc, msg = raw_msg.split(": ", 1) if ": " in raw_msg else ("secrets", raw_msg)
             issues.append((sev, f"hosts/{hdir.name}/{subloc}", msg))
-        for fp in _privacy_files(hdir):
+        for fp in _privacy_files(hdir, hd):
             txt = fp.read_text(encoding="utf-8", errors="replace")
             issues.extend(("WARN", str(fp.relative_to(root)), f"possible {lbl} in tracked file (public-repo privacy check)") for lbl, rx in PRIVACY_PATTERNS if rx.search(txt))
     for d in (*_dirs(root / "profiles/mixins"), *_dirs(root / "profiles/hosts")):

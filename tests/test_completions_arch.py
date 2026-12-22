@@ -67,13 +67,34 @@ class TestMultiShellCompletions(unittest.TestCase):
 
             # Top-level subcommands + garden plugins
             top = _vals([], "")
-            for cmd in ("bloom", "garden", "backup", "awaken", "rings", "rewind", "veil", "amber", "bouquet", "wish"):
+            for cmd in ("bloom", "garden", "backup", "awaken", "rings", "rewind", "veil", "amber", "bouquet", "distill", "wish"):
                 self.assertIn(cmd, top)
 
             # Flags & option values
             self.assertIn("--portable", _vals(["init"], "--p"))
             self.assertIn("--probe", _vals(["init"], "--p"))
-            self.assertEqual(_vals(["--host"], ""), ["mybox"])
+            self.assertIn("--unified", _vals(["init"], "--u"))
+            self.assertIn("--classic", _vals(["wish"], "--c"))
+            self.assertIn("--single-file", _vals(["bouquet"], "--s"))
+            for dflag in ("--dry-run", "--show-compiled", "--prune-legacy", "--out", "--json"):
+                self.assertIn(dflag, _vals(["distill"], "--"))
+            self.assertEqual(_vals(["distill", "--out"], ""), [completions.FILE_DIRECTIVE])
+
+            # Pure unified host discovery (no profiles/hosts/<h>/) & junk dir exclusion
+            uni_dir = ctx.garden_root / "hosts" / "unibox"
+            uni_dir.mkdir(parents=True, exist_ok=True)
+            (uni_dir / "host.toml").write_text(
+                '[host]\narch = "amd64"\nmixins = ["base"]\n\n'
+                '[portage]\npackages = ["app-editors/neovim"]\n'
+                '[portage.overlays]\nguru = "https://github.com/gentoo-mirror/guru.git"\n',
+                encoding="utf-8",
+            )
+            (ctx.garden_root / "hosts" / "emptyjunk").mkdir(parents=True, exist_ok=True)
+            self.assertEqual(_vals(["--host"], ""), ["mybox", "unibox"])
+            self.assertEqual(_vals(["init", "--from"], ""), ["mybox", "unibox"])
+            self.assertNotIn("base", _vals(["--host", "unibox", "mix", "add"], ""))
+            self.assertIn("app-editors/neovim", _vals(["--host", "unibox", "mix", "rm"], ""))
+            self.assertEqual(_vals(["--host", "unibox", "mix", "overlay", "rm"], ""), ["guru"])
             self.assertEqual(_vals(["--garden"], ""), [completions.FILE_DIRECTIVE])
             self.assertEqual(_vals(["seed"], ""), [completions.FILE_DIRECTIVE])
             self.assertIn("binpkg,base", _vals(["init", "--mixins"], "binpkg,b"))
@@ -174,9 +195,11 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (["amber", "--file", "/tmp/a.lock", "check", "--strict", "--json"], "amber"),
             (["amber", "sync", "--dry-run", "--force", "--file", "/tmp/a.lock", "--json"], "amber"),
             (["bouquet"], "bouquet"),
-            (["bouquet", "--export", "/tmp/box.tar.gz", "--no-lock", "--json"], "bouquet"),
+            (["bouquet", "--export", "/tmp/box.tar.gz", "--no-lock", "--single-file", "--json"], "bouquet"),
+            (["distill"], "distill"),
+            (["distill", "--dry-run", "--show-compiled", "--prune-legacy", "--out", "/tmp/h.toml", "--json"], "distill"),
             (["wish"], "wish"),
-            (["wish", "newhost", "--preset", "workstation", "--arch", "amd64", "--portable", "--mirror", "tuna", "--with-overlays", "--timezone", "Asia/Tokyo", "--locale", "en_US.UTF-8", "--keymap", "us", "--username", "alice", "--shell", "/usr/bin/fish", "--sudo", "wheel", "--ssh-key", "github:octocat", "--ssh-port", "2222", "--non-interactive", "--force"], "wish"),
+            (["wish", "newhost", "--preset", "workstation", "--arch", "amd64", "--portable", "--mirror", "tuna", "--with-overlays", "--timezone", "Asia/Tokyo", "--locale", "en_US.UTF-8", "--keymap", "us", "--username", "alice", "--shell", "/usr/bin/fish", "--sudo", "wheel", "--ssh-key", "github:octocat", "--ssh-port", "2222", "--classic", "--non-interactive", "--force"], "wish"),
             (["wish", "--host", "newhost", "--binhost", "ustc", "--non-interactive"], "wish"),
             (["bloom"], "bloom"),
             (["bloom", "kernel", "--dry-run", "--diff"], "bloom"),
@@ -201,7 +224,7 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (["seal"], "seal"),
             (["crossdev", "--dry-run"], "crossdev"),
             (["seed", "/tmp/my-blooms", "--name", "my-blooms", "--no-link"], "seed"),
-            (["init", "--host", "myvps", "--portable", "--preset", "custom-preset", "--from", "basebox", "--with-overlays", "--no-binpkg"], "init"),
+            (["init", "--host", "myvps", "--portable", "--preset", "custom-preset", "--from", "basebox", "--with-overlays", "--no-binpkg", "--unified"], "init"),
             (["init", "--host", "livehost", "--probe", "--preset", "desktop"], "init"),
             (["deploy", "root@example.com", "--host", "edge", "--reinstall", "--no-pull-back", "--dry-run"], "deploy"),
             (["mix"], "mix"),
@@ -240,8 +263,15 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
         self.assertEqual((ns_vl.veil_action, ns_vl.name, ns_vl.src_file, ns_vl.recipient), ("seal", "tok", "/tmp/in", "age1abc"))
         ns_am = cli.parse_cli_args(parser, ["amber", "--file", "/tmp/x.lock", "check", "--strict", "--json"])
         self.assertEqual((ns_am.amber_action, ns_am.file, ns_am.strict, ns_am.json), ("check", "/tmp/x.lock", True, True))
-        ns_bq = cli.parse_cli_args(parser, ["bouquet", "--export", "/tmp/out.tar.gz", "--no-lock", "--json"])
-        self.assertEqual((ns_bq.export, ns_bq.no_lock, ns_bq.json), ("/tmp/out.tar.gz", True, True))
+        ns_bq = cli.parse_cli_args(parser, ["bouquet", "--export", "/tmp/out.tar.gz", "--no-lock", "--single-file", "--json"])
+        self.assertEqual((ns_bq.export, ns_bq.no_lock, ns_bq.single_file, ns_bq.json), ("/tmp/out.tar.gz", True, True, True))
+        self.assertFalse(cli.parse_cli_args(parser, ["bouquet"]).single_file)
+        ns_ds = cli.parse_cli_args(parser, ["distill", "--dry-run", "--show-compiled", "--prune-legacy", "--out", "/tmp/x.toml", "--json"])
+        self.assertEqual((ns_ds.dry_run, ns_ds.show_compiled, ns_ds.prune_legacy, ns_ds.out, ns_ds.json), (True, True, True, "/tmp/x.toml", True))
+        self.assertTrue(cli.parse_cli_args(parser, ["init", "--unified"]).unified)
+        self.assertFalse(cli.parse_cli_args(parser, ["init"]).unified)
+        self.assertTrue(cli.parse_cli_args(parser, ["wish", "--classic"]).classic)
+        self.assertFalse(cli.parse_cli_args(parser, ["wish"]).classic)
         ns_ws = cli.parse_cli_args(parser, ["wish", "box1", "--preset", "server", "--mirror", "tuna", "--sudo", "wheel", "--ssh-port", "2222", "--non-interactive"])
         self.assertEqual((ns_ws.wish_host, ns_ws.preset, ns_ws.binhost, ns_ws.sudo, ns_ws.ssh_port, ns_ws.non_interactive), ("box1", "server", "tuna", "wheel", 2222, True))
         ns_ws2 = cli.parse_cli_args(parser, ["wish", "--host", "box2", "--non-interactive"])
@@ -343,6 +373,52 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             self.assertIn("ERROR:hosts/box/veil.pub:1:contains private key material", joined)
             self.assertIn("WARN:hosts/box/secrets/leak.txt:possible RFC1918 LAN IP", joined)
             self.assertIn("WARN:hosts/box/secrets/fake.age:possible RFC1918 LAN IP", joined)
+
+    def test_lint_pure_unified_host_schema_arch_and_source_privacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            garden = make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False)
+            ctx = Context(fw, garden)
+            hdir = garden / "hosts" / "starlight"
+            (hdir / "files").mkdir(parents=True)
+            (hdir / "files" / "custom.conf").write_text("mode = public\n", encoding="utf-8")
+            (hdir / "host.toml").write_text(
+                '[host]\narch = "amd64"\nmixins = ["binpkg", "base", "tools"]\n\n'
+                '[hardware]\ncpu_flags = ["aes", "avx2"]\nmake_jobs = 8\nemerge_jobs = 4\nv3 = true\nbinhost = "ustc"\n\n'
+                '[portage]\npackages = ["app-editors/neovim"]\nexclude = ["net-misc/telnet-bsd"]\n'
+                '[portage.use]\n"media-video/mpv" = ["vaapi", "-dvd"]\n\n'
+                '[services]\nenable = ["sshd"]\n[services.eselect]\npinentry = "pinentry-qt6"\n\n'
+                '[system]\nhostname = "starlight"\ntimezone = "UTC"\n\n'
+                '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n\n'
+                '[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n\n'
+                '[storage]\ntrim = true\n\n'
+                '[etc."sysctl.d/99-uni.conf"]\ncontent = "vm.swappiness = 10\\n"\nmode = "0644"\n\n'
+                '[etc."custom.conf"]\nsource = "files/custom.conf"\n',
+                encoding="utf-8",
+            )
+            self.assertFalse((garden / "profiles" / "hosts" / "starlight").exists())
+            self.assertEqual(mixins.lint_repo(ctx, garden, is_upstream=False), [])
+
+            # Arch mismatch, unknown mixin, forbidden Portage syntax & [etc] source privacy leak caught!
+            (hdir / "files" / "custom.conf").write_text("peer = 192.168.1.77\n", encoding="utf-8")
+            (hdir / "host.toml").write_text(
+                '[host]\narch = "arm64"\nmixins = ["base", "gaming", "no-such-mixin"]\n\n'
+                '[portage]\npackages = ["-bad/pkg"]\n'
+                '[portage.use]\n"*/*" = ["foo"]\n"app-misc/x" = ["VIDEO_CARDS:amdgpu"]\n\n'
+                '[etc."custom.conf"]\nsource = "files/custom.conf"\n'
+                '[etc."inline.conf"]\ncontent = "token = ghp_123456789012345678901234567890\\n"\n',
+                encoding="utf-8",
+            )
+            issues = mixins.lint_repo(ctx, garden, is_upstream=False)
+            joined = "\n".join(f"{sev}:{loc}:{msg}" for sev, loc, msg in issues)
+            self.assertIn("ERROR:hosts/starlight/host.toml:[host] unknown mixin 'no-such-mixin'", joined)
+            self.assertIn("ERROR:hosts/starlight/host.toml:[host] mixin 'gaming' does not support arch 'arm64'", joined)
+            self.assertIn("ERROR:hosts/starlight/host.toml:[portage] invalid package atom '-bad/pkg'", joined)
+            self.assertIn("ERROR:hosts/starlight/host.toml:[portage.use] invalid atom '*/*'", joined)
+            self.assertIn("ERROR:hosts/starlight/host.toml:[portage.use.app-misc/x] invalid USE flags", joined)
+            self.assertIn("WARN:hosts/starlight/files/custom.conf:possible RFC1918 LAN IP", joined)
+            self.assertIn("WARN:hosts/starlight/host.toml:possible secret token", joined)
 
     def test_architecture_acyclic_imports_and_no_cross_module_privates(self) -> None:
         pkg_dir = config.PACKAGE_ROOT

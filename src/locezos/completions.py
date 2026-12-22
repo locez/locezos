@@ -14,6 +14,7 @@ _RING_FILE_RE = re.compile(r"^ring-(\d+)\.json\Z")
 _PVR_RE, _SUF_RE = re.compile(r"^(\d+(?:\.\d+)*)([a-z]?)(.*)"), re.compile(r"_(alpha|beta|pre|rc|p)(\d*)")
 _RANK = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "p": 1}
 _FLAG_RE, _TAG_RE = re.compile(r'<flag\s+name=["\']([^"\']+)["\'][^>]*>(.*?)</flag>', re.S), re.compile(r"<[^>]+>")
+_HOST_TBL_RE = re.compile(r"^\s*(?:\[host(?:\s*\]|\.)|host\s*[=.])", re.M)
 MIX_USE_OPTS = frozenset({"--rm", "-a", "--apply", "-y", "--yes"})
 
 _o = lambda ns, h="", **kw: ((ns,) if isinstance(ns, str) else ns, {**({"help": h} if h else {}), **kw})
@@ -48,7 +49,8 @@ CLI_SCHEMA: dict = {
             "check": _c("Verify garden against locezos.lock", args=[_STRICT, _FILE_S, _JSON_S]),
             "sync": _c("Checkout locked git revisions", args=[_DRY, _f("--force", "Allow dirty tree checkout"), _FILE_S, _JSON_S]),
         }),
-        "bouquet": _c("✿ Render or export a sanitized shareable host bouquet", "amber:cmd_bouquet", [_o("--export", "Export path (dir or .tar.gz)", default=None), _f("--no-lock", "Omit locezos.lock from export"), _JSON]),
+        "bouquet": _c("✿ Render or export a sanitized shareable host bouquet", "amber:cmd_bouquet", [_o("--export", "Export path (dir or .tar.gz)", default=None), _f("--no-lock", "Omit locezos.lock from export"), _f("--single-file", "Export a single distilled host.toml file alongside referenced assets", default=False), _JSON]),
+        "distill": _c("✿ Distill classic host files into single-file host.toml", "grimoire:cmd_distill", [_DRY, _f("--show-compiled", "Preview compiled Portage files"), _f("--prune-legacy", "Remove superseded legacy host files"), _o("--out", "Output path (default: hosts/<host>/host.toml)", default=None), _JSON]),
         "wish": _c("✿ Poetic interactive setup wizard for new hosts", "wish:cmd_wish", [
             _o("wish_host", "Target host name", nargs="?", metavar="host", default=None),
             _o(("-H", "--host"), "Target host name", dest="host", default="_SUPPRESS_"),
@@ -65,6 +67,7 @@ CLI_SCHEMA: dict = {
             _o("--sudo", "Primary user sudo mode", choices=("wheel", "nopasswd", "none"), default=None),
             _o("--ssh-key", "SSH public key or github:<handle>", default=None),
             _o("--ssh-port", "SSH daemon port", type="int", default=None),
+            _f("--classic", "Generate classic multi-file profiles/hosts/<host>/ layout instead of single-file host.toml", default=False),
             _f("--non-interactive", "Skip TUI and cast directly"),
             _f("--force", "Overwrite existing host config"),
         ]),
@@ -91,7 +94,7 @@ CLI_SCHEMA: dict = {
         "seal": _c("✦ Seal /etc/portage & world to /root/", "packages:cmd_seal"),
         "crossdev": _c("Provision or preview crossdev toolchains", "packages:cmd_crossdev", [_DRY]),
         "seed": _c("✦ Seed a standalone personal garden repo", "init_host:cmd_seed", [_o("path", nargs="?"), _o("--name"), _f("--no-link"), _f("--force")]),
-        "init": _c("✦ Scaffold a new host profile & config", "init_host:cmd_init", [_o(("-H", "--host"), dest="init_host"), *_PROV, _o("--from", dest="from_host", default=None), _WOV, _o("--arch", choices=("auto", "amd64", "arm64"), default="auto"), _f("--force")], mutex=[[_f("--v3"), _f("--no-v3")], [_f("--probe"), _f("--portable")]]),
+        "init": _c("✦ Scaffold a new host profile & config", "init_host:cmd_init", [_o(("-H", "--host"), dest="init_host"), *_PROV, _o("--from", dest="from_host", default=None), _WOV, _o("--arch", choices=("auto", "amd64", "arm64"), default="auto"), _f("--unified", "Create a single-file hosts/<host>/host.toml manifest", default=False), _f("--force")], mutex=[[_f("--v3"), _f("--no-v3")], [_f("--probe"), _f("--portable")]]),
         "deploy": _c("✦ Deploy to a remote host over SSH", "deploy:cmd_deploy", [_o("target"), _o(("-H", "--host"), dest="name_host"), _o("--name", dest="alias"), *_PROV, _o("--ssh-key"), _f("--reinstall"), _o("--repo-url"), _o("--garden-url"), _f("--skip-weave"), _f("--no-pull-back"), _YES, _DRY]),
         "mix": _c("✿ Compose mixins, packages, USE, services, network & overlays", "mix:cmd_mix", defaults={"mix_action": "show"}, sub_dest="mix_action", subs={
             "show": _c("Show host composition"), "add": _c("Add mixin(s)/package(s)", args=[_o("targets", nargs="+"), _WOV, _APPLY, _YES]),
@@ -144,9 +147,26 @@ def _resolve_garden(explicit: str | None, fw: str) -> str:
 
 _lines = lambda p: [s for raw in _read(p).splitlines() if (s := raw.strip()) and not s.startswith("#")]
 _grepo = lambda g: ls[0] if (ls := _lines(os.path.join(g, "profiles", "repo_name"))) else "locezos"
-_hosts = lambda g: [h for h in _scan(os.path.join(g, "hosts")) if h != "common"]
+def _read_unified(g: str, h: str) -> dict | None:
+    if not (txt := _read(os.path.join(g, "hosts", h, "host.toml"))) or not _HOST_TBL_RE.search(txt):
+        return None
+    import tomllib
+    try:
+        d = tomllib.loads(txt)
+        return d if isinstance(d.get("host"), dict) else None
+    except ValueError:
+        return None
+def _hosts(g: str) -> list[str]:
+    found = {h for h in _scan(os.path.join(g, "profiles", "hosts")) if h != "common"}
+    for h in _scan(os.path.join(g, "hosts")):
+        if h != "common" and (h in found or _read_unified(g, h) is not None):
+            found.add(h)
+    return sorted(found)
 _mixins = lambda fw, g: sorted(set(_scan(os.path.join(fw, "profiles", "mixins"))) | (set(_scan(os.path.join(g, "profiles", "mixins"))) if g != fw else set()))
-_active = lambda g, h: [ln.split("mixins/", 1)[1] for ln in _lines(os.path.join(g, "profiles", "hosts", h, "parent")) if "mixins/" in ln]
+def _active(g: str, h: str) -> list[str]:
+    if (u := _read_unified(g, h)) is not None:
+        return [str(m) for m in u["host"].get("mixins", ()) if isinstance(m, str)]
+    return [ln.split("mixins/", 1)[1] for ln in _lines(os.path.join(g, "profiles", "hosts", h, "parent")) if "mixins/" in ln]
 _secrets = lambda g, h: [f[:-4] for f in _scan(os.path.join(g, "hosts", h, "secrets"), dirs=False, exts=(".age",))]
 def _rings() -> list[str]:
     rdir = os.path.expanduser(os.environ.get("LOCEZOS_RINGS_DIR", "").strip() or "/var/lib/locezos/rings")
@@ -312,7 +332,7 @@ def _opt_vals(opt: str, cur: str, node: dict, fw: str, g: str, path: list[str]) 
                 elif sec and s.startswith("summary") and "=" in s:
                     out[sec] = s.split("=", 1)[1].strip().strip('"')
         return [(p, d) for p, d in sorted(out.items()) if p.startswith(cur)]
-    if opt in ("-G", "--garden", "--ssh", "--key", "--out-dir", "--file", "--export") or (opt == "--ssh-key" and path != ["wish"]):
+    if opt in ("-G", "--garden", "--ssh", "--key", "--out-dir", "--out", "--file", "--export") or (opt == "--ssh-key" and path != ["wish"]):
         return [(FILE_DIRECTIVE, "")]
     return [(str(c), "") for c in kw["choices"] if str(c).startswith(cur)] if (kw := _vopts(node).get(opt)) and kw.get("choices") else []
 def _cats_short(cur: str) -> list[tuple[str, str]]:
@@ -344,7 +364,12 @@ def compute_completions(prev_tokens: list[str], cur: str, *, framework_root=None
     if path in (["veil", "reveal"], ["veil", "seal"]) and not pos:
         return [(s, "Veil secret") for s in _secrets(g, host) if s.startswith(cur)]
     if path and path[0] == "mix":
-        sub, skip, hp_raw = path[1], {"gentoo", "locezos", _grepo(g)}, lambda: _lines(os.path.join(g, "profiles", "hosts", host, "packages"))
+        sub, skip = path[1], {"gentoo", "locezos", _grepo(g)}
+        def hp_raw() -> list[str]:
+            if (u := _read_unified(g, host)) is not None:
+                pt = u.get("portage") if isinstance(u.get("portage"), dict) else {}
+                return [*(p.split("::", 1)[0] for p in pt.get("packages", ()) if isinstance(p, str)), *(f"-{e}" for e in pt.get("exclude", ()) if isinstance(e, str))]
+            return _lines(os.path.join(g, "profiles", "hosts", host, "packages"))
         if sub == "add":
             if "::" in cur:
                 atom, ovp = cur.split("::", 1)
@@ -377,7 +402,12 @@ def compute_completions(prev_tokens: list[str], cur: str, *, framework_root=None
             known = {p for m in _active(g, host) for p in _mixin_pkgs(fw, g, m)} | {ln for ln in hp_raw() if not ln.startswith("-")}
             return [(a, "Ad-hoc @world") for a in sorted(set(_lines("/var/lib/portage/world")) - known) if not a.startswith("cross-") and a not in set(pos) and a.startswith(cur)]
         if sub == "overlay" and not pos:
-            return [(ov, "Gentoo overlay") for ov in _overlays() if ov.startswith(cur)] if path[2] == "add" else [(f[:-5], "Host overlay") for f in _scan(os.path.join(g, "hosts", host, "repos.conf"), dirs=False, exts=(".conf",)) if f[:-5] not in skip and f[:-5].startswith(cur)]
+            if path[2] == "add":
+                return [(ov, "Gentoo overlay") for ov in _overlays() if ov.startswith(cur)]
+            ovs = {f[:-5] for f in _scan(os.path.join(g, "hosts", host, "repos.conf"), dirs=False, exts=(".conf",))}
+            if (u := _read_unified(g, host)) is not None and isinstance(pt := u.get("portage"), dict) and isinstance(uo := pt.get("overlays"), dict):
+                ovs.update(k for k in uo if isinstance(k, str))
+            return [(o, "Host overlay") for o in sorted(ovs) if o not in skip and o.startswith(cur)]
     pargs = [kw for ns, kw in _nargs(node) if not ns[0].startswith("-")]
     return [(str(c), "") for c in pargs[len(pos)]["choices"] if str(c).startswith(cur)] if len(pos) < len(pargs) and pargs[len(pos)].get("choices") else []
 

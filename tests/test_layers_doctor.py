@@ -507,6 +507,107 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             self.assertIn("realm", pbuf.getvalue())
             self.assertIn("1 encrypted secret(s)", pbuf.getvalue())
 
+    def test_pure_unified_host_eselect_card_status_diff_bloom_and_ai(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fw = make_temp_repo(base / "locezos")
+            (fw / "profiles" / "mixins" / "tools" / "packages").write_text("app-misc/mc\nnet-misc/telnet-bsd\n", encoding="utf-8")
+            garden = make_temp_repo(base / "my-blooms", repo_name="my-blooms", with_mixins=False)
+            hdir = garden / "hosts" / "unibox"
+            (hdir / "files").mkdir(parents=True)
+            script = hdir / "files" / "uni-hook.sh"
+            script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            script.chmod(0o755)
+            (hdir / "host.toml").write_text(
+                '[host]\narch = "arm64"\nmixins = ["binpkg", "base", "tools", "hardening"]\n\n'
+                '[hardware]\nmake_jobs = 4\nemerge_jobs = 2\nbinhost = "ustc"\n\n'
+                '[portage]\npackages = ["app-editors/neovim"]\nexclude = ["net-misc/telnet-bsd"]\n'
+                '[portage.overlays]\nguru = "https://github.com/gentoo-mirror/guru.git"\n'
+                '[portage.use]\n"media-video/mpv" = ["vaapi", "-dvd"]\n\n'
+                '[services]\nenable = ["sshd"]\ndisable = ["fstrim.timer"]\n'
+                '[services.eselect]\npinentry = "pinentry-qt6"\n\n'
+                '[storage]\ntrim = true\n\n'
+                '[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n\n'
+                '[etc."sysctl.d/99-uni.conf"]\ncontent = "vm.swappiness = 10\\n"\nmode = "0644"\n\n'
+                '[etc."uni-hook.sh"]\nsource = "files/uni-hook.sh"\n',
+                encoding="utf-8",
+            )
+            self.assertFalse((garden / "profiles" / "hosts" / "unibox").exists())
+            ctx = Context(fw, garden, portage_dst=base / "etc_portage", etc_manifest_path=base / "managed-etc.json")
+            spec = system.resolve_host(ctx, "unibox")
+            parser = cli.build_parser()
+
+            # inspect_eselect merges [services.eselect] and preserves classic hosts/<h>/eselect entries
+            with mock.patch.object(system, "run", return_value=mock.Mock(returncode=0, stdout="pinentry-curses\n")):
+                es = layers.inspect_eselect(spec)
+            self.assertEqual([(r.module, r.target, r.is_ok) for r in es], [("pinentry", "pinentry-qt6", False)])
+            (hdir / "eselect").write_text("editor /usr/bin/vim\npinentry pinentry-tty\n", encoding="utf-8")
+            with mock.patch.object(system, "run", return_value=mock.Mock(returncode=0, stdout="/usr/bin/vim\n")):
+                es2 = layers.inspect_eselect(spec)
+            self.assertEqual([(r.module, r.target) for r in es2], [("editor", "/usr/bin/vim"), ("pinentry", "pinentry-qt6")])
+            (hdir / "eselect").unlink()
+
+            # [services].disable overrides [storage].trim = true cleanly
+            svc_entries = dict(layers._service_entries(spec, False))
+            self.assertTrue(svc_entries["fstrim.timer"])
+            self.assertFalse(svc_entries["sshd.service"])
+
+            # card, status, diff & bloom --dry-run --diff work seamlessly with zero profiles/hosts/<h>/
+            fake_es = [layers.EselectStatus("pinentry", "pinentry-qt6", "pinentry-qt6", True)]
+            with (
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-editors/neovim"}, set(), [])),
+                mock.patch.object(layers, "_spawn_host_probes", return_value=([], [])),
+                mock.patch.object(layers, "_drain_host_probes", return_value=([], fake_es)),
+            ):
+                cbuf = io.StringIO()
+                with contextlib.redirect_stdout(cbuf):
+                    layers.cmd_card(ctx, parser.parse_args(["--host", "unibox", "card", "--json"]))
+                cdata = json.loads(cbuf.getvalue())
+                self.assertEqual(cdata["host"], "unibox")
+                self.assertEqual(cdata["mixins"], ["binpkg", "base", "tools", "hardening"])
+                self.assertEqual(cdata["eselect"], {"pinentry": "pinentry-qt6"})
+
+                sbuf = io.StringIO()
+                with contextlib.redirect_stdout(sbuf):
+                    layers.cmd_status(ctx, parser.parse_args(["--host", "unibox", "status", "--json"]))
+                sdata = json.loads(sbuf.getvalue())
+                self.assertTrue(sdata["portage_changes"])
+                etc_srcs = {c["src"] for c in sdata["etc_changes"]}
+                self.assertIn("hosts/unibox/host.toml", etc_srcs)
+                self.assertIn("hosts/unibox/files/uni-hook.sh", etc_srcs)
+
+                # AI context snapshot & verify work cleanly on pure unified host
+                snap = ai.collect_context_snapshot(ctx, spec, include_doctor=False, probe_local=False)
+                self.assertEqual(snap["arch"], "arm64")
+                self.assertEqual(snap["packages"]["host_added"], ["app-editors/neovim"])  # type: ignore[index]
+                self.assertEqual(snap["packages"]["host_excluded"], ["net-misc/telnet-bsd"])  # type: ignore[index]
+                self.assertEqual(snap["host_use_rules"], {"media-video/mpv": ["vaapi", "-dvd"]})
+                self.assertIn("guru", snap["overlays"])  # type: ignore[operator]
+                for kw in ("[host]", "[etc", "content", "source"):
+                    self.assertIn(kw, ai.PLACEMENT_CONSTRAINTS["host_toml"])
+
+                vrep = ai.run_verify(ctx, spec, strict_lint=True)
+                self.assertTrue(vrep["ok"], f"verify failed: {vrep}")
+                self.assertTrue(vrep["lint"]["ok"])  # type: ignore[index]
+
+            # diff & bloom --dry-run --diff show compiled portage diff and unified /etc diff
+            dbuf = io.StringIO()
+            with contextlib.redirect_stdout(dbuf):
+                layers.cmd_diff(ctx, parser.parse_args(["--host", "unibox", "diff", "portage"]))
+            self.assertIn("MAKEOPTS=\"-j4 -l4\"", dbuf.getvalue())
+            self.assertIn("mirrors.ustc.edu.cn", dbuf.getvalue())
+
+            bbuf = io.StringIO()
+            with (
+                mock.patch.object(layers, "inspect_services", return_value=[]),
+                mock.patch.object(layers, "inspect_eselect", return_value=fake_es),
+                mock.patch.object(portage, "load_profile_and_world", return_value=({"app-editors/neovim"}, set(), [])),
+                contextlib.redirect_stdout(bbuf),
+            ):
+                layers.cmd_bloom(ctx, parser.parse_args(["--host", "unibox", "bloom", "portage", "--dry-run", "--diff"]))
+            self.assertIn("Inline unified diff", bbuf.getvalue())
+            self.assertIn("MAKEOPTS=\"-j4 -l4\"", bbuf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

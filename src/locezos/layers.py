@@ -14,7 +14,7 @@ import tempfile
 import tomllib
 from typing import Callable
 
-from . import config, portage, realm, system, ui, veil
+from . import config, grimoire, portage, realm, system, ui, veil
 from .context import Context, EselectStatus, EtcChange, HostSpec, KernelStatus, ServiceStatus
 
 ReloadHook = make_dataclass("ReloadHook", [("name", str), ("label", str), ("apply_cmd", tuple[str, ...]), ("validate_cmd", tuple[str, ...] | None, None), ("require_bin", str | None, None), ("require_active_unit", str | None, None), ("require_enabled_or_active_unit", str | None, None)], frozen=True)
@@ -105,18 +105,23 @@ def _service_entries(spec: HostSpec, is_user: bool) -> list[tuple[str, bool]]:
         return entries
     if not cfg.get("storage") or realm.lint_host_realm(cfg):
         return entries
-    return list(dict([*entries, *realm.realm_services(cfg), *system.read_service_map(spec.host_dir / "services").items()]).items())
+    uni = grimoire.extract_service_entries(cfg, user=False) if grimoire.is_unified_data(cfg) else ()
+    return list(dict([*entries, *realm.realm_services(cfg), *system.read_service_map(spec.host_dir / "services").items(), *uni]).items())
 def _svc_rows(entries: list[tuple[str, bool]], is_user: bool, q: dict[str, tuple[str, bool, bool]]) -> list[ServiceStatus]:
     return [ServiceStatus(u, is_user, dis, st, ok := (st not in ("enabled", "enabled-runtime")) if dis else (st in ("enabled", "enabled-runtime", "static")), (rf if ok else False) if not dis else False) for u, dis in entries for st, _, rf in [q[u]]]
 def inspect_services(spec: HostSpec) -> list[ServiceStatus]:
     return [r for u in (False, True) if (e := _service_entries(spec, u)) for r in _svc_rows(e, u, batch_systemd_query([x for x, _ in e], user=u))]
 def _eselect_entries(spec: HostSpec) -> list[tuple[str, str]]:
-    out = []
+    merged: dict[str, str] = {}
     for entry in system.read_entries(spec.host_dir / "eselect"):
         if len(p := entry.split(None, 1)) != 2:
             ui.die(f"invalid eselect entry in {spec.host_dir / 'eselect'}: {entry!r}")
-        out.append((p[0], p[1]))
-    return out
+        merged[p[0]] = p[1]
+    if grimoire.is_unified_host(spec.host_dir):
+        es = (grimoire.load_host_toml(spec.host_dir).get("services") or {}).get("eselect")
+        if isinstance(es, dict):
+            merged.update((str(k), str(v)) for k, v in sorted(es.items()))
+    return list(merged.items())
 def inspect_eselect(spec: HostSpec) -> list[EselectStatus]:
     return [EselectStatus(m, cur := "".join(system.run(["eselect", "--brief", m, "show"], check=False, capture=True).stdout.split()) or "unset", t, cur == t) for m, t in _eselect_entries(spec)]
 def read_live_kernel_config(ctx: Context, *, prefer_running: bool = False) -> tuple[str | None, str | None]:
@@ -354,8 +359,20 @@ def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
 
 def _show_diff_scope(ctx: Context, spec: HostSpec, scope: str) -> None:
     if scope in ("all", "portage"):
-        for src, dst in [(spec.host_dir / fn, ctx.portage_dst / fn) for fn in config.PORTAGE_FILES if (spec.host_dir / fn).is_file()] + [(s, ctx.portage_dst / d / s.relative_to(spec.host_dir / d)) for d in config.PORTAGE_DIRS if (spec.host_dir / d).is_dir() for s in sorted((spec.host_dir / d).rglob("*")) if s.is_file()]:
-            ui.show_unified_diff(ctx, src, dst)
+        covered: set[str] = set()
+        if grimoire.is_unified_host(spec.host_dir):
+            compiled = grimoire.compile_host_manifest(ctx, spec.host, grimoire.load_host_toml(spec.host_dir))
+            ht_lbl = ctx.rel_display(spec.host_dir / "host.toml")
+            for rel, payload in sorted(compiled.portage_files.items()):
+                covered.add(rel)
+                dst = ctx.portage_dst / rel
+                live = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
+                want = payload.decode("utf-8", errors="replace")
+                if live != want:
+                    ui.print_unified_diff(live.splitlines(keepends=True), want.splitlines(keepends=True), str(dst) if dst.is_file() else f"{dst} (missing)", f"{ht_lbl} ({rel})")
+        for rel, src, dst in [(fn, spec.host_dir / fn, ctx.portage_dst / fn) for fn in config.PORTAGE_FILES if (spec.host_dir / fn).is_file()] + [(f"{d}/{s.relative_to(spec.host_dir / d).as_posix()}", s, ctx.portage_dst / d / s.relative_to(spec.host_dir / d)) for d in config.PORTAGE_DIRS if (spec.host_dir / d).is_dir() for s in sorted((spec.host_dir / d).rglob("*")) if s.is_file()]:
+            if rel not in covered:
+                ui.show_unified_diff(ctx, src, dst)
     if scope in ("all", "etc"):
         for ch in plan_etc(ctx, spec):
             if ch.action in ("NEW", "UPDATE") and ch.src is not None:

@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shutil
 
-from . import config, doctor, hardware, layers, mix_ops, mixins as mixin_lib, portage, system, ui
+from . import config, doctor, grimoire, hardware, layers, mix_ops, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 
 PLACEMENT_CONSTRAINTS: dict[str, str] = {
@@ -18,7 +18,7 @@ PLACEMENT_CONSTRAINTS: dict[str, str] = {
     "garden_custom_mixin": "<garden>/profiles/mixins/<custom>/: personal stack shared by 2+ hosts in your garden.",
     "host_profile": "<garden>/profiles/hosts/<host>/{parent,make.defaults,packages,package.use,package.mask}: single-host overrides (no '*/*' or 'USE_EXPAND:').",
     "host_portage": "<garden>/hosts/<host>/{make.conf,repos.conf/,binrepos.conf/,package.accept_keywords/00-overlays}: host Portage config & overlay keywords.",
-    "host_toml": "<garden>/hosts/<host>/host.toml: declarative [system], [users.<name>], [network] (rendered into hardening etc/*.tmpl), and [storage] config.",
+    "host_toml": "<garden>/hosts/<host>/host.toml: single-file unified host manifest ([host], [hardware], [portage], [services], [system], [users.<name>], [network], [storage], and [etc.\"<rel>\"] with inline content or host-relative source); hosts without [host] remain classic multi-file.",
     "hardware_toml": "profiles/hardware.toml (upstream or garden override): declarative hardware init tuning rules.",
     "managed_etc": "hosts/common/etc/ -> mixin/etc/ -> garden common/etc/ -> host/etc/: 4-layer merge tracked in managed-etc.json; never overwrite /etc/gitconfig.",
     "privacy_rule": "Public repos must NEVER contain secrets, private keys, tokens, LAN IPs, MAC addresses, or disk UUIDs.",
@@ -33,26 +33,43 @@ _git_block = lambda ctx, v2: {"garden": _git_summary(ctx.garden_root, v2.get(ctx
 _drift_dict = lambda ctx, st, *, hooks=False: {"portage": st["portage"], "etc": layers.etc_change_dicts(ctx, st["etc"]), **({"etc_hooks": [h.label for h in st["etc_hooks"]]} if hooks else {}), "services_pending": [asdict(r) for r in st["services"] if not r.is_ok], "eselect_pending": [asdict(r) for r in st["eselect"] if not r.is_ok], "kernel_state": st["kernel"].state}
 def collect_context_snapshot(ctx: Context, spec: HostSpec, *, include_doctor: bool = True, probe_local: bool = True) -> dict[str, object]:
     gprocs, fproc = doctor.spawn_probes(ctx, want_git=True, want_failed=include_doctor)
-    host_arch, is_local = mix_ops.detect_host_arch(ctx, spec), spec.host == os.uname().nodename
+    hcfg = system.load_host_config(spec)
+    is_uni = grimoire.is_unified_data(hcfg)
+    host_arch = str(hcfg["host"]["arch"]) if (is_uni and hcfg["host"].get("arch") in config.VALID_ARCHES) else mix_ops.detect_host_arch(ctx, spec)
+    is_local = spec.host == os.uname().nodename
     hw_data: dict[str, object] | None = None
     if probe_local and is_local and system.detect_arch("auto") == (host_arch, True):
         hw = hardware.probe_hardware(host_arch)
         mj, ej = hardware.recommend_portage_jobs(hw.cpu_threads, hw.ram_gib)
         hw_data = {**asdict(hw), "form_factor": hw.form_factor, "recommended_make_jobs": mj, "recommended_emerge_jobs": ej}
-    (host_added, host_excluded), (prof, world, missing) = mix_ops.host_package_state(spec), portage.load_profile_and_world(ctx)
+    if is_uni:
+        pt = hcfg.get("portage") if isinstance(hcfg.get("portage"), dict) else {}
+        host_added = {p.partition("::")[0] for p in (pt.get("packages") or ()) if isinstance(p, str)}
+        host_excluded = {e for e in (pt.get("exclude") or ()) if isinstance(e, str)}
+        use_rules = {str(a): [str(f) for f in fs] for a, fs in sorted((pt.get("use") or {}).items()) if isinstance(fs, list)}
+    else:
+        host_added, host_excluded = mix_ops.host_package_state(spec)
+        use_rules = system.read_use_rules(spec.prof_dir / "package.use")
+    prof, world, missing = portage.load_profile_and_world(ctx)
     etc_vars, st = system.build_etc_template_vars(ctx, spec), layers.inspect_host_state(ctx, spec)
     git_v2, failed = doctor.drain_probes(gprocs, fproc)
     doc_checks = [asdict(c) for c in doctor.run_doctor_checks(ctx, spec, git_outputs=git_v2, failed_units=failed)] if include_doctor else []
+    overlays = {n: {"sync_type": stp, "sync_uri": uri, "source": ctx.rel_display(cf)} for n, (stp, uri, cf) in sorted(mix_ops.declared_overlays(spec).items()) if n not in ctx.reserved_repos}
+    if is_uni and isinstance(pt := hcfg.get("portage"), dict) and isinstance(u_ovs := pt.get("overlays"), dict):
+        ht_src = ctx.rel_display(spec.host_dir / "host.toml")
+        for n, uri in sorted(u_ovs.items()):
+            if isinstance(n, str) and n not in ctx.reserved_repos and isinstance(uri, str):
+                overlays[n] = {"sync_type": "auto" if uri == "auto" else ("rsync" if uri.startswith("rsync://") else "git"), "sync_uri": uri, "source": ht_src}
     return {
         "schema_version": 1, "locezos_version": config.locezos_version(ctx.framework_root), "host": spec.host, "arch": host_arch, "is_local_host": is_local, "is_split_garden": ctx.is_split_garden,
         "paths": {"framework_root": str(ctx.framework_root), "garden_root": str(ctx.garden_root), "host_dir": str(spec.host_dir), "profile_dir": str(spec.prof_dir), "host_toml": str(spec.host_dir / "host.toml"), "etc_manifest": str(ctx.etc_manifest_path)},
         "hardware": hw_data, "active_mixins": system.active_mixin_names(spec),
         "available_mixins": {n: {"tier": i.tier, "source": i.source, "arches": list(i.arches), "overlays": list(i.overlays), "binpkg_friendly": i.binpkg_friendly, "overrides_upstream": i.overrides_upstream, "summary": i.summary} for n, i in sorted(mixin_lib.discover_mixins(ctx).items())},
         "packages": {"host_added": sorted(host_added), "host_excluded": sorted(host_excluded), "inherited_count": len(mix_ops.inherited_mixin_packages(spec)), "profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing": missing, "adhoc_world": portage.world_breakdown(prof, world)[2]},
-        "host_use_rules": system.read_use_rules(spec.prof_dir / "package.use"),
+        "host_use_rules": use_rules,
         "services": {k: [{"unit": u, "disabled": d} for u, d in system.collect_service_entries(spec, fn)] for k, fn in (("system", "services"), ("user", "user-services"))},
-        "network": {"host_toml": system.load_host_config(spec).get("network", {}), "effective_ssh_port": int(etc_vars["ssh_port"]), "effective_tcp_ports": [p.strip() for p in etc_vars["tcp_ports"].split(",") if p.strip()], "effective_forward_policy": etc_vars["fwd_policy"]},
-        "overlays": {n: {"sync_type": stp, "sync_uri": uri, "source": ctx.rel_display(cf)} for n, (stp, uri, cf) in sorted(mix_ops.declared_overlays(spec).items()) if n not in ctx.reserved_repos},
+        "network": {"host_toml": hcfg.get("network", {}), "effective_ssh_port": int(etc_vars["ssh_port"]), "effective_tcp_ports": [p.strip() for p in etc_vars["tcp_ports"].split(",") if p.strip()], "effective_forward_policy": etc_vars["fwd_policy"]},
+        "overlays": dict(sorted(overlays.items())),
         "drift": _drift_dict(ctx, st), "doctor": doc_checks, "git": _git_block(ctx, git_v2), "placement_rules": PLACEMENT_CONSTRAINTS,
     }
 

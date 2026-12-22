@@ -21,7 +21,7 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from helpers import make_host_ctx
-from locezos import amber, config, system, ui
+from locezos import amber, config, grimoire, system, ui
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -462,6 +462,150 @@ class TestBouquet(unittest.TestCase):
             out = json.loads(buf.getvalue())
             self.assertEqual(out["dest"], str(dest))
             self.assertTrue((dest / "BOUQUET.md").is_file())
+
+    def test_pure_unified_host_amber_digest_lock_and_bouquet_export_privacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx = make_host_ctx(base, "classic", arch="amd64", split=True)
+            # Create a pure unified arm64 host (NO profiles/hosts/unibox/ directory!)
+            hdir = ctx.garden_root / "hosts" / "unibox"
+            (hdir / "files").mkdir(parents=True)
+            (hdir / "secrets").mkdir(parents=True)
+            (hdir / "secrets" / "db.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n", encoding="utf-8")
+            (hdir / "veil.pub").write_text("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n", encoding="utf-8")
+            asset = hdir / "files" / "asset.conf"
+            asset.write_text("# public asset\nmode = clean\n", encoding="utf-8")
+            (hdir / "files" / "private.key").write_text("-----BEGIN PRIVATE KEY-----\nsecret\n", encoding="utf-8")
+            (hdir / "host.toml").write_text(
+                '[host]\narch = "arm64"\nmixins = ["base", "tools", "hardening"]\n\n'
+                '[hardware]\nmake_jobs = 4\nemerge_jobs = 2\nbinhost = "ustc"\n\n'
+                '[portage]\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\nexclude = ["net-misc/telnet-bsd"]\n'
+                '[portage.overlays]\nguru = "https://user:pass@github.com/gentoo-mirror/guru.git"\n\n'
+                '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n'
+                'ssh_keys = ["github:alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey alice@box"]\n\n'
+                '[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n\n'
+                '[etc."sysctl.d/99-u.conf"]\ncontent = "vm.swappiness = 10\\n"\nmode = "0644"\n\n'
+                '[etc."asset.conf"]\nsource = "files/asset.conf"\n\n'
+                '[etc."tls/private.key"]\nsource = "files/private.key"\n',
+                encoding="utf-8",
+            )
+            self.assertFalse((ctx.garden_root / "profiles" / "hosts" / "unibox").exists())
+            repos_root, _ = _make_fake_repos(base)
+
+            # build_amber_lock discovers pure unified host, arch, mixins, overlay & deterministic digest
+            lock = amber.build_amber_lock(ctx, portage_repos_root=repos_root)
+            self.assertIn("unibox", lock["hosts"])
+            self.assertEqual(lock["hosts"]["unibox"]["arch"], "arm64")
+            self.assertEqual(lock["hosts"]["unibox"]["mixins"], ["base", "tools", "hardening"])
+            self.assertEqual(len(lock["hosts"]["unibox"]["digest"]), 64)
+            self.assertEqual(lock["overlays"]["guru"]["uri"], "https://github.com/gentoo-mirror/guru.git")
+            lp = amber.default_lock_path(ctx)
+            lp.write_text(amber.serialize_amber_lock(lock), encoding="utf-8")
+            self.assertEqual(amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root), [])
+
+            # Tampering [etc] source file invalidates host_recipe_digest & amber check
+            asset.write_text("# public asset\nmode = changed\n", encoding="utf-8")
+            drifts = amber.check_amber_lock(ctx, lp, portage_repos_root=repos_root)
+            self.assertTrue(any(d["scope"] == "hosts" and d["key"] == "unibox.digest" for d in drifts))
+            asset.write_text("# public asset\nmode = clean\n", encoding="utf-8")
+
+            # collect_bouquet reads arch, mixins, packages, binhost & badges cleanly
+            spec = system.resolve_host(ctx, "unibox")
+            bq = amber.collect_bouquet(ctx, spec, portage_repos_root=repos_root)
+            self.assertEqual(bq["arch"], "arm64")
+            self.assertEqual(bq["binhost"], "ustc")
+            self.assertEqual(bq["badges"], ["binpkg", "hardening", "veil"])
+            self.assertEqual(bq["packages"], {"declared": 3, "inherited": 2, "host_added": 2, "host_excluded": 1})
+            self.assertEqual(bq["amber"]["status"], "locked")
+
+            # export_bouquet copies host.toml + [etc] source + veil.pub, strips secrets/private keys/raw SSH keys/URL creds
+            out_dir = base / "uni-bouquet"
+            res = amber.export_bouquet(ctx, spec, out_dir, include_lock=True, portage_repos_root=repos_root)
+            self.assertTrue(res["single_file"])
+            self.assertFalse((out_dir / "profiles").exists())
+            self.assertFalse((out_dir / "hosts" / "unibox" / "secrets").exists())
+            self.assertFalse((out_dir / "hosts" / "unibox" / "files" / "private.key").exists())
+            self.assertTrue((out_dir / "hosts" / "unibox" / "files" / "asset.conf").is_file())
+            self.assertTrue((out_dir / "hosts" / "unibox" / "veil.pub").is_file())
+            exp_ht = tomllib.loads((out_dir / "hosts" / "unibox" / "host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(exp_ht["host"], {"arch": "arm64", "mixins": ["base", "tools", "hardening"]})
+            self.assertEqual(exp_ht["portage"]["overlays"]["guru"], "https://github.com/gentoo-mirror/guru.git")
+            self.assertEqual(exp_ht["users"]["alice"]["ssh_keys"], ["github:alice"])
+            self.assertIn("asset.conf", exp_ht["etc"])
+            self.assertNotIn("tls/private.key", exp_ht["etc"])
+
+            # Privacy leak in [etc] source file aborts export with ZERO partial output (dir & tar.gz)
+            asset.write_text("endpoint = 192.168.1.42\n", encoding="utf-8")
+            for bad_dest in (base / "leak-src-dir", base / "leak-src.tar.gz"):
+                with self.assertRaisesRegex(ValueError, "privacy guard.*RFC1918 LAN IP"):
+                    amber.export_bouquet(ctx, spec, bad_dest, portage_repos_root=repos_root)
+                self.assertFalse(bad_dest.exists())
+            asset.write_text("# public asset\nmode = clean\n", encoding="utf-8")
+
+            # Privacy leak in inline [etc] inside host.toml aborts export with ZERO partial output
+            orig_ht = (hdir / "host.toml").read_text(encoding="utf-8")
+            (hdir / "host.toml").write_text(orig_ht + '\n[etc."leak.conf"]\ncontent = "token = ghp_123456789012345678901234567890\\n"\n', encoding="utf-8")
+            bad_inline = base / "leak-inline.tar.gz"
+            with self.assertRaisesRegex(ValueError, "privacy guard.*secret token"):
+                amber.export_bouquet(ctx, spec, bad_inline, portage_repos_root=repos_root)
+            self.assertFalse(bad_inline.exists())
+
+    def test_bouquet_single_file_distills_classic_host_and_sanitizes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx = make_host_ctx(base, "mybox", arch="amd64", split=True)
+            hdir = ctx.garden_root / "hosts" / "mybox"
+            pdir = ctx.garden_root / "profiles" / "hosts" / "mybox"
+            (pdir / "packages").write_text("app-misc/jq\n-net-misc/telnet-bsd\n", encoding="utf-8")
+            (hdir / "services").write_text("sshd.service\n", encoding="utf-8")
+            (hdir / "eselect").write_text("pinentry pinentry-qt6\n", encoding="utf-8")
+            (hdir / "veil.pub").write_text("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n", encoding="utf-8")
+            (hdir / "secrets").mkdir()
+            (hdir / "secrets" / "tok.age").write_text("-----BEGIN AGE ENCRYPTED FILE-----\n", encoding="utf-8")
+            (hdir / "etc" / "tls").mkdir(parents=True)
+            (hdir / "etc" / "tls" / "server.key").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+            (hdir / "etc" / "small.conf").write_text("small = true\n", encoding="utf-8")
+            (hdir / "etc" / "large.conf").write_text("".join(f"line_{i} = {i}\n" for i in range(25)), encoding="utf-8")
+            (hdir / "host.toml").write_text(
+                '[network]\nssh_port = 2222\n\n'
+                '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n'
+                'password = "secret"\n'
+                'ssh_keys = ["github:alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey alice@box"]\n\n'
+                '[secrets]\nkey = "sk-abcdef01234567890123456789"\n',
+                encoding="utf-8",
+            )
+
+            dest_dir = base / "single-dir"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                amber.cmd_bouquet(ctx, argparse.Namespace(host="mybox", export=str(dest_dir), no_lock=True, single_file=True, json=True))
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["single_file"])
+            self.assertFalse((dest_dir / "profiles").exists())
+            self.assertFalse((dest_dir / "hosts" / "mybox" / "secrets").exists())
+            self.assertFalse((dest_dir / "hosts" / "mybox" / "etc" / "tls" / "server.key").exists())
+            self.assertFalse((dest_dir / "hosts" / "mybox" / "etc" / "small.conf").exists())
+            self.assertTrue((dest_dir / "hosts" / "mybox" / "etc" / "large.conf").is_file())
+            self.assertTrue((dest_dir / "hosts" / "mybox" / "veil.pub").is_file())
+
+            distilled_ht = tomllib.loads((dest_dir / "hosts" / "mybox" / "host.toml").read_text(encoding="utf-8"))
+            self.assertTrue(grimoire.is_unified_data(distilled_ht))
+            self.assertEqual(distilled_ht["host"]["mixins"], ["base", "tools"])
+            self.assertEqual(distilled_ht["portage"]["packages"], ["app-misc/jq"])
+            self.assertEqual(distilled_ht["portage"]["exclude"], ["net-misc/telnet-bsd"])
+            self.assertEqual(distilled_ht["services"]["eselect"], {"pinentry": "pinentry-qt6"})
+            self.assertEqual(distilled_ht["users"]["alice"], {"groups": ["wheel"], "shell": "/usr/bin/fish", "ssh_keys": ["github:alice"], "sudo": "wheel"})
+            self.assertNotIn("secrets", distilled_ht)
+            self.assertEqual(distilled_ht["etc"]["small.conf"]["content"], "small = true\n")
+            self.assertEqual(distilled_ht["etc"]["large.conf"], {"source": "etc/large.conf"})
+            self.assertNotIn("tls/server.key", distilled_ht["etc"])
+
+            # Leak in source-referenced large.conf aborts single-file export with zero partial output
+            (hdir / "etc" / "large.conf").write_text("".join(f"line_{i} = {i}\n" for i in range(25)) + "gw = 10.20.30.40\n", encoding="utf-8")
+            bad_tar = base / "single-leak.tar.gz"
+            with self.assertRaisesRegex(ValueError, "privacy guard.*RFC1918 LAN IP"):
+                amber.export_bouquet(ctx, system.resolve_host(ctx, "mybox"), bad_tar, include_lock=False, single_file=True)
+            self.assertFalse(bad_tar.exists())
 
 
 class TestBootstrapScript(unittest.TestCase):
