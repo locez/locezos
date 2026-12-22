@@ -11,8 +11,9 @@ import tomllib
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
-from locezos import cli, complete_engine, completions, config, mixins
+from locezos import cli, complete_engine, completions, config, mixins, portage
 from locezos.context import Context
 
 from helpers import make_host_ctx, make_temp_repo
@@ -86,6 +87,15 @@ class TestMultiShellCompletions(unittest.TestCase):
             self.assertIn("gui-wm/gamescope", _vals(["--host", "mybox", "mix", "pick", "gaming"], ""))
             self.assertIn("network", _vals(["--host", "mybox", "mix", "ui"], ""))
             self.assertEqual(_vals(["--host", "mybox", "mix", "overlay", "rm"], ""), ["guru"])
+
+            # mix use <atom> completes real supported USE flags (both positive and -negated!)
+            with mock.patch.object(
+                portage,
+                "query_package_use_flags",
+                return_value=[("dvd", True, "DVD playback"), ("vaapi", False, "VA-API decode")],
+            ):
+                self.assertEqual(_vals(["mix", "use", "media-video/mpv"], "va"), ["vaapi"])
+                self.assertIn("-dvd", _vals(["mix", "use", "media-video/mpv"], "-dv"))
 
             # Formatter: bash strips descriptions, fish/zsh preserve tab-separated descriptions
             sample = [("bloom", "Transform layers"), ("card", "Show card")]

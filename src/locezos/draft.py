@@ -270,18 +270,21 @@ class HostDraft:
         self.overlay_pkg_kw.pop(atom, None)
         return f"Removed host package '{atom}' (draft)"
 
-    def set_use_flags(self, atom: str, raw_flags: str) -> tuple[bool, str]:
+    def set_use_flags(self, atom: str, raw_flags: str, *, replace: bool = False) -> tuple[bool, str]:
         atom = atom.strip()
         if atom.startswith("*/*") or atom.startswith("-") or not config.ATOM_RE.match(atom):
             return False, "Invalid atom (profile package.use expects 'cat/pkg', no '*/*')"
         flags = raw_flags.split()
         if not flags:
+            if replace:
+                self.use_rules.pop(atom, None)
+                return True, f"Cleared USE overrides for '{atom}' (draft)"
             return False, "Specify at least one USE flag (e.g. 'vaapi -dvd')"
         for fl in flags:
             if ":" in fl or not config.USE_FLAG_RE.match(fl):
                 return False, f"Invalid USE flag '{fl}' (no USE_EXPAND ':' syntax in profile)"
         by_base: dict[str, str] = {}
-        for f in [*self.use_rules.get(atom, []), *flags]:
+        for f in [*([] if replace else self.use_rules.get(atom, [])), *flags]:
             by_base[f.lstrip("-")] = f
         self.use_rules[atom] = [by_base[k] for k in sorted(by_base)]
         return True, f"Set USE: {atom} {' '.join(self.use_rules[atom])} (draft)"

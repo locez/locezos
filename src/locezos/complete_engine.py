@@ -14,7 +14,7 @@ import shutil
 import socket
 import subprocess
 
-from . import cli_parser, config
+from . import cli_parser, config, portage
 
 FILE_DIRECTIVE = "__file__"
 
@@ -358,6 +358,22 @@ def _complete_mix_rm(fw: Path, garden: Path, host: str, used: set[str], cur: str
     return items
 
 
+def _complete_mix_use_flags(pos_args: list[str], cur: str) -> list[tuple[str, str]]:
+    atom = pos_args[0]
+    used_bases = {f.lstrip("-") for f in pos_args[1:]}
+    want_neg = cur.startswith("-")
+    base_prefix = cur.lstrip("-")
+    items: list[tuple[str, str]] = []
+    for flag, d_on, desc in portage.query_package_use_flags(atom):
+        if flag in used_bases or not flag.startswith(base_prefix):
+            continue
+        val = f"-{flag}" if want_neg else flag
+        d_tag = "default:on" if d_on else "default:off"
+        label = f"{desc} ({d_tag})" if desc else d_tag
+        items.append((val, label))
+    return items
+
+
 def compute_completions(
     prev_tokens: list[str],
     cur: str,
@@ -384,9 +400,12 @@ def compute_completions(
         vals = _complete_option_value(opt_name, val_part, active_p, fw, garden)
         return [(f"{opt_name}={v}", d) if v != FILE_DIRECTIVE else (v, d) for v, d in vals]
 
-    # 2. Flag names when cur starts with '-'
+    # 2. Flag names when cur starts with '-' (for 'mix use <atom> -flag', also include negated USE flags)
     if cur.startswith("-"):
-        return _complete_flags(active_p, cur, used_opts)
+        flags = _complete_flags(active_p, cur, used_opts)
+        if cmd_path == ["mix", "use"] and pos_args and not cur.startswith("--"):
+            return [*_complete_mix_use_flags(pos_args, cur), *flags]
+        return flags
 
     # 3. Subcommand completion when active parser has subparsers
     sub = _subparser_action(active_p)
@@ -431,11 +450,13 @@ def compute_completions(
         items = [(v, d) for v, d in views if v.startswith(cur)]
         items.extend((m, "Customize mixin") for m in _list_mixins(fw, garden) if m.startswith(cur))
         return items
-    if cmd_path == ["mix", "use"] and not pos_args:
-        if "/" in cur:
-            cat, pkg = cur.split("/", 1)
-            return _eix_cat_pkg(cat, pkg)
-        return _categories_and_short_pkgs(cur)
+    if cmd_path == ["mix", "use"]:
+        if not pos_args:
+            if "/" in cur:
+                cat, pkg = cur.split("/", 1)
+                return _eix_cat_pkg(cat, pkg)
+            return _categories_and_short_pkgs(cur)
+        return _complete_mix_use_flags(pos_args, cur)
     if cmd_path == ["mix", "service"]:
         if not pos_args:
             opts = [

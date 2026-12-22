@@ -6,10 +6,13 @@ import filecmp
 import fnmatch
 import os
 import shutil
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from . import config, system, ui
 from .context import Context, HostSpec
+
+_USE_DESC_CACHE: dict[str, str] | None = None
 
 PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "mixins.toml", "hardware.toml", "README.md")
 
@@ -252,6 +255,78 @@ def preserved_rebuild_atoms() -> list[str]:
     """Return @preserved-rebuild package atoms via Portage API (fast, no emerge fork)."""
     res = _portage_set_query("preserved-rebuild")
     return sorted(str(a) for a in res[0]) if res is not None else []
+
+
+def _load_global_use_desc(gentoo_loc: Path) -> dict[str, str]:
+    global _USE_DESC_CACHE
+    if _USE_DESC_CACHE is not None:
+        return _USE_DESC_CACHE
+    desc: dict[str, str] = {}
+    ud = gentoo_loc / "profiles" / "use.desc"
+    if ud.is_file():
+        for raw in ud.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or " - " not in line:
+                continue
+            k, v = line.split(" - ", 1)
+            desc[k.strip()] = v.strip()
+    _USE_DESC_CACHE = desc
+    return desc
+
+
+def _parse_metadata_use_desc(meta_path: Path) -> dict[str, str]:
+    if not meta_path.is_file():
+        return {}
+    try:
+        root = ET.fromstring(meta_path.read_text(encoding="utf-8", errors="replace"))
+    except ET.ParseError:
+        return {}
+    out: dict[str, str] = {}
+    for el in root.findall("./use/flag"):
+        name = (el.attrib.get("name") or "").strip()
+        if name:
+            out[name] = " ".join("".join(el.itertext()).split())
+    return out
+
+
+def query_package_use_flags(atom: str) -> list[tuple[str, bool, str]]:
+    """Query supported feature USE flags for `cat/pkg` via Portage API + metadata.xml + use.desc.
+
+    Returns sorted `[(flag_name, default_enabled, description)]` excluding USE_EXPAND flags.
+    Returns `[]` if Portage API is unavailable or the package cannot be resolved.
+    """
+    try:
+        import portage as portage_api
+
+        settings = portage_api.config()
+        db = portage_api.db["/"]["porttree"].dbapi
+        cpv = db.xmatch("bestmatch-visible", atom)
+        if not cpv:
+            matches = db.xmatch("match-all", atom)
+            cpv = matches[-1] if matches else ""
+        if not cpv:
+            return []
+
+        iuse_raw, repo_name = db.aux_get(cpv, ["IUSE", "repository"])
+        expand_prefixes = tuple(f"{p.lower()}_" for p in settings.get("USE_EXPAND", "").split() if p)
+
+        repo_loc = Path(db.repositories[repo_name].location) if repo_name in db.repositories else None
+        gentoo_loc = Path(db.repositories["gentoo"].location) if "gentoo" in db.repositories else None
+        base_atom = atom.split("::", 1)[0]
+        local_desc = _parse_metadata_use_desc(repo_loc / base_atom / "metadata.xml") if repo_loc else {}
+        global_desc = _load_global_use_desc(gentoo_loc) if gentoo_loc else {}
+
+        flags: dict[str, tuple[bool, str]] = {}
+        for tok in iuse_raw.split():
+            default_on = tok.startswith("+")
+            name = tok.lstrip("+-")
+            if not name or (expand_prefixes and name.startswith(expand_prefixes)):
+                continue
+            desc = local_desc.get(name) or global_desc.get(name) or ""
+            flags[name] = (default_on, desc)
+        return [(name, d_on, desc) for name, (d_on, desc) in sorted(flags.items())]
+    except Exception:
+        return []
 
 
 def load_profile_and_world(ctx: Context) -> tuple[set[str] | None, set[str], list[str]]:

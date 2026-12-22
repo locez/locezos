@@ -5,7 +5,7 @@ from __future__ import annotations
 import curses
 import unicodedata
 
-from . import mix_ops
+from . import mix_ops, portage
 from .context import Context
 from .draft import HostDraft
 
@@ -214,6 +214,158 @@ def review_save_modal(stdscr, draft: HostDraft) -> tuple[str, str | None]:
             return "save_apply", None
         if ch in ("\x1b", "c", "C", "q", "Q"):
             return "cancel", None
+
+
+def cycle_use_override(cur: bool | None, default_on: bool) -> bool | None:
+    """Smart 3-state USE toggle: first Space tap always flips away from ebuild default."""
+    if default_on:
+        return False if cur is None else (True if cur is False else None)
+    return True if cur is None else (False if cur is True else None)
+
+
+def pick_use_flags_modal(
+    stdscr,
+    atom: str,
+    current_flags: list[str],
+    available_flags: list[tuple[str, bool, str]] | None = None,
+) -> list[str] | None:
+    """Interactive multi-choice USE flag picker with live filter & real Gentoo descriptions.
+
+    Returns updated sorted flag list (`[]` means clear all overrides), or `None` on cancel.
+    Falls back to manual text prompt if Portage cannot resolve IUSE flags for `atom`.
+    """
+    avail = available_flags if available_flags is not None else portage.query_package_use_flags(atom)
+    if not avail:
+        cur_str = " ".join(current_flags)
+        val = prompt_text(stdscr, f"USE flags for {atom}", "Space-separated flags (e.g. 'vaapi -dvd'):", initial=cur_str)
+        return None if val is None else val.split()
+
+    overrides: dict[str, bool] = {}
+    for fl in current_flags:
+        if fl.startswith("-"):
+            overrides[fl[1:]] = False
+        elif fl:
+            overrides[fl] = True
+
+    avail_map = {name: (d_on, desc) for name, d_on, desc in avail}
+    # Preserve any pre-existing custom flags not listed in feature IUSE
+    extra_flags = [(name, False, "(existing host override)") for name in sorted(overrides) if name not in avail_map]
+    orig_overridden = set(overrides)
+    all_rows = sorted(
+        [*avail, *extra_flags],
+        key=lambda r: (r[0] not in orig_overridden, r[0]),
+    )
+
+    rows, cols = stdscr.getmaxyx()
+    bw = min(cols - 4, 96)
+    bh = min(rows - 4, 24)
+    by = max(1, (rows - bh) // 2)
+    bx = max(1, (cols - bw) // 2)
+
+    cursor = 0
+    scroll = 0
+    flt = ""
+    filtering = False
+
+    while True:
+        q = flt.lower()
+        shown = [r for r in all_rows if not q or q in r[0].lower() or q in r[2].lower()]
+        cursor = max(0, min(cursor, len(shown) - 1)) if shown else 0
+        list_h = max(1, bh - 6)
+        if cursor < scroll:
+            scroll = cursor
+        elif cursor >= scroll + list_h:
+            scroll = cursor - list_h + 1
+
+        win = curses.newwin(bh, bw, by, bx)
+        win.keypad(True)
+        win.box()
+
+        ov_count = len(overrides)
+        hdr = f"✿ USE Flags · {atom} ({len(shown)}/{len(all_rows)} flags · {ov_count} override(s))"
+        safe_add(win, 1, 2, hdr, curses.color_pair(1) | curses.A_BOLD)
+        if filtering or flt:
+            safe_add(win, 2, 2, f"Filter: / {flt}{'▏' if filtering else ''}", curses.color_pair(5) | curses.A_BOLD)
+        else:
+            safe_add(win, 2, 2, "[+] enable  [-] disable  [·] ebuild default  (/ filter · t manual)", curses.color_pair(6))
+        safe_add(win, 3, 1, "─" * (bw - 2), curses.color_pair(1))
+
+        if not shown:
+            safe_add(win, 5, 3, "(No matching USE flags — press Esc to clear filter)", curses.color_pair(3))
+        else:
+            for i in range(list_h):
+                idx = scroll + i
+                if idx >= len(shown):
+                    break
+                name, d_on, desc = shown[idx]
+                st = overrides.get(name)
+                if st is True:
+                    mark, cpair = "[+]", 2
+                elif st is False:
+                    mark, cpair = "[-]", 4
+                else:
+                    mark, cpair = "[·]", (5 if d_on else 6)
+                def_tag = "(+)" if d_on else "   "
+                is_cur = idx == cursor
+                line = f"{'▸' if is_cur else ' '} {mark} {name:<18} {def_tag} {desc}"
+                attr = (curses.color_pair(7) | curses.A_BOLD) if is_cur else curses.color_pair(cpair)
+                safe_add(win, 4 + i, 2, pad(line, bw - 4), attr)
+
+        footer = (
+            " Type to filter · Enter: done · Esc: clear"
+            if filtering
+            else " Space: toggle [+/-] · d: reset default · /: filter · t: manual · Enter: apply · Esc: cancel"
+        )
+        safe_add(win, bh - 2, 2, clip(footer, bw - 4), curses.color_pair(3))
+        win.refresh()
+
+        ch = win.get_wch()
+        if filtering:
+            if ch in ("\n", "\r", curses.KEY_ENTER):
+                filtering = False
+            elif ch == "\x1b":
+                filtering = False
+                flt = ""
+                cursor = 0
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                flt = flt[:-1]
+                cursor = 0
+            elif isinstance(ch, str) and ch.isprintable():
+                flt += ch
+                cursor = 0
+            continue
+
+        if ch in (curses.KEY_UP, "k"):
+            cursor = max(0, cursor - 1)
+        elif ch in (curses.KEY_DOWN, "j"):
+            cursor = min(max(0, len(shown) - 1), cursor + 1)
+        elif ch == curses.KEY_PPAGE:
+            cursor = max(0, cursor - 10)
+        elif ch == curses.KEY_NPAGE:
+            cursor = min(max(0, len(shown) - 1), cursor + 10)
+        elif ch == "/":
+            filtering = True
+        elif ch == " " and shown:
+            name, d_on, _ = shown[cursor]
+            nxt = cycle_use_override(overrides.get(name), d_on)
+            if nxt is None:
+                overrides.pop(name, None)
+            else:
+                overrides[name] = nxt
+        elif ch in ("d", "D") and shown:
+            overrides.pop(shown[cursor][0], None)
+        elif ch in ("t", "T"):
+            cur_list = [k if v else f"-{k}" for k, v in sorted(overrides.items())]
+            val = prompt_text(stdscr, f"USE flags for {atom}", "Space-separated flags (e.g. 'vaapi -dvd'):", initial=" ".join(cur_list))
+            return None if val is None else val.split()
+        elif ch in ("\n", "\r", curses.KEY_ENTER):
+            return [k if v else f"-{k}" for k, v in sorted(overrides.items())]
+        elif ch in ("\x1b", "q", "Q"):
+            if flt:
+                flt = ""
+                cursor = 0
+            else:
+                return None
 
 
 def confirm_quit_modal(stdscr, draft: HostDraft) -> str:

@@ -222,6 +222,22 @@ class TestMixAndStudio(unittest.TestCase):
             self.assertEqual(mix_tui_modals.clip("你好世界", 5), "你好…")
             self.assertEqual(mix_tui_modals.clip("abc", 10), "abc")
 
+            # Smart 3-state USE picker cycle always flips away from ebuild default on first Space
+            self.assertEqual(mix_tui_modals.cycle_use_override(None, default_on=True), False)
+            self.assertEqual(mix_tui_modals.cycle_use_override(False, default_on=True), True)
+            self.assertEqual(mix_tui_modals.cycle_use_override(True, default_on=True), None)
+            self.assertEqual(mix_tui_modals.cycle_use_override(None, default_on=False), True)
+            self.assertEqual(mix_tui_modals.cycle_use_override(True, default_on=False), False)
+            self.assertEqual(mix_tui_modals.cycle_use_override(False, default_on=False), None)
+
+            # metadata.xml parser preserves inline <pkg> text cleanly
+            meta = Path(tmp) / "metadata.xml"
+            meta.write_text(
+                "<pkgmetadata><use><flag name='archive'>Support via <pkg>app-arch/libarchive</pkg></flag></use></pkgmetadata>",
+                encoding="utf-8",
+            )
+            self.assertEqual(portage._parse_metadata_use_desc(meta), {"archive": "Support via app-arch/libarchive"})
+
 
 if __name__ == "__main__":
     unittest.main()

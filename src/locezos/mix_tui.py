@@ -491,14 +491,11 @@ class MixStudioApp:
         stdscr.refresh()
 
     def _edit_use_flow(self, stdscr, atom: str) -> None:
-        cur = " ".join(self.draft.use_rules.get(atom, []))
-        val = modals.prompt_text(stdscr, f"USE flags for {atom}", "Space-separated flags (e.g. 'vaapi -dvd'):", initial=cur)
-        if val is None:
+        cur = self.draft.use_rules.get(atom, [])
+        chosen = modals.pick_use_flags_modal(stdscr, atom, cur)
+        if chosen is None:
             return
-        if not val:
-            self.status_msg = self.draft.remove_use_rule(atom)
-            return
-        _, msg = self.draft.set_use_flags(atom, val)
+        _, msg = self.draft.set_use_flags(atom, " ".join(chosen), replace=True)
         self.status_msg = msg
 
     def _switch_tab(self, tab_idx: int) -> None:
