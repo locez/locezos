@@ -31,7 +31,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = ["fstrim.timer", "systemd-timesyncd.service"]
-summary = "OS, Portage & shell essentials (fish, helix, tmux, git, rg, qlist)"
+summary = "OS, Portage & shell essentials (fish, helix, tmux, git, rg)"
 
 [tools]
 tier = "core"
@@ -39,7 +39,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Interactive CLI, archive & net tools (bat, eza, btop, fzf, atuin, 7zip)"
+summary = "Interactive CLI & net tools (bat, eza, btop, fzf, atuin)"
 
 [gentoo-dev]
 tier = "core"
@@ -78,8 +78,8 @@ tier = "desktop"
 arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
-services = ["NetworkManager.service", "bluetooth.service", "power-profiles-daemon.service", "sddm.service"]
-summary = "KDE Plasma Wayland, PipeWire, Bluetooth, power profiles, fonts & Firefox"
+services = ["NetworkManager.service", "sddm.service"]
+summary = "KDE Plasma Wayland, PipeWire, crisp fontconfig, Alacritty & Firefox"
 
 [cjk]
 tier = "desktop"
@@ -135,7 +135,7 @@ arches = ["amd64"]
 overlays = ["steam-overlay", "locez"]
 binpkg_friendly = false
 services = []
-summary = "Steam, Lutris, Gamescope, GameMode, Proton & 32-bit multilib"
+summary = "Steam, Lutris, Gamescope, Proton & 32-bit multilib"
 
 [tsshd]
 tier = "extra"

@@ -5,7 +5,6 @@ app-eselect/eselect-repository
 app-misc/fastfetch
 app-misc/tmux
 app-portage/eix
-app-portage/portage-utils
 app-shells/fish
 dev-python/uv
 dev-vcs/git
