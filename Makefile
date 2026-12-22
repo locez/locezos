@@ -1,11 +1,11 @@
 NAME      ?= locezos
 HOST      ?= $(shell hostname)
 BINDIR    ?= /usr/local/bin
-SKILLSDIR ?= $(HOME)/.gemini/config/skills
+SKILLSDIR ?=
 SUDO      := $(shell [ $$(id -u) -eq 0 ] || echo sudo)
 CLI       := ./bin/locezos --host $(HOST)
 
-.PHONY: help install install-skills completions test lint mixins card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check verify context
+.PHONY: help install install-skills _install-skills-auto completions test lint mixins card status bloom bloom-dry weave weave-world prune diff gather seal crossdev crossdev-dry check verify context
 
 help:
 	@$(CLI) --help
@@ -37,12 +37,34 @@ install:
 		./bin/locezos completions zsh --name "$(NAME)" | $(SUDO) tee "/usr/share/zsh/site-functions/_$(NAME)" >/dev/null; \
 	fi
 	@echo "Installed $(BINDIR)/$(NAME) -> $(CURDIR)/bin/locezos (with fish/bash/zsh completions)"
+	@$(MAKE) --no-print-directory _install-skills-auto
+
+_install-skills-auto:
+	@set -e; \
+	if [ -n "$(SKILLSDIR)" ]; then \
+		mkdir -p "$(SKILLSDIR)"; \
+		ln -sfn "$(CURDIR)/skills/locezos" "$(SKILLSDIR)/locezos"; \
+		ln -sfn "$(CURDIR)/skills/locezos-garden" "$(SKILLSDIR)/locezos-garden"; \
+		echo "Installed AI skills -> $(SKILLSDIR)/{locezos,locezos-garden}"; \
+	else \
+		linked=0; \
+		for pair in "$(HOME)/.gemini:$(HOME)/.gemini/config/skills" "$(HOME)/.agents:$(HOME)/.agents/skills" "$(HOME)/.claude:$(HOME)/.claude/skills" "$(HOME)/.codex:$(HOME)/.codex/skills"; do \
+			root=$${pair%%:*}; dest=$${pair#*:}; \
+			if [ -d "$$root" ]; then \
+				mkdir -p "$$dest"; \
+				ln -sfn "$(CURDIR)/skills/locezos" "$$dest/locezos"; \
+				ln -sfn "$(CURDIR)/skills/locezos-garden" "$$dest/locezos-garden"; \
+				echo "Installed AI skills -> $$dest/{locezos,locezos-garden}"; \
+				linked=1; \
+			fi; \
+		done; \
+		if [ "$$linked" -eq 0 ]; then \
+			echo "No local AI agent dir detected (~/.gemini, ~/.agents, ~/.claude, ~/.codex); run 'make install-skills SKILLSDIR=<dir>' anytime"; \
+		fi; \
+	fi
 
 install-skills:
-	@mkdir -p "$(SKILLSDIR)"
-	@ln -sfn "$(CURDIR)/skills/locezos" "$(SKILLSDIR)/locezos"
-	@ln -sfn "$(CURDIR)/skills/locezos-garden" "$(SKILLSDIR)/locezos-garden"
-	@echo "Installed AI skills -> $(SKILLSDIR)/{locezos,locezos-garden}"
+	@$(MAKE) --no-print-directory _install-skills-auto SKILLSDIR="$(or $(SKILLSDIR),$(HOME)/.gemini/config/skills)"
 
 verify:
 	@$(CLI) verify

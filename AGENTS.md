@@ -49,7 +49,7 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
 2. **Health checks, AI workflow, self-update & multi-host fleet**:
    - `locezos context --json`: single-shot structured host + garden + hardware + drift + placement-rules snapshot for AI agents.
    - `locezos verify [--weave] [--json]`: unified pre-approval verification gate (strict schema/profile lint across `mixins.toml`/`hardware.toml`/`host.toml`/`garden.toml`, `bloom --dry-run` impact & hooks, git status, optional `emerge -pv @profile`).
-   - `make install-skills`: installs the `locezos` (host operator) & `locezos-garden` (fleet architect & placement guide) skills for AI coding agents.
+   - `make install`: installs CLI, Fish/Bash/Zsh completions, and automatically links the `locezos` & `locezos-garden` skills into detected agent dirs (`~/.gemini`, `~/.agents`, `~/.claude`, `~/.codex`; or `make install-skills SKILLSDIR=...`).
    - `locezos doctor [--json] [--strict]`: checks `/etc` `._cfg0000_*`, unread `eselect news`, `@preserved-rebuild`, `binpkg` GPG trust, `zz-autounmask` drift, failed systemd units, strict lint, and git sync state.
    - `locezos update [--no-bloom] [--dry-run]`: pulls `locezos` + `garden` (`--ff-only`) and blooms configs.
    - `locezos garden [status|doctor|bloom|update] [--hosts h1,h2] [--json] [--strict]`: parallel SSH fleet orchestration & health checks using optional `<garden>/garden.toml` (falls back to `<garden>/hosts/*`).
