@@ -1,168 +1,135 @@
-"""Portage profile repository sync, zero-fork planning, apply, and @profile/@world checks."""
+"""Portage profile sync, single-pass planning/apply, and pure-Python Gentoo fast-paths."""
 
 from __future__ import annotations
 
 import filecmp
 import fnmatch
 import os
+import re
 import shutil
-import xml.etree.ElementTree as ET
+import subprocess
+import tempfile
 from pathlib import Path
 
 from . import config, system, ui
 from .context import Context, HostSpec
 
+PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "mixins.toml", "hardware.toml", "presets.toml", "README.md")
 _USE_DESC_CACHE: dict[str, str] | None = None
+_USE_EXPAND_CACHE: tuple[str, ...] | None = None
+_PVR_RE = re.compile(r"^\d+(?:\.\d+)*[a-z]?(?:_(?:alpha|beta|pre|rc|p)\d*)*(?:-r\d+)?\Z")
+_VER_SPLIT_RE = re.compile(r"^(\d+(?:\.\d+)*)([a-z]?)(.*)")
+_VER_SUF_RE = re.compile(r"_(alpha|beta|pre|rc|p)(\d*)")
+_VER_RANK = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1, "p": 1}
 
-PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "mixins.toml", "hardware.toml", "README.md")
+def _dir_names(path: Path) -> list[str]:
+    try:
+        return [e.name for e in os.scandir(path) if e.is_dir()]
+    except OSError:
+        return []
 
+def _excluded(name: str, rel_px: str, is_dir: bool, excludes: tuple[str, ...]) -> bool:
+    return any((is_dir and name == p[:-1]) if p.endswith("/") else (fnmatch.fnmatch(name, p) or fnmatch.fnmatch(rel_px, p)) for p in excludes)
 
-def _exclude_args(patterns: tuple[str, ...]) -> list[str]:
-    args: list[str] = []
-    for pat in patterns:
-        args.extend(["--exclude", pat])
-    return args
-
-
-def _is_excluded(rel: Path, excludes: tuple[str, ...]) -> bool:
-    for pat in excludes:
-        if pat.endswith("/"):
-            if pat[:-1] in rel.parts:
-                return True
-        elif fnmatch.fnmatch(rel.name, pat) or fnmatch.fnmatch(rel.as_posix(), pat):
-            return True
-    return False
-
+def _walk_entries(root: Path, excludes: tuple[str, ...], prefix: Path | None = None) -> dict[Path, tuple[bool, str | int, Path]]:
+    out: dict[Path, tuple[bool, str | int, Path]] = {}
+    if not root.is_dir():
+        return out
+    stack = [(str(root), prefix or Path())]
+    while stack:
+        cur, rbase = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    rel, is_lnk = (rbase / e.name) if rbase.parts else Path(e.name), e.is_symlink()
+                    is_dir = not is_lnk and e.is_dir(follow_symlinks=False)
+                    if _excluded(e.name, rel.as_posix(), is_dir, excludes):
+                        continue
+                    if is_dir:
+                        stack.append((e.path, rel))
+                    elif is_lnk:
+                        out[rel] = (True, os.readlink(e.path), Path(e.path))
+                    elif e.is_file(follow_symlinks=False):
+                        out[rel] = (False, e.stat(follow_symlinks=False).st_size, Path(e.path))
+        except OSError:
+            continue
+    return out
 
 def _plan_file_sync(label: str, src: Path, dst: Path) -> list[str]:
     if not dst.is_file():
         return [f"{label}: [NEW]    {src.name}"]
     try:
-        if not filecmp.cmp(src, dst, shallow=False):
-            return [f"{label}: [UPDATE] {src.name}"]
+        return [] if src.stat().st_size == dst.stat().st_size and filecmp.cmp(src, dst, shallow=False) else [f"{label}: [UPDATE] {src.name}"]
     except OSError:
         return [f"{label}: [CHECK]  {src.name}"]
-    return []
 
-
-def _plan_dir_sync(
-    label: str,
-    srcs: list[Path],
-    dst: Path,
-    *,
-    excludes: tuple[str, ...] = (),
-    prefix_name: bool = False,
-) -> list[str]:
-    """Pure-Python equivalent of `rsync -rci --delete --dry-run` (zero subprocess forks)."""
+def _plan_dir_sync(label: str, srcs: list[Path], dst: Path, *, excludes: tuple[str, ...] = (), prefix_name: bool = False) -> list[str]:
     if not dst.is_dir():
-        return [f"[NEW]    {dst}/"]
-
-    wanted: dict[Path, Path] = {}
-    for src_root in srcs:
-        if not src_root.is_dir():
-            continue
-        for f in sorted(src_root.rglob("*")):
-            if not f.is_file():
-                continue
-            rel = f.relative_to(src_root)
-            if prefix_name:
-                rel = Path(src_root.name) / rel
-            if _is_excluded(rel, excludes):
-                continue
-            wanted.setdefault(rel, f)
-
-    existing: dict[Path, Path] = {}
-    for f in sorted(dst.rglob("*")):
-        if not f.is_file():
-            continue
-        rel = f.relative_to(dst)
-        if _is_excluded(rel, excludes):
-            continue
-        existing[rel] = f
-
-    changes: list[str] = []
-    for rel in sorted(existing.keys() - wanted.keys()):
-        changes.append(f"{label}: [DELETE] {rel.as_posix()}")
-    for rel in sorted(wanted.keys()):
-        src_f = wanted[rel]
-        dst_f = existing.get(rel)
-        if dst_f is None:
+        return [] if not srcs else [f"[NEW]    {dst}/"]
+    wanted: dict[Path, tuple[bool, str | int, Path]] = {}
+    for sr in srcs:
+        for rel, meta in _walk_entries(sr, excludes, Path(sr.name) if prefix_name else None).items():
+            wanted.setdefault(rel, meta)
+    existing = _walk_entries(dst, excludes)
+    changes = [f"{label}: [DELETE] {r.as_posix()}" for r in sorted(existing.keys() - wanted.keys())]
+    for rel in sorted(wanted):
+        wl, wv, wp = wanted[rel]
+        if (ex := existing.get(rel)) is None:
             changes.append(f"{label}: [NEW]    {rel.as_posix()}")
-        else:
+        elif wl != ex[0] or wv != ex[1]:
+            changes.append(f"{label}: [UPDATE] {rel.as_posix()}")
+        elif not wl:
             try:
-                if not filecmp.cmp(src_f, dst_f, shallow=False):
+                if not filecmp.cmp(wp, ex[2], shallow=False):
                     changes.append(f"{label}: [UPDATE] {rel.as_posix()}")
             except OSError:
                 changes.append(f"{label}: [CHECK]  {rel.as_posix()}")
     return changes
 
-
 def managed_repos(ctx: Context) -> list[tuple[str, Path, Path]]:
-    repos = [(ctx.repo_dst.name, ctx.framework_root, ctx.repo_dst)]
-    if ctx.is_split_garden:
-        repos.append((ctx.garden_repo_name, ctx.garden_root, ctx.garden_repo_dst))
-    return repos
-
+    return [(ctx.repo_dst.name, ctx.framework_root, ctx.repo_dst), *([(ctx.garden_repo_name, ctx.garden_root, ctx.garden_repo_dst)] if ctx.is_split_garden else [])]
 
 def repos_conf_dirs(spec: HostSpec) -> list[Path]:
-    """Return repos.conf source dirs in highest-to-lowest priority (host > garden common > mixins > framework common)."""
-    ordered_bases: list[Path] = [spec.host_dir]
-    if len(spec.common_dirs) > 1:
-        ordered_bases.extend(reversed(spec.common_dirs[1:]))
-    ordered_bases.extend(reversed(spec.active_mixins))
-    if spec.common_dirs:
-        ordered_bases.append(spec.common_dirs[0])
-    return [base / "repos.conf" for base in ordered_bases if (base / "repos.conf").is_dir()]
+    return [b / "repos.conf" for b in (spec.host_dir, *reversed(spec.common_dirs[1:]), *reversed(spec.active_mixins), *spec.common_dirs[:1]) if (b / "repos.conf").is_dir()]
 
-
-def repos_conf_srcs(spec: HostSpec) -> list[str]:
-    return [f"{d}/" for d in repos_conf_dirs(spec)]
-
+def _plan_portage_ops(ctx: Context, spec: HostSpec) -> tuple[list[str], list[tuple]]:
+    changes, ops = [], []
+    def add(diff: list[str], op: tuple) -> None:
+        if diff:
+            changes.extend(diff)
+            ops.append(op)
+    for lbl, rsrc, rdst in managed_repos(ctx):
+        diff = [f"[NEW]    {rdst}/ (profile repository)"] if not rdst.is_dir() else _plan_dir_sync(lbl, [rsrc / "metadata", rsrc / "profiles"], rdst, excludes=PROFILE_REPO_EXCLUDES, prefix_name=True)
+        add(diff, ("dir", [str(rsrc / "metadata"), str(rsrc / "profiles")], rdst, PROFILE_REPO_EXCLUDES))
+    want_prof, plink = f"../../{ctx.garden_repo_dst.relative_to('/')}/profiles/hosts/{spec.host}", ctx.portage_dst / "make.profile"
+    if (cur_prof := os.readlink(plink) if plink.is_symlink() else "none") != want_prof:
+        add([f"profile: {cur_prof} -> {want_prof}"], ("symlink", want_prof, plink))
+    add(_plan_dir_sync("repos", rc_dirs := repos_conf_dirs(spec), rdst := ctx.portage_dst / "repos.conf"), ("dir", [f"{d}/" for d in rc_dirs], rdst, ()))
+    for fn in config.PORTAGE_FILES:
+        if (src := spec.host_dir / fn).is_file():
+            add(_plan_file_sync("portage", src, dst := ctx.portage_dst / fn), ("file", src, dst))
+    for d in config.PORTAGE_DIRS:
+        sdir, ddir = spec.host_dir / d, ctx.portage_dst / d
+        if sdir.is_dir():
+            add(_plan_dir_sync(d, [sdir], ddir, excludes=config.PORTAGE_EXCLUDES), ("dir", [f"{sdir}/"], ddir, config.PORTAGE_EXCLUDES))
+        elif ddir.is_dir():
+            add(_plan_dir_sync(d, [], ddir, excludes=config.PORTAGE_EXCLUDES), ("prune_dir", ddir, config.PORTAGE_EXCLUDES))
+    if (spec.host_dir / "binrepos.conf").is_dir() and not (ctx.portage_dst / "gnupg").is_dir():
+        add([f"[INIT]   {ctx.portage_dst / 'gnupg'} (run 'getuto' for signed binpkgs)"], ("getuto",))
+    return changes, ops
 
 def plan_portage(ctx: Context, spec: HostSpec) -> list[str]:
-    """Pure, zero-fork drift inspection returning pending Portage change lines."""
-    changes: list[str] = []
+    return _plan_portage_ops(ctx, spec)[0]
 
-    for label, repo_src, repo_dst in managed_repos(ctx):
-        if not repo_dst.is_dir():
-            changes.append(f"[NEW]    {repo_dst}/ (profile repository)")
-        else:
-            changes.extend(_plan_dir_sync(
-                label,
-                [repo_src / "metadata", repo_src / "profiles"],
-                repo_dst,
-                excludes=PROFILE_REPO_EXCLUDES,
-                prefix_name=True,
-            ))
-
-    prof_repo_dst = ctx.garden_repo_dst
-    want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{spec.host}"
-    profile_link = ctx.portage_dst / "make.profile"
-    cur_profile = os.readlink(profile_link) if profile_link.is_symlink() else "none"
-    if cur_profile != want_profile:
-        changes.append(f"profile: {cur_profile} -> {want_profile}")
-
-    changes.extend(_plan_dir_sync("repos", repos_conf_dirs(spec), ctx.portage_dst / "repos.conf"))
-
-    for fn in config.PORTAGE_FILES:
-        src = spec.host_dir / fn
-        if src.is_file():
-            changes.extend(_plan_file_sync("portage", src, ctx.portage_dst / fn))
-
-    for d in config.PORTAGE_DIRS:
-        src_dir = spec.host_dir / d
-        if src_dir.is_dir():
-            changes.extend(_plan_dir_sync(d, [src_dir], ctx.portage_dst / d, excludes=config.PORTAGE_EXCLUDES))
-
-    if (spec.host_dir / "binrepos.conf").is_dir() and not (ctx.portage_dst / "gnupg").is_dir():
-        changes.append(f"[INIT]   {ctx.portage_dst / 'gnupg'} (run 'getuto' for signed binpkgs)")
-
-    return changes
-
+def _rsync(srcs: list[str], dst: Path, *, excludes: tuple[str, ...] = (), is_file: bool = False) -> None:
+    if not is_file:
+        system.run(["mkdir", "-p", str(dst)], sudo=True)
+    excl = [a for p in excludes for a in ("--exclude", p)]
+    system.run(["rsync", "-rlpci", *([] if is_file else ["--delete"]), *excl, "--chown=root:root", "--chmod=" + ("F644" if is_file else "D755,F644"), *srcs, str(dst) if is_file else f"{dst}/"], sudo=True)
 
 def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool) -> bool:
     ui.heading(f"Portage ({'preview, ' if dry_run else ''}host={spec.host})")
-    changes = plan_portage(ctx, spec)
+    changes, ops = _plan_portage_ops(ctx, spec)
     if not changes:
         ui.ok("Portage profile & /etc/portage are already in bloom")
         return False
@@ -170,185 +137,302 @@ def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool) -> bool:
         for ch in changes:
             ui.warn(ch)
         return True
-
-    repo_excl = _exclude_args(PROFILE_REPO_EXCLUDES)
-    for label, repo_src, repo_dst in managed_repos(ctx):
-        need_repo = (
-            not repo_dst.is_dir()
-            or bool(_plan_dir_sync(
-                label,
-                [repo_src / "metadata", repo_src / "profiles"],
-                repo_dst,
-                excludes=PROFILE_REPO_EXCLUDES,
-                prefix_name=True,
-            ))
-        )
-        if need_repo:
-            system.run(["mkdir", "-p", str(repo_dst)], sudo=True)
-            system.run([
-                "rsync", "-rpci", "--delete", *repo_excl, "--chown=root:root", "--chmod=D755,F644",
-                str(repo_src / "metadata"), str(repo_src / "profiles"), f"{repo_dst}/",
-            ], sudo=True)
-
-    repos_dst = ctx.portage_dst / "repos.conf"
-    if _plan_dir_sync("repos", repos_conf_dirs(spec), repos_dst):
-        system.run(["mkdir", "-p", str(repos_dst)], sudo=True)
-        system.run([
-            "rsync", "-rpci", "--delete", "--chown=root:root", "--chmod=D755,F644",
-            *repos_conf_srcs(spec), f"{repos_dst}/",
-        ], sudo=True)
-
-    prof_repo_dst = ctx.garden_repo_dst
-    want_profile = f"../../{prof_repo_dst.relative_to('/')}/profiles/hosts/{spec.host}"
-    profile_link = ctx.portage_dst / "make.profile"
-    cur_profile = os.readlink(profile_link) if profile_link.is_symlink() else "none"
-    if cur_profile != want_profile:
-        system.run(["ln", "-sfn", want_profile, str(profile_link)], sudo=True)
-
-    for fn in config.PORTAGE_FILES:
-        src = spec.host_dir / fn
-        dst = ctx.portage_dst / fn
-        if src.is_file() and _plan_file_sync("portage", src, dst):
-            system.run([
-                "rsync", "-rpci", "--chown=root:root", "--chmod=F644",
-                str(src), str(dst),
-            ], sudo=True)
-
-    dir_excl = _exclude_args(config.PORTAGE_EXCLUDES)
-    for d in config.PORTAGE_DIRS:
-        src_dir = spec.host_dir / d
-        dst_dir = ctx.portage_dst / d
-        if src_dir.is_dir() and _plan_dir_sync(d, [src_dir], dst_dir, excludes=config.PORTAGE_EXCLUDES):
-            system.run(["mkdir", "-p", str(dst_dir)], sudo=True)
-            system.run([
-                "rsync", "-rpci", "--delete", *dir_excl,
-                "--chown=root:root", "--chmod=D755,F644",
-                f"{src_dir}/", f"{dst_dir}/",
-            ], sudo=True)
-
-    if (spec.host_dir / "binrepos.conf").is_dir() and not (ctx.portage_dst / "gnupg").is_dir():
-        if shutil.which("getuto"):
-            ui.info("Initializing /etc/portage/gnupg via getuto for signed binpkgs")
-            system.run(["getuto"], sudo=True)
-        else:
-            ui.warn("getuto not found; install app-portage/getuto and run 'sudo getuto' for signed binpkgs")
-
+    for op in ops:
+        if op[0] == "dir":
+            _rsync(op[1], op[2], excludes=op[3])
+        elif op[0] == "file":
+            _rsync([str(op[1])], op[2], is_file=True)
+        elif op[0] == "symlink":
+            system.run(["ln", "-sfn", op[1], str(op[2])], sudo=True)
+        elif op[0] == "prune_dir":
+            with tempfile.TemporaryDirectory() as empty:
+                _rsync([f"{empty}/"], op[1], excludes=op[2])
+            if op[1].is_dir() and not any(os.scandir(op[1])):
+                system.run(["rmdir", str(op[1])], sudo=True, check=False)
+        elif op[0] == "getuto":
+            if shutil.which("getuto"):
+                ui.info("Initializing /etc/portage/gnupg via getuto for signed binpkgs")
+                system.run(["getuto"], sudo=True)
+            else:
+                ui.warn("getuto not found; install app-portage/getuto and run 'sudo getuto' for signed binpkgs")
     ui.ok(f"Synced Portage config for host={spec.host}")
     return True
 
-
 def _portage_set_query(set_name: str):
-    """Load Portage Python API once and return (set_atoms, vardb) or None if unavailable."""
     try:
         import portage as portage_api
         from portage._sets import load_default_config
-
-        settings = portage_api.config()
         trees = portage_api.create_trees()
-        atoms = load_default_config(settings, trees["/"]).getSetAtoms(set_name)
-        return atoms, trees["/"]["vartree"].dbapi
+        return load_default_config(portage_api.config(), trees["/"]).getSetAtoms(set_name), trees["/"]["vartree"].dbapi
     except Exception:
         return None
 
-
 def preserved_rebuild_atoms() -> list[str]:
-    """Return @preserved-rebuild package atoms via Portage API (fast, no emerge fork)."""
+    reg = Path("/var/lib/portage/preserved_libs_registry")
+    try:
+        if reg.stat().st_size <= 2:
+            return []
+    except OSError:
+        return []
+    try:
+        import json
+        if not json.loads(reg.read_text(encoding="utf-8", errors="replace")):
+            return []
+    except Exception:
+        pass
     res = _portage_set_query("preserved-rebuild")
     return sorted(str(a) for a in res[0]) if res is not None else []
 
+def _parse_repos_locations(portage_dst: Path) -> dict[str, Path]:
+    rc = portage_dst / "repos.conf"
+    files = [rc] if rc.is_file() else (sorted(rc.glob("*.conf")) if rc.is_dir() else [])
+    repos: dict[str, Path] = {}
+    for f in files:
+        sec: str | None = None
+        for s in config.read_entries(f):
+            if s.startswith("[") and s.endswith("]"):
+                sec = s[1:-1].strip()
+            elif sec and "=" in s and not s.startswith(";"):
+                k, v = (x.strip() for x in s.split("=", 1))
+                if k == "location" and v:
+                    repos[sec] = Path(v)
+    return repos
+
+def _fast_load_profile(portage_dst: Path) -> tuple[set[str], list[str]] | None:
+    mp, vdb = (portage_dst / "make.profile").resolve(), Path("/var/db/pkg")
+    if not (mp.is_dir() and vdb.is_dir()):
+        return None
+    repos, rev_order, seen, ok = _parse_repos_locations(portage_dst), [], set(), True
+    def _walk(d: Path) -> None:
+        nonlocal ok
+        if d in seen or not d.is_dir():
+            return
+        seen.add(d)
+        rev_order.append(d)
+        parents = []
+        for ln in config.read_entries(d / "parent"):
+            if ":" in ln:
+                rn, rel = ln.split(":", 1)
+                if rn not in repos:
+                    ok = False
+                    return
+                parents.append((repos[rn] / "profiles" / rel).resolve())
+            else:
+                parents.append((d / ln).resolve())
+        for p in reversed(parents):
+            _walk(p)
+    _walk(mp)
+    if not ok:
+        return None
+    lcache: dict[Path, bool] = {}
+    prof: set[str] = set()
+    for d in reversed(rev_order):
+        if not (rr := next((p for p in (d, *d.parents) if (p / "metadata" / "layout.conf").is_file()), None)):
+            continue
+        if rr not in lcache:
+            lcache[rr] = any("profile-set" in ln.split("=", 1)[1].split() for ln in config.read_entries(rr / "metadata" / "layout.conf") if ln.startswith("profile-formats") and "=" in ln)
+        if lcache[rr]:
+            for s in config.read_entries(d / "packages"):
+                if not s.startswith(("-*", "*")):
+                    prof.discard(s[1:]) if s.startswith("-") else prof.add(s)
+    if any(any(c in a for c in "<>=~:*!") or "/" not in a for a in prof):
+        return None
+    ccache: dict[str, list[str]] = {}
+    missing = [a for a in sorted(prof) for cat, pkg in [a.split("/", 1)] if not any(n.startswith(f"{pkg}-") and _PVR_RE.match(n[len(pkg) + 1:]) for n in ccache.setdefault(cat, _dir_names(vdb / cat)))]
+    return prof, missing
+
+def load_profile_and_world(ctx: Context) -> tuple[set[str] | None, set[str], list[str]]:
+    world = set(config.read_entries(ctx.world_file)) if ctx.world_file.is_file() else set()
+    if fast := _fast_load_profile(ctx.portage_dst):
+        return fast[0], world, fast[1]
+    res = _portage_set_query("profile")
+    return (None, world, []) if res is None else ({str(a) for a in res[0]}, world, sorted(str(a) for a in res[0] if not res[1].match(a)))
+
+def world_breakdown(prof: set[str] | None, world: set[str]) -> tuple[list[str], list[str], list[str]]:
+    cross = sorted(p for p in world if p.startswith("cross-"))
+    return (cross, [], []) if prof is None else (cross, sorted(world & prof), sorted(p for p in (world - prof) if not p.startswith("cross-")))
+
+def _ver_key(ver: str) -> tuple:
+    rev = 0
+    if "-r" in ver and (rp := ver.rsplit("-r", 1))[1].isdigit():
+        ver, rev = rp[0], int(rp[1])
+    m = _VER_SPLIT_RE.match(ver)
+    return (tuple(int(x) for x in m.group(1).split(".")), m.group(2), tuple((_VER_RANK[k], int(n) if n else 0) for k, n in _VER_SUF_RE.findall(m.group(3))), rev) if m else ((0,), "", (), rev)
 
 def _load_global_use_desc(gentoo_loc: Path) -> dict[str, str]:
     global _USE_DESC_CACHE
-    if _USE_DESC_CACHE is not None:
-        return _USE_DESC_CACHE
-    desc: dict[str, str] = {}
-    ud = gentoo_loc / "profiles" / "use.desc"
-    if ud.is_file():
-        for raw in ud.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#") or " - " not in line:
-                continue
-            k, v = line.split(" - ", 1)
-            desc[k.strip()] = v.strip()
-    _USE_DESC_CACHE = desc
-    return desc
-
+    if _USE_DESC_CACHE is None:
+        _USE_DESC_CACHE = {k.strip(): v.strip() for ln in config.read_entries(gentoo_loc / "profiles" / "use.desc") if " - " in ln for k, v in [ln.split(" - ", 1)]}
+    return _USE_DESC_CACHE
 
 def _parse_metadata_use_desc(meta_path: Path) -> dict[str, str]:
     if not meta_path.is_file():
         return {}
+    import xml.etree.ElementTree as ET
     try:
         root = ET.fromstring(meta_path.read_text(encoding="utf-8", errors="replace"))
     except ET.ParseError:
         return {}
-    out: dict[str, str] = {}
-    for el in root.findall("./use/flag"):
-        name = (el.attrib.get("name") or "").strip()
-        if name:
-            out[name] = " ".join("".join(el.itertext()).split())
-    return out
+    return {nm: " ".join("".join(el.itertext()).split()) for el in root.findall("./use/flag") if (nm := (el.attrib.get("name") or "").strip())}
 
+def _format_use_flags(iuse_raw: str, base: str, rloc: Path | None, gloc: Path | None, exp_pfx: tuple[str, ...]) -> list[tuple[str, bool, str]]:
+    ld, gd = (_parse_metadata_use_desc(rloc / base / "metadata.xml") if rloc else {}), (_load_global_use_desc(gloc) if gloc else {})
+    flags = {n: (t.startswith("+"), ld.get(n) or gd.get(n) or "") for t in iuse_raw.split() if (n := t.lstrip("+-")) and not (exp_pfx and n.startswith(exp_pfx))}
+    return [(n, d, desc) for n, (d, desc) in sorted(flags.items())]
+
+def _fast_query_use_flags(atom: str, portage_dst: Path = config.PORTAGE_DST) -> list[tuple[str, bool, str]] | None:
+    global _USE_EXPAND_CACHE
+    base, _, want_repo = atom.partition("::")
+    if "/" not in base or any(c in base for c in "<>=~:*") or not (repos := _parse_repos_locations(portage_dst)):
+        return None
+    cat, pkg, gloc = *base.split("/", 1), repos.get("gentoo")
+    order = [(want_repo, repos[want_repo])] if want_repo in repos else ([("gentoo", gloc)] if gloc else []) + [(r, p) for r, p in repos.items() if r != "gentoo"]
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine, "amd64")
+    mc, kw_p = portage_dst / "make.conf", portage_dst / "package.accept_keywords"
+    unstable = (mc.is_file() and f"~{arch}" in mc.read_text(encoding="utf-8", errors="replace")) or any(
+        f.is_file() and any((t := ln.split()[0]) == base or t.startswith((f"{base}::", f"={base}-", f">={base}-")) or (want_repo and t == f"*/*::{want_repo}") for ln in config.read_entries(f))
+        for f in ([kw_p] if kw_p.is_file() else (sorted(kw_p.rglob("*")) if kw_p.is_dir() else []))
+    )
+    best_vis, best_any, pfx = None, None, f"{pkg}-"
+    for _, rloc in order:
+        if not (pdir := rloc / cat / pkg).is_dir():
+            continue
+        for e in os.scandir(pdir):
+            if not (e.name.endswith(".ebuild") and e.name.startswith(pfx)):
+                continue
+            if not (cf := rloc / "metadata" / "md5-cache" / cat / e.name[:-7]).is_file():
+                return None
+            kv = dict(ln.split("=", 1) for ln in cf.read_text(encoding="utf-8", errors="replace").splitlines() if ln.startswith(("IUSE=", "KEYWORDS=")))
+            cand, kws = (_ver_key(e.name[len(pfx):-7]), kv.get("IUSE", ""), rloc), set(kv.get("KEYWORDS", "").split())
+            if best_any is None or cand[0] > best_any[0]:
+                best_any = cand
+            if (arch in kws or (unstable and f"~{arch}" in kws)) and (best_vis is None or cand[0] > best_vis[0]):
+                best_vis = cand
+    if (chosen := best_vis or best_any) is None:
+        return None
+    if _USE_EXPAND_CACHE is None and gloc and (gloc / "profiles" / "desc").is_dir():
+        _USE_EXPAND_CACHE = tuple(f"{e.name[:-5]}_" for e in os.scandir(gloc / "profiles" / "desc") if e.name.endswith(".desc"))
+    return _format_use_flags(chosen[1], base, chosen[2], gloc, _USE_EXPAND_CACHE or ())
 
 def query_package_use_flags(atom: str) -> list[tuple[str, bool, str]]:
-    """Query supported feature USE flags for `cat/pkg` via Portage API + metadata.xml + use.desc.
-
-    Returns sorted `[(flag_name, default_enabled, description)]` excluding USE_EXPAND flags.
-    Returns `[]` if Portage API is unavailable or the package cannot be resolved.
-    """
+    if (fast := _fast_query_use_flags(atom)) is not None:
+        return fast
     try:
         import portage as portage_api
-
-        settings = portage_api.config()
-        db = portage_api.db["/"]["porttree"].dbapi
-        cpv = db.xmatch("bestmatch-visible", atom)
-        if not cpv:
-            matches = db.xmatch("match-all", atom)
-            cpv = matches[-1] if matches else ""
-        if not cpv:
+        settings, db = portage_api.config(), portage_api.db["/"]["porttree"].dbapi
+        if not (cpv := db.xmatch("bestmatch-visible", atom) or (m[-1] if (m := db.xmatch("match-all", atom)) else "")):
             return []
-
-        iuse_raw, repo_name = db.aux_get(cpv, ["IUSE", "repository"])
-        expand_prefixes = tuple(f"{p.lower()}_" for p in settings.get("USE_EXPAND", "").split() if p)
-
-        repo_loc = Path(db.repositories[repo_name].location) if repo_name in db.repositories else None
-        gentoo_loc = Path(db.repositories["gentoo"].location) if "gentoo" in db.repositories else None
-        base_atom = atom.split("::", 1)[0]
-        local_desc = _parse_metadata_use_desc(repo_loc / base_atom / "metadata.xml") if repo_loc else {}
-        global_desc = _load_global_use_desc(gentoo_loc) if gentoo_loc else {}
-
-        flags: dict[str, tuple[bool, str]] = {}
-        for tok in iuse_raw.split():
-            default_on = tok.startswith("+")
-            name = tok.lstrip("+-")
-            if not name or (expand_prefixes and name.startswith(expand_prefixes)):
-                continue
-            desc = local_desc.get(name) or global_desc.get(name) or ""
-            flags[name] = (default_on, desc)
-        return [(name, d_on, desc) for name, (d_on, desc) in sorted(flags.items())]
+        iuse_raw, rname = db.aux_get(cpv, ["IUSE", "repository"])
+        exp_pfx = tuple(f"{p.lower()}_" for p in settings.get("USE_EXPAND", "").split() if p)
+        return _format_use_flags(iuse_raw, atom.split("::", 1)[0], Path(db.repositories[rname].location) if rname in db.repositories else None, Path(db.repositories["gentoo"].location) if "gentoo" in db.repositories else None, exp_pfx)
     except Exception:
         return []
 
+def _ensure_pkg_index() -> tuple[Path, Path, bytes] | None:
+    try:
+        st = Path("/var/cache/eix/portage.eix").stat()
+    except OSError:
+        return None
+    hdr = f"# {st.st_mtime_ns}:{st.st_size}\n".encode()
+    cdir = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "locezos"
+    by_cat, by_name = cdir / "pkg-by-cat.tsv", cdir / "pkg-by-name.tsv"
+    try:
+        if by_cat.is_file() and by_name.is_file():
+            with by_cat.open("rb") as fh:
+                if fh.readline() == hdr:
+                    return by_cat, by_name, hdr
+    except OSError:
+        return None
+    if not shutil.which("eix"):
+        return None
+    cp = subprocess.run(["eix", "--pure-packages", "--format", "<category>/<name>\t<description>\n"], capture_output=True, text=True, env={**os.environ, "EIX_LIMIT": "0"})
+    if cp.returncode != 0:
+        return None
+    pairs = [(a.strip(), d.strip()) for ln in cp.stdout.splitlines() if "\t" in ln for a, d in [ln.split("\t", 1)]]
+    try:
+        cdir.mkdir(parents=True, exist_ok=True)
+        for dst, rows in ((by_cat, sorted(f"{a}\t{d}\n" for a, d in pairs)), (by_name, sorted(f"{a.split('/', 1)[-1]}\t{a}\t{d}\n" for a, d in pairs))):
+            tmp = dst.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_bytes(hdr + "".join(rows).encode("utf-8"))
+            os.replace(tmp, dst)
+        return by_cat, by_name, hdr
+    except OSError:
+        return None
 
-def load_profile_and_world(ctx: Context) -> tuple[set[str] | None, set[str], list[str]]:
-    world = set(system.read_entries(ctx.world_file)) if ctx.world_file.is_file() else set()
-    res = _portage_set_query("profile")
-    if res is None:
-        return None, world, []
-    atoms, vardb = res
-    prof = {str(a) for a in atoms}
-    missing = sorted(str(a) for a in atoms if not vardb.match(a))
-    return prof, world, missing
+def _mmap_prefix(path: Path, hdr: bytes, key: bytes, limit: int) -> list[bytes] | None:
+    import mmap
+    try:
+        with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            size = len(mm)
+            if mm[:len(hdr)] != hdr:
+                return None
+            lo, hi = len(hdr), size
+            while lo < hi:
+                mid = (lo + hi) // 2
+                pos = size if (nl := mm.find(b"\n", mid)) < 0 else nl + 1
+                end = mm.find(b"\n", pos) if pos < size else -1
+                if pos < size and mm[pos : size if end < 0 else end] < key:
+                    lo = pos
+                else:
+                    hi = mid
+            prev = mm.rfind(b"\n", len(hdr), lo)
+            pos, out = (len(hdr) if prev < 0 else prev + 1), []
+            while pos < size:
+                end = mm.find(b"\n", pos)
+                line, pos = mm[pos : size if end < 0 else end], (size if end < 0 else end + 1)
+                if line >= key:
+                    if not line.startswith(key):
+                        break
+                    out.append(line)
+                    if limit and len(out) >= limit:
+                        break
+            return out
+    except (OSError, ValueError):
+        return None
 
+def pkg_index_search(query: str, *, cat: str | None = None, prefix: bool = False, limit: int = 80) -> list[tuple[str, str]]:
+    if idx := _ensure_pkg_index():
+        by_cat, by_name, hdr = idx
+        if prefix and (raw := _mmap_prefix(by_cat if cat else by_name, hdr, (f"{cat}/{query}" if cat else query).encode("utf-8"), limit)) is not None:
+            return [(p[-2], p[-1]) for ln in raw for p in [ln.decode("utf-8", "replace").split("\t", 1 if cat else 2)]]
+        if not prefix:
+            try:
+                pat = re.compile(query, re.IGNORECASE)
+            except re.error:
+                pat = re.compile(re.escape(query), re.IGNORECASE)
+            out: list[tuple[str, str]] = []
+            with by_cat.open("r", encoding="utf-8", errors="replace") as fh:
+                fh.readline()
+                for ln in fh:
+                    atom, _, desc = ln.rstrip("\n").partition("\t")
+                    if (cat is None or atom.startswith(f"{cat}/")) and pat.search(atom):
+                        out.append((atom, desc))
+                        if limit and len(out) >= limit:
+                            break
+            return out
+    if shutil.which("eix") and Path("/var/cache/eix/portage.eix").is_file():
+        cmd = ["eix", "--pure-packages", "--format", "<category>/<name>\t<description>\n", *(["-C", cat] if cat else [])]
+        if query or not cat:
+            cmd.extend(["--", f"^{re.escape(query)}"] if prefix else (["--", query] if cat else ["-A", "--", query]))
+        cp = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "EIX_LIMIT": str(limit)})
+        if cp.returncode == 0:
+            return [(a.strip(), d.strip()) for ln in cp.stdout.splitlines() if "\t" in ln for a, d in [ln.split("\t", 1)]]
+    found, ql, skip = {}, query.lower(), {"eclass", "licenses", "metadata", "profiles", "scripts"}
+    for rname in sorted(_dir_names(rr := Path("/var/db/repos"))):
+        for cn in ([cat] if cat else sorted(c for c in _dir_names(rr / rname) if c not in skip and not c.startswith("."))):
+            for pkg in sorted(_dir_names(rr / rname / cn)):
+                atom = f"{cn}/{pkg}"
+                if (pkg.startswith(query) if prefix else ql in atom.lower()) and atom not in found:
+                    found[atom] = f"({rname})"
+                    if limit and len(found) >= limit:
+                        return sorted(found.items())
+    return sorted(found.items())
+
+def eix_search(query: str, *, cat: str | None = None, limit: int = 80) -> list[tuple[str, str]]:
+    return pkg_index_search(query, cat=cat, prefix=False, limit=limit)
 
 def autounmask_drift(ctx: Context, spec: HostSpec) -> list[str]:
-    drifted: list[str] = []
-    for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
-        live = ctx.portage_dst / rel
-        repo = spec.host_dir / rel
-        if live.is_file() and (not repo.is_file() or not filecmp.cmp(live, repo, shallow=False)):
-            drifted.append(rel)
-    return drifted
-
+    return [r for r in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask") if (lv := ctx.portage_dst / r).is_file() and (not (rp := spec.host_dir / r).is_file() or not filecmp.cmp(lv, rp, shallow=False))]
 
 def check_world_drift(ctx: Context) -> None:
     ui.heading("@profile vs /var/lib/portage/world")
@@ -359,10 +443,7 @@ def check_world_drift(ctx: Context) -> None:
     if prof is None:
         ui.info("Skipped @profile check (Portage API unavailable)")
         return
-
-    cross = sorted(p for p in world if p.startswith("cross-"))
-    overlap = sorted(world & prof)
-    adhoc = sorted(p for p in world - prof if not p.startswith("cross-"))
+    cross, overlap, adhoc = world_breakdown(prof, world)
     ui.ok(f"@profile declares {len(prof)} packages; world has {len(world)} entries ({len(cross)} crossdev)")
     if missing:
         ui.warn(f"{len(missing)} @profile package(s) not yet installed: {', '.join(missing[:8])}{' ...' if len(missing) > 8 else ''} (run '{ctx.prog} weave')")

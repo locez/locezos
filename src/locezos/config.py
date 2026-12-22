@@ -1,151 +1,117 @@
-"""Shared paths, constants, presets, mirrors, and garden resolution for LocezOS."""
+"""Shared paths, constants, regexes, presets, mirrors, and garden resolution."""
 
 from __future__ import annotations
 
 import os
 import re
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 VERSION = "0.1.0"
 PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent.parent
-TEMPLATES_DIR = PACKAGE_ROOT / "templates"
-SCRIPTS_DIR = PACKAGE_ROOT / "scripts"
+TEMPLATES_DIR, SCRIPTS_DIR = PACKAGE_ROOT / "templates", PACKAGE_ROOT / "scripts"
 LAYER_NAMES = ("portage", "etc", "services", "eselect", "kernel")
-VALID_TIERS = ("core", "desktop", "extra", "garden")
-VALID_ARCHES = ("amd64", "arm64")
-
-REPO_DST = Path("/var/db/repos/locezos")
-GARDEN_CONFIG_PATHS = (
-    Path.home() / ".config" / "locezos" / "garden",
-    Path("/etc/locezos/garden"),
-)
-
-PROG = Path(sys.argv[0]).name or "locezos"
-BRAND = "LocezOS" if PROG == "locezos" else PROG
-
-PORTAGE_DST = Path("/etc/portage")
-WORLD_FILE = Path("/var/lib/portage/world")
-KERNEL_LINK = Path("/usr/src/linux")
-KERNEL_DOTCONFIG = KERNEL_LINK / ".config"
-PROC_CONFIG_GZ = Path("/proc/config.gz")
-
+VALID_TIERS, VALID_ARCHES = ("core", "desktop", "extra", "garden"), ("amd64", "arm64")
+REPO_DST, PORTAGE_DST = Path("/var/db/repos/locezos"), Path("/etc/portage")
+GARDEN_CONFIG_PATHS = (Path.home() / ".config" / "locezos" / "garden", Path("/etc/locezos/garden"))
+WORLD_FILE, KERNEL_LINK = Path("/var/lib/portage/world"), Path("/usr/src/linux")
+KERNEL_DOTCONFIG, PROC_CONFIG_GZ = KERNEL_LINK / ".config", Path("/proc/config.gz")
 PORTAGE_FILES = ("make.conf", "sets.conf", "smart-live-rebuild.conf")
-PORTAGE_DIRS = (
-    "binrepos.conf",
-    "package.accept_keywords",
-    "package.use",
-    "package.mask",
-    "package.env",
-    "env",
-)
-PORTAGE_EXCLUDES = ("cross-*", "clang.conf")
-DISTRO_OVERLAYS = ("locez",)
-
-HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-ATOM_RE = re.compile(
-    r"^-?(?:[<>=~]+)?[A-Za-z0-9_+-]+/[A-Za-z0-9_+.-]+(?::[A-Za-z0-9_.+-]+)?(?:::[A-Za-z0-9_-]+)?$"
-)
-USE_FLAG_RE = re.compile(r"^-?[A-Za-z0-9][A-Za-z0-9_@+.-]*$")
+PORTAGE_DIRS = ("binrepos.conf", "package.accept_keywords", "package.use", "package.mask", "package.env", "env")
+PORTAGE_EXCLUDES, DISTRO_OVERLAYS = ("cross-*", "clang.conf"), ("locez",)
+HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+ATOM_RE = re.compile(r"^-?(?:[<>=~]+)?[A-Za-z0-9_+-]+/[A-Za-z0-9_+][A-Za-z0-9_+.-]*(?::[A-Za-z0-9_.+-]+)?(?:::[A-Za-z0-9_-]+)?\Z")
+USE_FLAG_RE = re.compile(r"^-?[A-Za-z0-9][A-Za-z0-9_@+.-]*\Z")
 CFG_PROTECT_RE = re.compile(r"^\._cfg\d{4}_")
 
+def brand_for(prog: str) -> str:
+    return "LocezOS" if prog == "locezos" else prog
+
+PROG = Path(sys.argv[0]).name or "locezos"
+BRAND = brand_for(PROG)
+_OFF, _USTC, _TUNA = "https://distfiles.gentoo.org", "https://mirrors.ustc.edu.cn/gentoo", "https://mirrors.tuna.tsinghua.edu.cn/gentoo"
+BINHOST_MIRRORS: dict[str, tuple[str, str, str]] = {
+    "official": (_OFF, _OFF, "https://github.com/gentoo-mirror/gentoo.git"),
+    "ustc": (_USTC, f"{_USTC} {_TUNA} {_OFF}", "https://mirrors.ustc.edu.cn/gentoo.git"),
+    "tuna": (_TUNA, f"{_TUNA} {_USTC} {_OFF}", "https://mirrors.tuna.tsinghua.edu.cn/git/gentoo-portage.git"),
+}
+_CNB = "https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh"
+REINSTALL_URLS: dict[str, str] = {"official": "https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh", "ustc": _CNB, "tuna": _CNB}
 
 def validate_port_spec(token: str) -> bool:
-    """Validate a single TCP/UDP port ('443') or inclusive range ('61001-61999')."""
-    if "-" in token:
-        parts = token.split("-", 1)
-        if not (parts[0].isdigit() and parts[1].isdigit()):
-            return False
-        lo, hi = int(parts[0]), int(parts[1])
-        return 1 <= lo <= hi <= 65535
-    return token.isdigit() and 1 <= int(token) <= 65535
+    if not isinstance(token, str) or not token or not token.isascii():
+        return False
+    parts = token.split("-", 1) if "-" in token else [token]
+    return all(p.isdigit() and 1 <= int(p) <= 65535 for p in parts) and (len(parts) == 1 or int(parts[0]) <= int(parts[1]))
 
-INIT_PRESETS: dict[str, tuple[str, ...]] = {
-    "server": ("binpkg", "base", "tools", "hardening", "tsshd"),
-    "desktop": ("binpkg", "base", "tools", "dev", "desktop-plasma", "media"),
-    "minimal": ("binpkg", "base"),
-}
+def read_entries(path: Path) -> list[str]:
+    return [s for raw in path.read_text(encoding="utf-8", errors="replace").splitlines() if (s := raw.strip()) and not s.startswith("#")] if path.is_file() else []
 
-PRESET_SUMMARIES: dict[str, str] = {
-    "server": "VPS & headless servers: signed binpkg, modern CLI, hardening, tsshd & BBR",
-    "desktop": "KDE Plasma Wayland workstation: PipeWire, crisp fontconfig, dev & media",
-    "minimal": "Minimal Gentoo foundation: signed binpkg + core shell essentials",
-}
+def list_hosts(garden_root: Path) -> list[str]:
+    try:
+        return sorted(e.name for e in os.scandir(garden_root / "hosts") if e.name != "common" and e.is_dir())
+    except OSError:
+        return []
 
-# (binhost_base, gentoo_mirrors, gentoo_git_sync_uri)
-BINHOST_MIRRORS: dict[str, tuple[str, str, str]] = {
-    "official": (
-        "https://distfiles.gentoo.org",
-        "https://distfiles.gentoo.org",
-        "https://github.com/gentoo-mirror/gentoo.git",
-    ),
-    "ustc": (
-        "https://mirrors.ustc.edu.cn/gentoo",
-        "https://mirrors.ustc.edu.cn/gentoo https://mirrors.tuna.tsinghua.edu.cn/gentoo https://distfiles.gentoo.org",
-        "https://mirrors.ustc.edu.cn/gentoo.git",
-    ),
-    "tuna": (
-        "https://mirrors.tuna.tsinghua.edu.cn/gentoo",
-        "https://mirrors.tuna.tsinghua.edu.cn/gentoo https://mirrors.ustc.edu.cn/gentoo https://distfiles.gentoo.org",
-        "https://mirrors.tuna.tsinghua.edu.cn/git/gentoo-portage.git",
-    ),
-}
+def load_presets(framework_root: Path | None = None, garden_root: Path | None = None) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+    import tomllib
+    fw = (framework_root or REPO_ROOT).resolve()
+    presets, summaries = {}, {}
+    for root in (fw, *([garden_root.resolve()] if garden_root and garden_root.resolve() != fw else [])):
+        if (pf := root / "profiles" / "presets.toml").is_file():
+            for name, cfg in tomllib.loads(pf.read_text(encoding="utf-8")).items():
+                if isinstance(cfg, dict) and isinstance(cfg.get("mixins"), list):
+                    presets[name], summaries[name] = tuple(str(m) for m in cfg["mixins"]), str(cfg.get("summary", ""))
+    return presets, summaries
 
-REINSTALL_URLS: dict[str, str] = {
-    "official": "https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh",
-    "ustc": "https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh",
-    "tuna": "https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh",
-}
-
+def __getattr__(name: str):
+    if name in ("INIT_PRESETS", "PRESET_SUMMARIES"):
+        globals()["INIT_PRESETS"], globals()["PRESET_SUMMARIES"] = load_presets()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def locezos_version(repo_root: Path | None = None) -> str:
     root = (repo_root or REPO_ROOT).resolve()
-    if (root / ".git").exists() and shutil.which("git"):
-        cp = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        sha = cp.stdout.strip()
-        if cp.returncode == 0 and sha:
-            return f"{VERSION} ({sha})"
+    dot_git = root / ".git"
+    gd, cd = (dot_git, dot_git) if dot_git.is_dir() else (None, None)
+    if gd is None and dot_git.is_file() and (txt := dot_git.read_text(encoding="utf-8", errors="replace").strip()).startswith("gitdir:"):
+        gd = Path(txt[7:].strip())
+        gd = gd if gd.is_absolute() else (root / gd).resolve()
+        cd = (gd / (gd / "commondir").read_text(encoding="utf-8", errors="replace").strip()).resolve() if (gd / "commondir").is_file() else gd
+    if gd is not None and cd is not None:
+        try:
+            head = (gd / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            head = ""
+        if head and not head.startswith("ref:") and len(head) >= 7:
+            return f"{VERSION} ({head[:7]})"
+        if head.startswith("ref:"):
+            ref = head[4:].strip()
+            for base in (gd, cd):
+                if (rf := base / ref).is_file() and (sha := rf.read_text(encoding="utf-8", errors="replace").strip()):
+                    return f"{VERSION} ({sha[:7]})"
+            if (pf := cd / "packed-refs").is_file():
+                for ln in pf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not ln.startswith(("#", "^")) and " " in ln and ln.split(" ", 1)[1].strip() == ref:
+                        return f"{VERSION} ({ln.split(' ', 1)[0][:7]})"
     return VERSION
-
 
 def is_garden_dir(path: Path) -> bool:
     return (path / "hosts").is_dir() and (path / "profiles" / "repo_name").is_file()
 
-
-def resolve_garden_root(
-    explicit: str | Path | None = None,
-    *,
-    framework_root: Path | None = None,
-    config_paths: tuple[Path, ...] | None = None,
-) -> Path:
+def resolve_garden_root(explicit: str | Path | None = None, *, framework_root: Path | None = None, config_paths: tuple[Path, ...] | None = None) -> Path:
     fw = (framework_root or REPO_ROOT).resolve()
     if explicit is not None:
         return Path(explicit).expanduser().resolve()
-    env_val = os.environ.get("LOCEZOS_GARDEN", "").strip()
-    if env_val:
+    if env_val := os.environ.get("LOCEZOS_GARDEN", "").strip():
         return Path(env_val).expanduser().resolve()
-
-    cwd = Path.cwd().resolve()
-    for cand in (cwd, *cwd.parents):
+    for cand in ((cwd := Path.cwd().resolve()), *cwd.parents):
         if cand != fw and is_garden_dir(cand):
             return cand
-
-    for cfg in (config_paths if config_paths is not None else GARDEN_CONFIG_PATHS):
-        if cfg.is_file():
-            for raw in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw.strip()
-                if line and not line.startswith("#"):
-                    cand = Path(line).expanduser().resolve()
-                    if cand.is_dir():
-                        return cand
-                    break
+    for cfg in (GARDEN_CONFIG_PATHS if config_paths is None else config_paths):
+        if (entries := read_entries(cfg)) and (cand := Path(entries[0]).expanduser().resolve()).is_dir():
+            return cand
     return fw

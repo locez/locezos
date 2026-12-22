@@ -1,304 +1,245 @@
-"""Subprocess helpers, template rendering, layered file collection, and hardware detection."""
+"""Subprocess helpers, templates, layered file/service resolution, and network policy."""
 
 from __future__ import annotations
 
 import os
-import platform
 import shutil
 import stat
 from string import Template
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 from . import config, ui
 from .context import Context, HostSpec
 
-
-def run(
-    cmd: list[str],
-    *,
-    sudo: bool = False,
-    check: bool = True,
-    capture: bool = False,
-    stdin_text: str | None = None,
-) -> subprocess.CompletedProcess:
+def run(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False, stdin_text: str | None = None) -> subprocess.CompletedProcess:
     if not capture:
         sys.stdout.flush()
-    full = ["sudo", *cmd] if sudo and os.geteuid() != 0 else cmd
-    return subprocess.run(full, input=stdin_text, check=check, text=True, capture_output=capture)
-
+    return subprocess.run(["sudo", *cmd] if sudo and os.geteuid() != 0 else cmd, input=stdin_text, check=check, text=True, capture_output=capture)
 
 def render_template(rel_path: str, **values: object) -> str:
-    raw = (config.TEMPLATES_DIR / rel_path).read_text(encoding="utf-8")
-    return Template(raw).substitute({k: str(v) for k, v in values.items()})
-
+    return Template((config.TEMPLATES_DIR / rel_path).read_text(encoding="utf-8")).substitute({k: str(v) for k, v in values.items()})
 
 def load_script(name: str) -> str:
     return (config.SCRIPTS_DIR / name).read_text(encoding="utf-8")
-
+def read_entries(path: Path) -> list[str]:
+    return config.read_entries(path)
+def load_host_config(spec: HostSpec) -> dict:
+    return load_toml(spec.host_dir / "host.toml")
+def desired_mode(src: Path) -> int:
+    return stat.S_IMODE(src.stat().st_mode) & 0o755
+def current_mode(dst: Path) -> int:
+    return stat.S_IMODE(dst.stat().st_mode)
+def etc_rel_path(base: Path, src: Path) -> Path:
+    return rel.with_suffix("") if (rel := src.relative_to(base)).suffix == ".tmpl" else rel
 
 def load_toml(path: Path) -> dict:
-    """Load a UTF-8 TOML file if it exists, exiting cleanly on syntax errors."""
     if not path.is_file():
         return {}
+    import tomllib
     try:
         return tomllib.loads(path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         ui.die(f"{path}: invalid TOML syntax ({exc})")
         raise AssertionError
 
+def load_merged_toml(ctx: Context, rel_path: str) -> dict[str, dict]:
+    merged: dict[str, dict] = {}
+    for _, root, _ in ctx.repo_roots:
+        for k, v in load_toml(root / rel_path).items():
+            if isinstance(v, dict):
+                merged[k] = {**merged.get(k, {}), **v}
+    return merged
+
+def git_out(repo_dir: Path, *args: str) -> str | None:
+    if not (repo_dir / ".git").exists() or not shutil.which("git"):
+        return None
+    cp = run(["git", "-C", str(repo_dir), *args], check=False, capture=True)
+    return cp.stdout if cp.returncode == 0 else None
+
+def _walk_files(root: Path, *, cfg_only: bool = False):
+    stack = [str(root)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                    elif cfg_only:
+                        if e.name.startswith("._cfg") and config.CFG_PROTECT_RE.match(e.name):
+                            yield e
+                    elif e.is_file():
+                        yield e
+        except OSError:
+            continue
 
 def scan_cfg_protect(root: Path, *, limit: int | None = None) -> list[Path]:
-    """Safely scan a directory tree for Portage `._cfg0000_*` files (returns sorted relative Paths)."""
     found: list[Path] = []
-    if not root.is_dir():
-        return found
-    for dirpath, _dirnames, filenames in os.walk(root, onerror=lambda _err: None):
-        for fn in filenames:
-            if config.CFG_PROTECT_RE.match(fn):
-                found.append(Path(dirpath, fn).relative_to(root))
-                if limit is not None and len(found) >= limit:
-                    return sorted(found)
+    if root.is_dir():
+        for e in _walk_files(root, cfg_only=True):
+            found.append(Path(e.path).relative_to(root))
+            if limit is not None and len(found) >= limit:
+                break
     return sorted(found)
 
-
 def active_mixin_names(spec: HostSpec) -> list[str]:
-    """Return ordered active mixin names declared directly in a host's `parent` file."""
-    return [
-        line.split("mixins/", 1)[1]
-        for line in read_entries(spec.prof_dir / "parent")
-        if "mixins/" in line
-    ]
-
-
-def etc_rel_path(base: Path, src: Path) -> Path:
-    """Return target relative /etc path for `src` under `base`, stripping any `.tmpl` suffix."""
-    rel = src.relative_to(base)
-    return rel.with_suffix("") if rel.suffix == ".tmpl" else rel
-
-
-def read_entries(path: Path) -> list[str]:
-    if not path.is_file():
-        return []
-    entries = []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            entries.append(line)
-    return entries
-
+    return [ln.split("mixins/", 1)[1] for ln in read_entries(spec.prof_dir / "parent") if "mixins/" in ln]
 
 def resolve_mixin_chain(ctx: Context, prof_dir: Path) -> tuple[Path, ...]:
-    """Walk parent files recursively in Portage precedence order (ancestors before children)."""
-    ordered: list[Path] = []
-    visited: set[Path] = set()
-    upstream_prefix = f"{ctx.repo_dst.name}:mixins/"
+    if not (prof_dir / "parent").is_file():
+        return ()
+    up_pfx, g_pfx = f"{ctx.repo_dst.name}:mixins/", (f"{ctx.garden_repo_name}:mixins/" if ctx.is_split_garden else None)
+    mroots = {ctx.framework_root: (ctx.framework_root / "profiles" / "mixins").resolve(), ctx.garden_root: (ctx.garden_root / "profiles" / "mixins").resolve()}
+    start = prof_dir.resolve()
+    start_repo = ctx.framework_root if start.is_relative_to(mroots[ctx.framework_root]) else ctx.garden_root
+    rev_order, seen = [], set()
 
-    def _walk(cur_dir: Path, repo_root: Path) -> None:
-        for line in read_entries(cur_dir / "parent"):
-            if line.startswith(upstream_prefix):
-                name = line.removeprefix(upstream_prefix)
-                target = (ctx.framework_root / "profiles" / "mixins" / name).resolve()
-                target_repo = ctx.framework_root
-            elif line.startswith("../../mixins/"):
-                name = line.removeprefix("../../mixins/")
-                target = (repo_root / "profiles" / "mixins" / name).resolve()
-                target_repo = repo_root
+    def _walk(cur: Path, repo_root: Path, is_root: bool = False) -> None:
+        if not is_root:
+            if cur in seen:
+                return
+            seen.add(cur)
+            rev_order.append(cur)
+        in_m, refs = cur.is_relative_to(mroots[repo_root]), []
+        for ln in read_entries(cur / "parent"):
+            if ln.startswith(up_pfx):
+                t_repo, raw = ctx.framework_root, mroots[ctx.framework_root] / ln.removeprefix(up_pfx)
+            elif g_pfx and ln.startswith(g_pfx):
+                t_repo, raw = ctx.garden_root, mroots[ctx.garden_root] / ln.removeprefix(g_pfx)
+            elif ln.startswith("../../mixins/"):
+                t_repo, raw = repo_root, mroots[repo_root] / ln.removeprefix("../../mixins/")
+            elif in_m and ln.startswith("../") and not ln.startswith("../../"):
+                t_repo, raw = repo_root, cur / ln
             else:
                 continue
-            if not target.is_dir() or target in visited:
-                continue
-            visited.add(target)
-            _walk(target, target_repo)
-            ordered.append(target)
+            m_root, tgt = mroots[t_repo], raw.resolve()
+            if tgt.is_dir() and tgt != m_root and tgt.is_relative_to(m_root):
+                refs.append((tgt, t_repo))
+        for tgt, t_repo in reversed(refs):
+            _walk(tgt, t_repo)
 
-    _walk(prof_dir, ctx.garden_root)
-    return tuple(ordered)
-
+    _walk(start, start_repo, is_root=True)
+    return tuple(reversed(rev_order))
 
 def resolve_host(ctx: Context, host: str) -> HostSpec:
-    hosts_base = ctx.garden_root / "hosts"
-    host_dir = hosts_base / host
-    prof_dir = ctx.garden_root / "profiles" / "hosts" / host
-    if not host_dir.is_dir():
-        available = (
-            sorted(p.name for p in hosts_base.iterdir() if p.is_dir() and p.name != "common")
-            if hosts_base.is_dir()
-            else []
-        )
-        hint = (
-            f"available: {', '.join(available)}"
-            if available
-            else f"no hosts in {ctx.garden_root} — pass --garden <repo> or run '{ctx.prog} init'"
-        )
-        ui.die(f"unknown host '{host}' ({hint})")
+    if not host or host == "common" or not config.HOST_NAME_RE.match(host):
+        ui.die(f"invalid host name '{host}'")
+    hosts_base, host_dir, prof_dir = ctx.garden_root / "hosts", ctx.garden_root / "hosts" / host, ctx.garden_root / "profiles" / "hosts" / host
+    if not host_dir.is_dir() or not host_dir.resolve().is_relative_to(hosts_base.resolve()):
+        avail = config.list_hosts(ctx.garden_root)
+        ui.die(f"unknown host '{host}' ({f'available: {", ".join(avail)}' if avail else f'no hosts in {ctx.garden_root} — pass --garden <repo> or run {ctx.prog!r} init'})")
     if not prof_dir.is_dir():
         ui.die(f"missing profile directory: {prof_dir}")
-    active_mixins = resolve_mixin_chain(ctx, prof_dir)
-    return HostSpec(
-        host=host,
-        host_dir=host_dir,
-        prof_dir=prof_dir,
-        common_dirs=ctx.common_dirs,
-        active_mixins=active_mixins,
-    )
-
+    return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir))
 
 def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
-    """Return {relative_etc_path: source_path} merged across 4 layers:
-
-    framework common -> active mixins (DFS order) -> garden common -> host overrides.
-    Files ending with `.tmpl` map to the target path without `.tmpl` so static host files
-    override templates cleanly.
-    """
-    bases: list[Path] = []
-    if spec.common_dirs:
-        bases.append(spec.common_dirs[0] / "etc")
-    bases.extend(m / "etc" for m in spec.active_mixins)
-    if len(spec.common_dirs) > 1:
-        bases.extend(c / "etc" for c in spec.common_dirs[1:])
-    bases.append(spec.host_dir / "etc")
-
     result: dict[Path, Path] = {}
-    for base in bases:
-        if not base.is_dir():
-            continue
-        for src in sorted(base.rglob("*")):
-            if src.is_file():
-                result[etc_rel_path(base, src)] = src
+    for b in (*spec.common_dirs[:1], *spec.active_mixins, *spec.common_dirs[1:], spec.host_dir):
+        if (etc_dir := b / "etc").is_dir():
+            for src in sorted((Path(e.path) for e in _walk_files(etc_dir)), key=lambda p: (p.suffix != ".tmpl", p)):
+                result[etc_rel_path(etc_dir, src)] = src
     return dict(sorted(result.items()))
 
-
-def load_host_config(spec: HostSpec) -> dict:
-    """Load optional declarative `hosts/<host>/host.toml` (returns {} if absent)."""
-    return load_toml(spec.host_dir / "host.toml")
-
+def resolve_network_policy(ctx: Context, mixin_names: tuple[str, ...] | list[str], net_cfg: dict, *, manifests: dict[str, dict] | None = None) -> dict[str, object]:
+    raw_ssh = net_cfg.get("ssh_port", 22)
+    if isinstance(raw_ssh, bool) or not config.validate_port_spec(str(raw_ssh)) or "-" in str(raw_ssh):
+        ui.die(f"invalid ssh_port {raw_ssh!r} in host.toml (expected integer 1-65535)")
+    ssh_port = int(str(raw_ssh))
+    explicit_fwd = "forward_policy" in net_cfg and net_cfg["forward_policy"] is not None
+    fwd, fwd_src = (str(net_cfg["forward_policy"]), "host.toml") if explicit_fwd else ("drop", "default")
+    if fwd not in ("drop", "accept"):
+        ui.die(f"invalid forward_policy {fwd!r} in host.toml (expected 'drop' or 'accept')")
+    def _add(dst: list[str], vals: object, lbl: str) -> list[str]:
+        if not isinstance(vals, (list, tuple)):
+            ui.die(f"invalid {lbl} {vals!r}")
+        added = []
+        for p in vals:
+            if isinstance(p, bool) or not config.validate_port_spec(s := str(p)):
+                ui.die(f"invalid port {p!r} in {lbl}")
+            if s not in dst:
+                dst.append(s)
+                added.append(s)
+        return added
+    tcp, udp, m_tcp, m_udp = [str(ssh_port)], [], [], []
+    _add(tcp, net_cfg.get("open_tcp_ports", ()), "host.toml open_tcp_ports")
+    _add(udp, net_cfg.get("open_udp_ports", ()), "host.toml open_udp_ports")
+    meta_map = load_merged_toml(ctx, "profiles/mixins.toml") if manifests is None else manifests
+    for m in mixin_names:
+        meta = meta_map.get(m, {})
+        m_tcp.extend(f"{s} ({m})" for s in _add(tcp, meta.get("open_tcp", ()), f"mixins.toml[{m}].open_tcp"))
+        m_udp.extend(f"{s} ({m})" for s in _add(udp, meta.get("open_udp", ()), f"mixins.toml[{m}].open_udp"))
+        if (mfwd := meta.get("forward_policy")) is not None:
+            if mfwd not in ("drop", "accept"):
+                ui.die(f"invalid forward_policy {mfwd!r} in mixins.toml[{m}]")
+            if mfwd == "accept" and not explicit_fwd:
+                fwd, fwd_src = "accept", f"mixin:{m}"
+    return {"ssh_port": ssh_port, "tcp_ports": tcp, "udp_ports": udp, "mixin_tcp": m_tcp, "mixin_udp": m_udp, "forward_policy": fwd, "forward_source": fwd_src, "explicit_forward_policy": explicit_fwd, "hardening_active": "hardening" in mixin_names}
 
 def build_etc_template_vars(ctx: Context, spec: HostSpec) -> dict[str, str]:
-    """Compute cross-module template variables from `host.toml` + active mixins' manifests."""
-    host_cfg = load_host_config(spec)
-    net = host_cfg.get("network", {}) if isinstance(host_cfg.get("network"), dict) else {}
-
-    ssh_port = int(net.get("ssh_port", 22))
-    tcp_ports: list[str] = [str(ssh_port)]
-    udp_ports: list[str] = []
-    fwd_policy = str(net.get("forward_policy", "drop"))
-
-    for p in net.get("open_tcp_ports", ()):
-        s = str(p)
-        if s not in tcp_ports:
-            tcp_ports.append(s)
-    for p in net.get("open_udp_ports", ()):
-        s = str(p)
-        if s not in udp_ports:
-            udp_ports.append(s)
-
-    # Merge cross-module network declarations from active mixins' mixins.toml
-    manifests: dict[str, dict] = {}
-    for root in ([ctx.framework_root, ctx.garden_root] if ctx.is_split_garden else [ctx.framework_root]):
-        for k, v in load_toml(root / "profiles" / "mixins.toml").items():
-            if isinstance(v, dict):
-                manifests[k] = {**manifests.get(k, {}), **v}
-
-    for mdir in spec.active_mixins:
-        meta = manifests.get(mdir.name, {})
-        for p in meta.get("open_tcp", ()):
-            s = str(p)
-            if s not in tcp_ports:
-                tcp_ports.append(s)
-        for p in meta.get("open_udp", ()):
-            s = str(p)
-            if s not in udp_ports:
-                udp_ports.append(s)
-        if meta.get("forward_policy") == "accept" and "forward_policy" not in net:
-            fwd_policy = "accept"
-
-    if udp_ports:
-        udp_lines = "\n".join(f"        udp dport {p} accept" for p in udp_ports)
-        udp_block = f"\n\n        # Open inbound UDP ports (host.toml & active mixins)\n{udp_lines}"
-    else:
-        udp_block = ""
-
-    return {
-        "host": spec.host,
-        "ssh_port": str(ssh_port),
-        "sshd_port_line": f"\nPort {ssh_port}" if ssh_port != 22 else "",
-        "tcp_ports": ", ".join(tcp_ports),
-        "udp_block": udp_block,
-        "fwd_policy": fwd_policy,
-        "fwd_note": "  # allow container/bridge forwarding" if fwd_policy == "accept" else "",
-    }
-
+    net = cfg.get("network", {}) if isinstance((cfg := load_host_config(spec)).get("network"), dict) else {}
+    pol = resolve_network_policy(ctx, [m.name for m in spec.active_mixins], net)
+    sp, udp, fwd = int(pol["ssh_port"]), pol["udp_ports"], str(pol["forward_policy"])  # type: ignore[arg-type]
+    udp_blk = ("\n\n        # Open inbound UDP ports (host.toml & active mixins)\n" + "\n".join(f"        udp dport {p} accept" for p in udp)) if udp else ""  # type: ignore[union-attr]
+    return {"host": spec.host, "ssh_port": str(sp), "sshd_port_line": f"\nPort {sp}" if sp != 22 else "", "tcp_ports": ", ".join(pol["tcp_ports"]), "udp_block": udp_blk, "fwd_policy": fwd, "fwd_note": "  # allow container/bridge forwarding" if fwd == "accept" else ""}  # type: ignore[arg-type]
 
 def render_etc_map(ctx: Context, spec: HostSpec) -> tuple[dict[Path, Path], dict[str, str] | None]:
-    """Return (etc_map, template_vars_or_None) so callers compute template variables at most once."""
     etc_map = collect_etc_map(spec)
-    tmpl_vars = build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None
-    return etc_map, tmpl_vars
-
+    return etc_map, (build_etc_template_vars(ctx, spec) if any(p.suffix == ".tmpl" for p in etc_map.values()) else None)
 
 def read_etc_content(ctx: Context, spec: HostSpec, src: Path, tmpl_vars: dict[str, str] | None = None) -> bytes:
-    """Read raw file bytes, or render `.tmpl` files using cross-module host/mixin variables."""
-    if src.suffix == ".tmpl":
-        vars_map = tmpl_vars if tmpl_vars is not None else build_etc_template_vars(ctx, spec)
-        rendered = Template(src.read_text(encoding="utf-8")).substitute(vars_map)
-        return rendered.encode("utf-8")
-    return src.read_bytes()
+    if src.suffix != ".tmpl":
+        return src.read_bytes()
+    return Template(src.read_text(encoding="utf-8")).safe_substitute(build_etc_template_vars(ctx, spec) if tmpl_vars is None else tmpl_vars).encode("utf-8")
 
+def normalize_service_unit(raw: str) -> tuple[str, bool]:
+    entry = raw.strip()
+    want_dis = entry.startswith("-")
+    unit = entry[1:] if want_dis else entry
+    if not unit or unit.startswith("-") or "/" in unit or any(ch.isspace() for ch in unit):
+        ui.die(f"invalid systemd unit name {raw!r}")
+    return (unit if "." in unit else f"{unit}.service"), want_dis
+
+def read_service_map(path: Path) -> dict[str, bool]:
+    return dict(normalize_service_unit(e) for e in read_entries(path))
 
 def collect_service_entries(spec: HostSpec, filename: str) -> list[tuple[str, bool]]:
-    """Return ordered [(unit, want_disable)] merging active mixins then host overrides.
-
-    A host entry (e.g. '-docker.service') overrides an earlier mixin entry for the same unit.
-    """
     merged: dict[str, bool] = {}
     for base in (*spec.active_mixins, spec.host_dir):
-        for entry in read_entries(base / filename):
-            want_disable = entry.startswith("-")
-            unit = entry[1:] if want_disable else entry
-            merged[unit] = want_disable
+        merged.update(read_service_map(base / filename))
     return list(merged.items())
 
+def read_use_rules(path: Path) -> dict[str, list[str]]:
+    files = [path] if path.is_file() else (sorted(Path(e.path) for e in _walk_files(path)) if path.is_dir() else [])
+    by_atom: dict[str, dict[str, str]] = {}
+    for f in files:
+        for ln in read_entries(f):
+            if len(parts := ln.split()) >= 2:
+                by_atom.setdefault(parts[0], {}).update({fl.lstrip("-"): fl for fl in parts[1:]})
+    return {a: [m[k] for k in sorted(m)] for a, m in by_atom.items()}
 
-def desired_mode(src: Path) -> int:
-    return 0o755 if os.access(src, os.X_OK) else 0o644
-
-
-def current_mode(dst: Path) -> int:
-    return stat.S_IMODE(dst.stat().st_mode)
-
-
-def detect_x86_64_v3() -> bool:
-    cpuinfo = Path("/proc/cpuinfo")
-    if not cpuinfo.is_file():
-        return False
-    for line in cpuinfo.read_text(errors="replace").splitlines():
-        if line.startswith("flags"):
-            flags = set(line.split(":", 1)[1].split())
-            need = {"avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "movbe", "xsave"}
-            return need.issubset(flags) and bool(flags & {"abm", "lzcnt"})
-    return False
-
+def list_systemd_units(*, user: bool = False, include_targets: bool = False, include_templates: bool = False) -> list[str]:
+    dirs = (Path("/usr/lib/systemd/user"), Path("/etc/systemd/user")) if user else (Path("/usr/lib/systemd/system"), Path("/etc/systemd/system"))
+    exts = (".service", ".socket", ".timer", ".target") if include_targets else (".service", ".socket", ".timer")
+    units: set[str] = set()
+    for d in dirs:
+        try:
+            units.update(e.name for e in os.scandir(d) if e.name.endswith(exts) and (include_templates or "@" not in e.name))
+        except OSError:
+            continue
+    return sorted(units)
 
 def detect_arch(requested: str) -> tuple[str, bool]:
-    machine_map = {"x86_64": "amd64", "aarch64": "arm64"}
-    native = machine_map.get(platform.machine())
+    native = {"x86_64": "amd64", "aarch64": "arm64"}.get(os.uname().machine)
     if requested == "auto":
         if not native:
-            ui.die(f"unsupported architecture '{platform.machine()}' (pass --arch amd64 or --arch arm64)")
+            ui.die(f"unsupported architecture '{os.uname().machine}' (pass --arch amd64 or --arch arm64)")
         return native, True
     return requested, (requested == native)
 
-
 def detect_cpu_flags(is_native: bool) -> str | None:
-    if not is_native or not shutil.which("cpuid2cpuflags"):
+    if not is_native or not shutil.which("cpuid2cpuflags") or ":" not in (line := run(["cpuid2cpuflags"], check=False, capture=True).stdout.strip()):
         return None
-    cp = run(["cpuid2cpuflags"], check=False, capture=True)
-    line = cp.stdout.strip()
-    if ":" not in line:
-        return None
-    raw_key, val = (part.strip() for part in line.split(":", 1))
-    key = raw_key.split()[-1] if raw_key else ""
+    raw_k, val = (p.strip() for p in line.split(":", 1))
+    key = raw_k.split()[-1] if raw_k else ""
     return f'{key}="{val}"' if key.startswith("CPU_FLAGS_") and val else None

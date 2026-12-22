@@ -71,6 +71,10 @@ def make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool 
             (config.REPO_ROOT / "profiles" / "hardware.toml").read_text(encoding="utf-8"),
             encoding="utf-8",
         )
+        (root / "profiles" / "presets.toml").write_text(
+            (config.REPO_ROOT / "profiles" / "presets.toml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
     else:
         (root / "profiles").mkdir(parents=True, exist_ok=True)
     (root / "profiles" / "repo_name").write_text(f"{repo_name}\n", encoding="utf-8")

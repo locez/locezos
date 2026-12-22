@@ -1,0 +1,14 @@
+# LocezOS host presets (used by `locezos init --preset <name>` and `locezos mixins`).
+# Personal gardens may add or override presets in `<garden>/profiles/presets.toml`.
+
+[server]
+mixins = ["binpkg", "base", "tools", "hardening", "tsshd"]
+summary = "VPS & headless servers: signed binpkg, modern CLI, hardening, tsshd & BBR"
+
+[desktop]
+mixins = ["binpkg", "base", "tools", "dev", "desktop-plasma", "media"]
+summary = "KDE Plasma Wayland workstation: PipeWire, crisp fontconfig, dev & media"
+
+[minimal]
+mixins = ["binpkg", "base"]
+summary = "Minimal Gentoo foundation: signed binpkg + core shell essentials"
