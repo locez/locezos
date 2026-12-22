@@ -1,0 +1,6 @@
+# Wayland-native portals, bar & PipeWire audio stack for Hyprland
+gui-apps/mako systemd
+gui-apps/swayidle systemd
+gui-apps/waybar network pipewire systemd tray wifi
+media-video/pipewire extra pipewire-alsa sound-server
+sys-apps/xdg-desktop-portal-gtk wayland

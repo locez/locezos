@@ -1,0 +1,4 @@
+sys-boot/efibootmgr
+sys-kernel/dracut
+sys-kernel/gentoo-kernel-bin
+sys-kernel/installkernel

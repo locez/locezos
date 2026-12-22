@@ -1,0 +1,3 @@
+# Enable systemd-boot EFI bootloader & stub for Unified Kernel Images (UKI)
+sys-apps/systemd boot
+sys-kernel/installkernel dracut systemd systemd-boot uki

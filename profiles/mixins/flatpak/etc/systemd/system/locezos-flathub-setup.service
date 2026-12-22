@@ -1,0 +1,14 @@
+# Managed by LocezOS flatpak mixin
+[Unit]
+Description=Register Flathub system Flatpak remote
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/bin/flatpak
+ConditionPathExists=!/var/lib/flatpak/repo/flathub.trustedkeys.gpg
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+[Install]
+WantedBy=multi-user.target

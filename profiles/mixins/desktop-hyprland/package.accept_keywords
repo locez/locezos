@@ -1,0 +1,3 @@
+# Hyprland and its XDG desktop portal live in hyproverlay (~amd64)
+gui-libs/xdg-desktop-portal-hyprland ~amd64
+gui-wm/hyprland ~amd64

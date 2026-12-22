@@ -27,7 +27,11 @@ DEFAULT_AMD64_VM_HW = hardware.HardwareProfile(
 
 def make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool = True) -> Path:
     if with_mixins:
-        for name in ("binpkg", "base", "zram", "tools", "hardening", "tsshd", "containers", "desktop-plasma", "dev", "media", "gaming"):
+        for name in (
+            "binpkg", "boot-uki", "base", "zram", "tools", "hardening", "tsshd",
+            "containers", "distrobox", "tailscale", "desktop-plasma",
+            "desktop-niri", "desktop-hyprland", "flatpak", "dev", "media", "gaming",
+        ):
             (root / "profiles" / "mixins" / name).mkdir(parents=True, exist_ok=True)
         (root / "profiles" / "mixins" / "hardening" / "services").write_text(
             "nftables-load.service\nfail2ban.service\n",
@@ -55,15 +59,21 @@ def make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool 
         )
         (root / "profiles" / "mixins.toml").write_text(
             '[binpkg]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Binpkgs"\n\n'
+            '[boot-uki]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Boot UKI"\n\n'
             '[base]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Base"\n\n'
             '[zram]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "ZRAM"\n\n'
             '[tools]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Tools"\n\n'
             '[hardening]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["nftables-load.service", "fail2ban.service"]\nsummary = "Hardening"\n\n'
             '[tsshd]\ntier = "extra"\narches = ["amd64", "arm64"]\noverlays = ["locez"]\nopen_udp = ["61001-61999"]\nsummary = "tsshd"\n\n'
             '[containers]\ntier = "core"\narches = ["amd64", "arm64"]\nforward_policy = "accept"\nsummary = "Containers"\n\n'
+            '[distrobox]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Distrobox"\n\n'
+            '[tailscale]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["tailscaled.service"]\nopen_udp = [41641]\nsummary = "Tailscale"\n\n'
             '[dev]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Dev"\n\n'
             '[desktop-plasma]\ntier = "desktop"\narches = ["amd64", "arm64"]\nservices = ["NetworkManager.service", "sddm.service"]\nsummary = "Plasma"\n\n'
             '[media]\ntier = "desktop"\narches = ["amd64", "arm64"]\nsummary = "Media"\n\n'
+            '[flatpak]\ntier = "desktop"\narches = ["amd64", "arm64"]\nservices = ["locezos-flathub-setup.service"]\nsummary = "Flatpak"\n\n'
+            '[desktop-niri]\ntier = "extra"\narches = ["amd64", "arm64"]\noverlays = ["guru"]\nservices = ["NetworkManager.service", "greetd.service"]\nsummary = "Niri"\n\n'
+            '[desktop-hyprland]\ntier = "extra"\narches = ["amd64"]\noverlays = ["hyproverlay"]\nservices = ["NetworkManager.service", "greetd.service"]\nsummary = "Hyprland"\n\n'
             '[gaming]\ntier = "extra"\narches = ["amd64"]\noverlays = ["steam-overlay", "locez"]\nsummary = "Gaming"\n',
             encoding="utf-8",
         )

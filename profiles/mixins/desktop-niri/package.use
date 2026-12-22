@@ -1,0 +1,8 @@
+# Wayland-native compositor, portals, bar & PipeWire audio stack
+gui-apps/mako systemd
+gui-apps/swayidle systemd
+gui-apps/waybar network niri pipewire systemd tray wifi
+gui-wm/niri dbus screencast systemd
+media-video/pipewire extra pipewire-alsa sound-server
+sys-apps/xdg-desktop-portal-gnome wayland
+sys-apps/xdg-desktop-portal-gtk wayland

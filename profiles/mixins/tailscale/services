@@ -1,0 +1,2 @@
+# Tailscale WireGuard mesh daemon (override with '-unit' in hosts/<host>/services)
+tailscaled.service

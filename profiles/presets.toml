@@ -12,3 +12,15 @@ summary = "KDE Plasma Wayland workstation: PipeWire, crisp fontconfig, dev & med
 [minimal]
 mixins = ["binpkg", "base"]
 summary = "Minimal Gentoo foundation: signed binpkg + core shell essentials"
+
+[desktop-niri]
+mixins = ["binpkg", "boot-uki", "base", "tools", "dev", "desktop-niri", "flatpak", "media"]
+summary = "Niri scrollable-tiling Wayland desktop: UKI boot, Flatpak, dev & media (guru)"
+
+[desktop-hyprland]
+mixins = ["binpkg", "boot-uki", "base", "tools", "dev", "desktop-hyprland", "flatpak", "media"]
+summary = "Hyprland dynamic-tiling Wayland desktop: UKI boot, Flatpak, dev & media (hyproverlay)"
+
+[workstation]
+mixins = ["binpkg", "boot-uki", "hardening", "zram", "base", "tools", "dev", "containers", "distrobox", "flatpak"]
+summary = "Modern developer workstation: UKI boot, hardening, ZRAM, Docker/Podman, Distrobox & Flatpak"

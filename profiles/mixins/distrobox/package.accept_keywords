@@ -1,0 +1,2 @@
+# distrobox is stable on amd64, currently testing (~arm64) on arm64 in ::gentoo
+app-containers/distrobox ~arm64

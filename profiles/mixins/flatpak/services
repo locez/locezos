@@ -1,0 +1,2 @@
+# Register Flathub system remote declaratively on first online boot (override with '-unit')
+locezos-flathub-setup.service

@@ -1,0 +1,4 @@
+# Enable Flatpak sandboxing & XDG portal integration (REQUIRED_USE: flatpak? ( seccomp ))
+sys-apps/flatpak policykit seccomp systemd
+sys-apps/xdg-desktop-portal flatpak seccomp systemd
+sys-apps/xdg-desktop-portal-gtk wayland

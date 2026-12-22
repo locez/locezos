@@ -1,0 +1,2 @@
+# Rootless Podman with systemd cgroups & seccomp (keep -wrapper so Docker can coexist)
+app-containers/podman seccomp systemd

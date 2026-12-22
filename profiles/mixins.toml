@@ -9,6 +9,14 @@ binpkg_friendly = true
 services = []
 summary = "Signed Gentoo binary packages (getbinpkg + getuto)"
 
+[boot-uki]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Unified Kernel Images with systemd-boot, dracut & gentoo-kernel-bin"
+
 [hardening]
 tier = "core"
 arches = ["amd64", "arm64"]
@@ -66,6 +74,23 @@ services = []
 forward_policy = "accept"
 summary = "Docker, QEMU & Kubernetes CLI (kubectl, helm)"
 
+[distrobox]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = []
+summary = "Rootless OCI dev containers with Distrobox & Podman"
+
+[tailscale]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = ["tailscaled.service"]
+open_udp = [41641]
+summary = "Zero-config WireGuard mesh VPN (Tailscale, UDP 41641)"
+
 [embedded]
 tier = "core"
 arches = ["amd64"]
@@ -97,6 +122,30 @@ overlays = []
 binpkg_friendly = true
 services = []
 summary = "Audio/video playback & downloaders (mpv, yt-dlp, portaudio)"
+
+[flatpak]
+tier = "desktop"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = ["locezos-flathub-setup.service"]
+summary = "Sandboxed desktop apps via Flatpak, XDG portals & Flathub setup"
+
+[desktop-niri]
+tier = "extra"
+arches = ["amd64", "arm64"]
+overlays = ["guru"]
+binpkg_friendly = true
+services = ["NetworkManager.service", "greetd.service"]
+summary = "Scrollable-tiling Wayland desktop (Niri, Waybar, Fuzzel, Mako & Foot)"
+
+[desktop-hyprland]
+tier = "extra"
+arches = ["amd64"]
+overlays = ["hyproverlay"]
+binpkg_friendly = true
+services = ["NetworkManager.service", "greetd.service"]
+summary = "Dynamic-tiling Wayland desktop (Hyprland, Waybar, Wofi, Mako & Foot)"
 
 [ai]
 tier = "extra"

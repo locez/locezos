@@ -1,0 +1,8 @@
+# Niri and Fuzzel are provided by the GURU overlay (~amd64 / ~arm64)
+gui-apps/fuzzel ~amd64 ~arm64
+gui-wm/niri ~amd64 ~arm64
+# Stable on amd64, currently testing (~arm64) on arm64 in ::gentoo
+gui-apps/tuigreet ~arm64
+gui-apps/waybar ~arm64
+gui-libs/greetd ~arm64
+media-fonts/fira-sans ~arm64
