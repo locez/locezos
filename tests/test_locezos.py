@@ -20,7 +20,7 @@ from locezos.context import Context
 
 def _make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool = True) -> Path:
     if with_mixins:
-        for name in ("binpkg", "base", "tools", "hardening", "tsshd", "containers", "desktop-plasma", "dev", "media", "gaming"):
+        for name in ("binpkg", "base", "zram", "tools", "hardening", "tsshd", "containers", "desktop-plasma", "dev", "media", "gaming"):
             (root / "profiles" / "mixins" / name).mkdir(parents=True, exist_ok=True)
         (root / "profiles" / "mixins" / "hardening" / "services").write_text(
             "nftables-load.service\nfail2ban.service\n",
@@ -36,6 +36,7 @@ def _make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool
         (root / "profiles" / "mixins.toml").write_text(
             '[binpkg]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Binpkgs"\n\n'
             '[base]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Base"\n\n'
+            '[zram]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "ZRAM"\n\n'
             '[tools]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Tools"\n\n'
             '[hardening]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["nftables-load.service", "fail2ban.service"]\nsummary = "Hardening"\n\n'
             '[tsshd]\ntier = "extra"\narches = ["amd64", "arm64"]\noverlays = ["locez"]\nsummary = "tsshd"\n\n'
@@ -332,8 +333,20 @@ class TestMixinsAndLint(unittest.TestCase):
             self.assertIn("ERROR:referenced local mixin does not exist", msgs)
 
     def test_real_upstream_repo_passes_lint_strictly(self) -> None:
+        import json
+        import tomllib
+        import xml.etree.ElementTree as ET
+
         ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
         self.assertEqual(mixins.lint_repo(ctx, config.REPO_ROOT, is_upstream=True), [])
+        tomllib.loads((config.REPO_ROOT / "hosts" / "common" / "etc" / "locezos" / "starship.toml").read_text(encoding="utf-8"))
+        json.loads((config.REPO_ROOT / "hosts" / "common" / "etc" / "locezos" / "fastfetch.jsonc").read_text(encoding="utf-8"))
+        ET.fromstring((config.REPO_ROOT / "profiles" / "mixins" / "desktop-plasma" / "etc" / "fonts" / "local.conf").read_text(encoding="utf-8"))
+        if shutil.which("fish"):
+            subprocess.run(
+                ["fish", "-n", str(config.REPO_ROOT / "hosts" / "common" / "etc" / "fish" / "conf.d" / "60-locezos-shell.fish")],
+                check=True,
+            )
 
     def test_fish_completions_in_sync_with_cli(self) -> None:
         with mock.patch.object(config, "PROG", "locezos"), mock.patch.object(config, "BRAND", "LocezOS"):
@@ -422,17 +435,19 @@ class TestKernelAndLayers(unittest.TestCase):
     def test_plan_etc_hooks_ordering_and_validation_guard(self) -> None:
         hooks = layers.plan_etc_hooks([
             Path("nftables.conf"),
-            Path("sysctl.d/99-bbr.conf"),
+            Path("sysctl.d/90-locezos-tuning.conf"),
             Path("systemd/system/nftables-load.service.d/10-etc-conf.conf"),
             Path("ssh/sshd_config.d/90-locezos-hardening.conf"),
             Path("fail2ban/jail.d/10-sshd.local"),
             Path("udev/rules.d/99-test.rules"),
             Path("locale.gen"),
+            Path("systemd/journald.conf.d/90-locezos.conf"),
+            Path("fonts/local.conf"),
             Path("motd"),
         ])
         names = [h.name for h in hooks]
         self.assertEqual(names[0], "systemd-reload")
-        self.assertEqual(names, ["systemd-reload", "sysctl", "udev", "locale-gen", "sshd", "nftables", "fail2ban"])
+        self.assertEqual(names, ["systemd-reload", "sysctl", "udev", "locale-gen", "sshd", "nftables", "fail2ban", "journald", "fontconfig"])
         self.assertEqual(layers.plan_etc_hooks([Path("motd"), Path("fish/conf.d/60-locezos-shell.fish")]), [])
 
         # Validation failure must block reload command

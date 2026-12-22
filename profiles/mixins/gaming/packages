@@ -1,6 +1,7 @@
 app-emulation/dwproton-bin
 app-emulation/proton-ge-bin
 games-action/minecraft-launcher
+games-util/gamemode
 games-util/lutris
 games-util/steam-launcher
 gui-wm/gamescope

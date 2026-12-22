@@ -122,6 +122,23 @@ def plan_etc_hooks(changed_rels: list[Path]) -> list[ReloadHook]:
             require_active_unit="fail2ban.service",
         ))
 
+    if any(len(r.parts) >= 2 and r.parts[:2] == ("systemd", "journald.conf.d") for r in changed_rels):
+        _add(ReloadHook(
+            name="journald",
+            label="systemctl reload-or-restart systemd-journald.service",
+            apply_cmd=("systemctl", "reload-or-restart", "systemd-journald.service"),
+            require_bin="systemctl",
+            require_active_unit="systemd-journald.service",
+        ))
+
+    if any(r.parts and r.parts[0] == "fonts" for r in changed_rels):
+        _add(ReloadHook(
+            name="fontconfig",
+            label="fc-cache -f",
+            apply_cmd=("fc-cache", "-f"),
+            require_bin="fc-cache",
+        ))
+
     return hooks
 
 

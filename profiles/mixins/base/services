@@ -1,0 +1,3 @@
+# Core baseline services (accurate time sync + periodic SSD TRIM)
+fstrim.timer
+systemd-timesyncd.service

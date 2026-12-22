@@ -1,0 +1,3 @@
+# Inherits LocezOS modern Git defaults; any `git config --global` settings below override them.
+[include]
+	path = /etc/locezos/gitconfig

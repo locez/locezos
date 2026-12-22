@@ -1,0 +1,34 @@
+# LocezOS modern Git defaults (included by /etc/skel/.gitconfig; never clobbers /etc/gitconfig [safe])
+# Existing users can opt in by adding:
+#   [include]
+#       path = /etc/locezos/gitconfig
+
+[init]
+	defaultBranch = main
+
+[diff]
+	algorithm = histogram
+	colorMoved = plain
+	renames = true
+
+[merge]
+	conflictStyle = zdiff3
+
+[pull]
+	ff = only
+
+[fetch]
+	prune = true
+	pruneTags = true
+
+[push]
+	autoSetupRemote = true
+
+[rerere]
+	enabled = true
+
+[branch]
+	sort = -committerdate
+
+[column]
+	ui = auto

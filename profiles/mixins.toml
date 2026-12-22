@@ -17,13 +17,21 @@ binpkg_friendly = true
 services = ["nftables-load.service", "fail2ban.service"]
 summary = "nftables firewall, fail2ban (systemd) & pubkey-only sshd"
 
-[base]
+[zram]
 tier = "core"
 arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "OS, Portage & shell essentials (fish, helix, tmux, git, rg)"
+summary = "Compressed zstd ZRAM swap (zram-generator + optimal VM sysctl)"
+
+[base]
+tier = "core"
+arches = ["amd64", "arm64"]
+overlays = []
+binpkg_friendly = true
+services = ["fstrim.timer", "systemd-timesyncd.service"]
+summary = "OS, Portage & shell essentials (fish, helix, tmux, git, rg, qlist)"
 
 [tools]
 tier = "core"
@@ -31,7 +39,7 @@ arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
 services = []
-summary = "Interactive CLI & net tools (bat, eza, btop, fzf, atuin)"
+summary = "Interactive CLI, archive & net tools (bat, eza, btop, fzf, atuin, 7zip)"
 
 [gentoo-dev]
 tier = "core"
@@ -70,8 +78,8 @@ tier = "desktop"
 arches = ["amd64", "arm64"]
 overlays = []
 binpkg_friendly = true
-services = ["NetworkManager.service", "sddm.service"]
-summary = "KDE Plasma Wayland, PipeWire, Alacritty & Firefox"
+services = ["NetworkManager.service", "bluetooth.service", "power-profiles-daemon.service", "sddm.service"]
+summary = "KDE Plasma Wayland, PipeWire, Bluetooth, power profiles, fonts & Firefox"
 
 [cjk]
 tier = "desktop"
@@ -127,7 +135,7 @@ arches = ["amd64"]
 overlays = ["steam-overlay", "locez"]
 binpkg_friendly = false
 services = []
-summary = "Steam, Lutris, Gamescope, Proton & 32-bit multilib"
+summary = "Steam, Lutris, Gamescope, GameMode, Proton & 32-bit multilib"
 
 [tsshd]
 tier = "extra"

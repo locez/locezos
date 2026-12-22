@@ -1,4 +1,4 @@
-kde-plasma/plasma-meta sddm wacom
+kde-plasma/plasma-meta bluetooth sddm wacom
 media-video/pipewire extra
 # Avoid building pinentry-gnome3 so Plasma always defaults to pinentry-qt6
 app-crypt/pinentry -gtk

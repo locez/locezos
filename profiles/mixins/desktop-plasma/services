@@ -1,3 +1,5 @@
 # Default Plasma Wayland desktop services (override with '-unit' in hosts/<host>/services)
 NetworkManager.service
+bluetooth.service
+power-profiles-daemon.service
 sddm.service

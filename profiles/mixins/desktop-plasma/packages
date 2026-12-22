@@ -1,11 +1,14 @@
 gui-apps/wl-clipboard
 gui-terms/alacritty
+kde-apps/ark
 kde-apps/dolphin
 kde-apps/gwenview
 kde-plasma/plasma-meta
 media-fonts/fira-code
 media-fonts/fira-sans
+media-fonts/noto-emoji
 media-fonts/source-code-pro
 sys-fs/ntfs3g
+sys-power/power-profiles-daemon
 www-client/firefox-bin
 x11-apps/mesa-progs

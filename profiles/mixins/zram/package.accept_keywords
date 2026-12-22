@@ -1,0 +1,2 @@
+# zram-generator is stable on amd64 and currently ~arm64 on arm64
+sys-apps/zram-generator ~arm64
