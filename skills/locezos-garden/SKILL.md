@@ -1,6 +1,6 @@
 ---
 name: locezos-garden
-description: Architect, curate, and maintain a LocezOS personal garden repository (multi-host Gentoo fleet) and upstream mixin boundaries. Use when deciding what belongs in upstream locezos vs garden mixins vs host overrides, refactoring duplicated host configs into mixins, structuring full-stack host.toml ([system]/[users]/[network]/[storage]), managing veil secrets, pinning amber lockfiles, sharing bouquets, auditing fleet health with garden doctor, folding zz-autounmask, or enforcing declarative Gentoo hygiene and privacy rules.
+description: Architect, curate, and maintain a LocezOS personal garden repository (multi-host Gentoo fleet) and upstream mixin boundaries. Use when deciding what belongs in upstream locezos vs garden mixins vs host overrides, refactoring duplicated host configs into mixins, structuring single-file unified host.toml ([host]/[hardware]/[portage]/[services]/[system]/[users]/[network]/[storage]/[etc]) or migrating classic hosts via distill, managing veil secrets, pinning amber lockfiles, sharing bouquets, auditing fleet health with garden doctor, folding zz-autounmask, or enforcing declarative Gentoo hygiene and privacy rules.
 ---
 
 # LocezOS Garden — Declarative Fleet Architect & Steward Skill
@@ -34,22 +34,14 @@ Whenever you add, move, or refactor a package, USE flag, `/etc` file, service, s
 - **WHY**: Remember the 4-layer `/etc` merge priority:
   `framework common/etc` → `active mixins/etc` → `garden common/etc` → `host/etc` (last wins).
 
-### Layer 5 — Single-Host Config (`<garden>/profiles/hosts/<host>/` & `<garden>/hosts/<host>/`)
+### Layer 5 — Single-Host Config (`<garden>/hosts/<host>/host.toml` or classic `profiles/hosts/<host>/` + `hosts/<host>/`)
 - **Put it here when**: The setting is **strictly specific to ONE physical machine or VPS**:
-  - `profiles/hosts/<host>/parent`: Base Gentoo profile + ordered list of mixins.
-  - `profiles/hosts/<host>/make.defaults`: Hardware-specific `CPU_FLAGS_*`, `VIDEO_CARDS`, `L10N`.
-  - `profiles/hosts/<host>/packages`: Host-only additions or `-cat/pkg` exclusions of inherited mixin packages (must be alphabetically sorted!).
-  - `profiles/hosts/<host>/package.use` / `package.mask`: Host-only per-package tweaks (no `*/*`, no `USE_EXPAND:`).
-  - `hosts/<host>/make.conf`: Host `MAKEOPTS`, `EMERGE_DEFAULT_OPTS` (`--jobs`), `COMMON_FLAGS`, mirrors.
-  - `hosts/<host>/host.toml`: Full-stack structured host spec:
-    - `[system]` (`hostname`, `timezone`, `locale`, `keymap`, `kernel` in `bin|uki|custom`).
-    - `[users.<name>]` (non-`root`: `groups`, `shell`, `ssh_keys` incl. `github:<handle>`, `sudo` in `none|wheel|nopasswd`).
-    - `[network]` (`ssh_port`, `open_tcp_ports`, `open_udp_ports`, `forward_policy`)—avoid duplicating `nftables.conf` / `10-sshd.local` / `90-locezos-hardening.conf` unless you genuinely need custom raw nftables rules.
-    - `[storage]` (`trim`, `btrfs_snapshots` in `none|auto|btrfs|snapper`).
-  - `hosts/<host>/veil.pub` & `hosts/<host>/secrets/*.age`: Per-host `age`-encrypted secrets managed by `locezos veil` (decrypted only to tmpfs `/run/secrets/` `0400` at `bloom veil` / `awaken`; never commit `veil.key` or plaintext files).
-  - `hosts/<host>/services` & `user-services`: Host-only enabled units or `-unit` disables overriding a mixin.
-  - `hosts/<host>/etc/`: Truly host-unique static files (`motd`, custom hardware udev/modprobe rules, static `nftables.conf` override).
-  - `hosts/<host>/kernel/config`: Optional tracked custom kernel `.config`.
+  - **Single-file unified `hosts/<host>/host.toml` (recommended modern default via `locezos wish` / `locezos init --unified`)**: presence of `[host]` compiles deterministically into native Portage profiles + `/etc/portage/` in ephemeral staging at `bloom`/`awaken` time (zero generated clutter in Git; `locezos mix`, `mix ui`, `bloom`, `awaken`, `lint`, `amber`, and `bouquet` all work natively—never create stray legacy `profiles/hosts/<host>/` files on a unified host!):
+    - `[host]` (`arch`, optional `base_profile`, `mixins`), `[hardware]` (`cpu_flags`, `video_cards`, `input_devices`, `l10n`, `make_jobs`, `emerge_jobs`, `v3`, `binhost`, `gentoo_mirror`), `[portage]` (`packages`, `exclude`, `overlays`, `use`, `keywords`, `mask`, `make_conf`, `make_defaults`), `[services]` (`enable`, `disable`, `user_enable`, `user_disable`, `eselect`).
+    - `[system]` (`hostname`, `timezone`, `locale`, `keymap`, `kernel` in `bin|uki|custom`), `[users.<name>]` (non-`root`: `groups`, `shell`, `ssh_keys` incl. `github:<handle>`, `sudo` in `none|wheel|nopasswd`), `[network]` (`ssh_port`, `open_tcp_ports`, `open_udp_ports`, `forward_policy`—avoid duplicating `nftables.conf` / `10-sshd.local` / `90-locezos-hardening.conf` unless you need custom raw rules), `[storage]` (`trim`, `btrfs_snapshots` in `none|auto|btrfs|snapper`).
+    - `[etc."<rel>"]`: inline tiny UTF-8 snippets (`<= 16` lines & `<= 1 KiB`) via `content`; reference large, script, or binary files via `source = "files/..."` or `"etc/..."` (relative to `hosts/<host>/`, strictly contained, mutually exclusive with `content`, optional octal `mode & 0o755`, `.tmpl` supported).
+  - **Classic multi-file layout** (100% supported; opt in via `locezos wish --classic` or consolidate anytime with `locezos distill [--dry-run] [--show-compiled] [--prune-legacy]`): `profiles/hosts/<host>/` (`parent`, `make.defaults`, sorted `packages`, `package.use`, `package.mask`) + `hosts/<host>/` (`make.conf`, `repos.conf/`, `binrepos.conf/`, `services`/`user-services`, `eselect`, `etc/`, and `[system]`/`[users]`/`[network]`/`[storage]` in `host.toml`).
+  - **Shared per-host assets (both layouts)**: `hosts/<host>/veil.pub` & `hosts/<host>/secrets/*.age` (`locezos veil`, decrypted only to tmpfs `/run/secrets/` `0400`), optional `hosts/<host>/kernel/config`, and any `source`-referenced files under `hosts/<host>/`.
 
 ### Temporary Sandbox — `/var/lib/portage/world` (Not in Git)
 - **Use when**: Testing a package for 10 minutes with `sudo emerge -av <pkg>`.
@@ -66,7 +58,7 @@ Whenever you add, move, or refactor a package, USE flag, `/etc` file, service, s
 | `profiles/.../package.accept_keywords` | Documented `# reason` + `cat/pkg ~arch` | Never `*/*` wildcards; never undocumented keywords. |
 | `hosts/<h>/package.accept_keywords/00-overlays` | `cat/pkg::<ov> ~arch` (or `*/*::locez ~arch`) | Don't wildcard huge third-party overlays like `*/*::guru` unless explicitly intended. |
 | `hosts/<h>/*/zz-autounmask` | Temporary Portage autounmask inbox | Don't let rules pile up here permanently—fold them into the proper mixin or host profile! |
-| `hosts/<h>/host.toml` | `[system]`, `[users.<name>]`, `[network]`, `[storage]` | Never manage `[users.root]`; never commit raw private keys or internal LAN IPs in public gardens. |
+| `hosts/<h>/host.toml` | Unified `[host]`, `[hardware]`, `[portage]`, `[services]`, `[etc]` (`content` XOR `source`), plus `[system]`, `[users.<name>]`, `[network]`, `[storage]` | Never set both `content` & `source`, escape `hosts/<h>/`, put `*/*` in `[portage.use]`, manage `[users.root]`, or commit secrets/LAN IPs. |
 | `hosts/<h>/veil.pub` & `hosts/<h>/secrets/*.age` | Public `age1...`/`ssh-...` recipients & valid `age` ciphertexts (`locezos veil`) | Never commit `veil.key`, `AGE-SECRET-KEY-*`, non-`.age` files, symlinks, or subdirectories under `secrets/`. |
 | `<garden>/locezos.lock` | Deterministic lockfile generated by `locezos amber` | Don't hand-edit digests; refresh via `locezos amber` and audit with `locezos amber check --strict`. |
 | `profiles/presets.toml` | Named host presets (`mixins = [...]`, `summary = "..."`) for `wish`, `init --preset` & `mixins` | Never hardcode presets in Python; gardens may add or override presets in `<garden>/profiles/presets.toml`. |
@@ -90,9 +82,10 @@ Run these checks periodically or whenever reorganizing a garden:
    locezos awaken --dry-run          # Terraform-style convergence preview before applying
    ```
    *(On a new machine, onboard an existing shared garden via `locezos garden clone <git-url> [dest]`, `locezos garden link [path]`, or bare-metal `sh src/locezos/scripts/bootstrap.sh --garden <git-url> --host <name>`.)*
-2. **Pin & share host recipes safely**:
+2. **Migrate classic hosts, pin lockfiles & share host recipes safely**:
+   - Consolidate classic multi-file hosts into single-file `host.toml` anytime with `locezos distill --dry-run --show-compiled` then `locezos distill --prune-legacy` (smartly inlines `<= 16L & <= 1 KiB` `/etc` snippets via `content`, keeps larger/binary files as `source = "etc/..."`, and preserves referenced assets, `veil.pub`, `secrets/`, and `kernel/`).
    - After fleet updates stabilize, run `locezos amber` to update `<garden>/locezos.lock` and commit it alongside host changes (`locezos amber sync` restores exact git commits on another machine).
-   - Share a single host publicly with `locezos bouquet` or `locezos bouquet --export <dir|.tar.gz>` (automatically strips `secrets/`, `*.age`, private keys & raw SSH pubkeys, and runs the privacy guard on every staged file).
+   - Share a single host publicly with `locezos bouquet` or `locezos bouquet --export <dir|.tar.gz> [--single-file]` (automatically strips `secrets/`, `*.age`, private keys & raw SSH pubkeys, scans `host.toml` + `source` files, and with `--single-file` exports a standalone distilled `host.toml` + assets).
 3. **Prune stale generations (`rings`), keywords & ad-hoc `@world` drift**:
    - Keep `/var/lib/locezos/rings/` tidy with `locezos rings prune --keep 10 --dry-run` (preserves the active ring and GCs unreferenced blobs).
    - Check `locezos status` for `adhoc` `@world` entries (`locezos mix adopt` or `emerge --deselect && locezos prune`).
