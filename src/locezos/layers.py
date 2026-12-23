@@ -189,20 +189,30 @@ def _plan_etc_full(
                 ops_r, _ = kernel.plan_file_tree(aroot, desired_r, tracked_r)
                 diffs.extend(EtcChange(op.action, op.dst, op.src, op.mode, op.payload) for op in ops_r)
     return diffs, {k: v for k, v in next_etc_tracked.items() if k in desired_etc}
+class _SystemdQueryResult(dict):
+    """dict[str, (state, active, failed)] carrying vendor-preset-enabled unit names."""
+
+    def __init__(self, data: dict[str, tuple[str, bool, bool]], preset_enabled: frozenset[str] = frozenset()) -> None:
+        super().__init__(data)
+        self.preset_enabled = preset_enabled
+
 def _parse_systemctl_show(output: str, units: list[str]) -> dict[str, tuple[str, bool, bool]]:
-    res = {}
+    res: dict[str, tuple[str, bool, bool]] = {}
+    preset_on: set[str] = set()
     for u, blk in zip(units, [b for b in output.strip().split("\n\n") if b.strip()]):
         p = dict(ln.split("=", 1) for ln in blk.splitlines() if "=" in ln)
         ls, ufs, act = p.get("LoadState", "not-found").strip(), p.get("UnitFileState", "").strip(), p.get("ActiveState", "").strip()
         res[u] = ("not-found" if (ls == "not-found" or not ufs) else ufs, act == "active", act == "failed")
-    return {u: res.get(u, ("not-found", False, False)) for u in units}
+        if p.get("UnitFilePreset", "").strip() == "enabled":
+            preset_on.add(u)
+    return _SystemdQueryResult({u: res.get(u, ("not-found", False, False)) for u in units}, frozenset(preset_on))
 def batch_systemd_query(units: list[str], *, user: bool) -> dict[str, tuple[str, bool, bool]]:
     if not units:
-        return {}
+        return _SystemdQueryResult({})
     if any(not u or u.startswith("-") for u in units):
         ui.die(f"invalid systemd unit in query: {units!r}")
-    cp = system.run(["systemctl", *(["--user"] if user else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState", "--", *units], check=False, capture=True)
-    return _parse_systemctl_show(cp.stdout, units) if cp.returncode == 0 and cp.stdout.strip() else {u: ("not-found", False, False) for u in units}
+    cp = system.run(["systemctl", *(["--user"] if user else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState,UnitFilePreset", "--", *units], check=False, capture=True)
+    return _parse_systemctl_show(cp.stdout, units) if cp.returncode == 0 and cp.stdout.strip() else _SystemdQueryResult({u: ("not-found", False, False) for u in units})
 
 def _service_entries(spec: HostSpec, is_user: bool) -> list[tuple[str, bool]]:
     entries = system.collect_service_entries(spec, "user-services" if is_user else "services")
@@ -218,7 +228,10 @@ def _service_entries(spec: HostSpec, is_user: bool) -> list[tuple[str, bool]]:
     return list(dict([*entries, *realm.realm_services(cfg), *system.read_service_map(spec.host_dir / "services").items(), *uni]).items())
 def _svc_rows(entries: list[tuple[str, bool]], is_user: bool, q: dict[str, tuple[str, bool, bool]], orphans: list[str] = ()) -> list[ServiceStatus]:  # type: ignore[assignment]
     rows = [ServiceStatus(u, is_user, dis, st, ok := (st not in ("enabled", "enabled-runtime")) if dis else (st in ("enabled", "enabled-runtime", "static")), (rf if ok else False) if not dis else False) for u, dis in entries for st, _, rf in [q[u]]]
+    preset_on = getattr(q, "preset_enabled", frozenset())
     for u in orphans:
+        if u in preset_on:
+            continue
         st, active, _ = q[u]
         if st in ("enabled", "enabled-runtime") or (active and st != "not-found"):
             rows.append(ServiceStatus(u, is_user, True, "ORPHAN", False, False))
@@ -295,7 +308,7 @@ def _spawn_host_probes(spec: HostSpec, *, ctx: Context | None = None, manifest_p
         if units := [x for x, _ in entries] + orphs:
             if any(not u or u.startswith("-") for u in units):
                 ui.die(f"invalid systemd unit in query: {units!r}")
-            svcs.append((entries, orphs, is_u, units, _popen(["systemctl", *(["--user"] if is_u else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState", "--", *units])))
+            svcs.append((entries, orphs, is_u, units, _popen(["systemctl", *(["--user"] if is_u else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState,UnitFilePreset", "--", *units])))
     return svcs, [(m, t, _popen(["eselect", "--brief", m, "show"])) for m, t in _eselect_entries(spec)]
 def _drain_host_probes(svcs, es) -> tuple[list[ServiceStatus], list[EselectStatus]]:
     srows = [r for entries, orphs, is_u, units, p in svcs for out, rc in [(p.communicate()[0], p.returncode) if p else ("", 1)] for r in _svc_rows(entries, is_u, _parse_systemctl_show(out, units) if rc == 0 and out.strip() else {u: ("not-found", False, False) for u in units}, orphs)]
@@ -722,6 +735,11 @@ def build_host_fibers(
         for rel, src in _walk_etc_dir(cdir).items():
             if rel not in owned_etc:
                 common_etc[rel] = src
+    provider_etc: dict[Path, Path] = {}
+    for pdir in spec.provider_dirs:
+        for rel, src in _walk_etc_dir(pdir).items():
+            if rel not in owned_etc and rel not in common_etc:
+                provider_etc[rel] = src
 
     net_cfg = host_cfg.get("network") if isinstance(host_cfg.get("network"), dict) else {}
     has_firewall = ("hardening" in active_names) or bool(net_cfg) or (Path("nftables.conf") in base_etc_map)
@@ -739,6 +757,9 @@ def build_host_fibers(
         scope.provide("package", prov)
         for eff in prov.compile_effects(ctx, spec):
             scope.emit(eff)
+        if (fhs := scope.service("fhs")) is not None:
+            for rel, src in sorted(provider_etc.items()):
+                scope.emit(fhs.put_file(etc_root / rel, system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), fiber_id="provider:portage"))
 
     def _setup_systemd(scope: kernel.FiberScope) -> None:
         prov = _SystemdProvider()
@@ -810,7 +831,7 @@ def build_host_fibers(
                 scope.emit(fhs.put_file(aroot / rstr, payload, mode, fiber_id="host:files"))
 
     fctx.register(kernel.FiberSpec("provider:fhs", provides=("fhs",), setup=_setup_fhs))
-    fctx.register(kernel.FiberSpec("provider:portage", provides=("package",), setup=_setup_portage))
+    fctx.register(kernel.FiberSpec("provider:portage", provides=("package",), inject=("fhs",), setup=_setup_portage))
     fctx.register(kernel.FiberSpec("provider:systemd", provides=("init",), setup=_setup_systemd))
     if has_firewall:
         fctx.register(kernel.FiberSpec("provider:firewall", provides=("firewall",), setup=_setup_firewall))

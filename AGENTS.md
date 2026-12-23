@@ -46,8 +46,10 @@ This repository (`locez/locezos`, **public**) is the upstream declarative Gentoo
     - Compiled deterministically by `grimoire.py` into virtual Portage profile + `profiles.desc` + `/etc/portage/` in ephemeral staging during `bloom` (zero generated clutter in Git).
   - **Classic multi-file layout** (hosts without `[host]` in `host.toml`): `profiles/hosts/<host>/` (`parent`, `make.defaults`, `packages`, `package.use`, `package.mask`) + thin `hosts/<host>/` overrides (`make.conf`, `repos.conf/`, `binrepos.conf/`, `env/`, `package.env/`, `package.accept_keywords/00-overlays`, `zz-autounmask`, `etc/`, `services` / `user-services`, `eselect`, `crossdev.targets`). Migrate anytime via `locezos garden migrate`.
   - Both layouts share optional `hosts/<host>/veil.pub` (public age/SSH recipients), `hosts/<host>/secrets/*.age` (decrypted to `/run/secrets/` `0400` by `locezos veil reveal` / `bloom veil`, with orphan pruning even when the last secret is deleted), and optional `hosts/<host>/kernel/config`.
-- **`hosts/common/`** (in `locezos`; optionally extended/overridden by `<garden>/hosts/common/`):
-  - Shared `repos.conf/` and whitelisted `/etc/` files (`fish/conf.d/60-locezos-shell.fish`, `fish/completions/locezos.fish`, `gnupg/pinentry-auto`, `sysctl.d/99-bbr.conf`, locale defaults).
+- **`hosts/common/`** (distro-agnostic OS defaults in `locezos`; optionally extended/overridden by `<garden>/hosts/common/`):
+  - Whitelisted distro-independent `/etc/` files (`fish/conf.d/60-locezos-shell.fish`, `fish/completions/locezos.fish`, `gnupg/pinentry-auto`, `sysctl.d/90-locezos-tuning.conf`, `systemd/`, `tmux.conf`, locale defaults).
+- **`providers/portage/common/`** (Portage `PackageSeam` provider defaults; optionally extended via `<garden>/providers/portage/common/` or `<garden>/hosts/common/repos.conf/`):
+  - Portage-specific shared `repos.conf/` (`gentoo.conf`, `locez.conf`, `locezos.conf`) and `etc/dispatch-conf.conf`, projected only when `PortageProvider` is active so `hosts/common/` stays 100% package-manager-agnostic.
 
 ## Portage Profile Syntax Constraints (Important)
 - Profile `package.use` and `package.accept_keywords` do **NOT** allow `*/*` wildcards or `USE_EXPAND:` colon syntax.

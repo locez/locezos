@@ -87,7 +87,7 @@ def _plan_dir_sync(label: str, srcs: list[Path], dst: Path, *, excludes: tuple[s
 def managed_repos(ctx: Context) -> list[tuple[str, Path, Path]]:
     return [(ctx.repo_dst.name, ctx.framework_root, ctx.repo_dst), *([(ctx.garden_repo_name, ctx.garden_root, ctx.garden_repo_dst)] if ctx.is_split_garden else [])]
 def repos_conf_dirs(spec: HostSpec) -> list[Path]:
-    return [b / "repos.conf" for b in (spec.host_dir, *reversed(spec.common_dirs[1:]), *reversed(spec.active_mixins), *spec.common_dirs[:1]) if (b / "repos.conf").is_dir()]
+    return [b / "repos.conf" for b in (spec.host_dir, *reversed(spec.common_dirs[1:]), *reversed(spec.provider_dirs[1:]), *reversed(spec.active_mixins), *spec.common_dirs[:1], *spec.provider_dirs[:1]) if (b / "repos.conf").is_dir()]
 
 def render_portage_entries(ctx: Context, spec: HostSpec, data: dict, compiled: grimoire.CompiledHost) -> dict[str, tuple[bytes, int]]:
     """Resolve final rendered bytes and exact POSIX modes for all compiled /etc/portage files."""
@@ -190,7 +190,7 @@ def _sync_portage_ledger(ctx: Context, files: dict[str, str], *, dry_run: bool =
 
 def _collect_portage_entries(spec: HostSpec, stage: _UnifiedStage | None) -> dict[Path, tuple[bool, str | int, Path]]:
     wanted: dict[Path, tuple[bool, str | int, Path]] = _walk_entries(stage.host_portage, ()) if stage is not None else {}
-    rc_dirs = [b / "repos.conf" for b in (*reversed(spec.common_dirs[1:]), *reversed(spec.active_mixins), *spec.common_dirs[:1]) if (b / "repos.conf").is_dir()] if stage is not None else repos_conf_dirs(spec)
+    rc_dirs = [d for d in repos_conf_dirs(spec) if d.parent != spec.host_dir] if stage is not None else repos_conf_dirs(spec)
     for sr in rc_dirs:
         for rel, meta in _walk_entries(sr, (), Path("repos.conf")).items():
             wanted.setdefault(rel, meta)

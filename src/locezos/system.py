@@ -220,7 +220,7 @@ def resolve_host(ctx: Context, host: str) -> HostSpec:
         ui.die(f"unknown host '{host}' ({f'available: {", ".join(avail)}' if avail else f'no hosts in {ctx.garden_root} — pass --garden <repo> or run {ctx.prog!r} seed host'})")
     if not prof_dir.is_dir() and not grimoire.is_unified_host(host_dir):
         ui.die(f"missing profile directory: {prof_dir}")
-    return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir, host_dir=host_dir))
+    return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir, host_dir=host_dir), ctx.provider_common_dirs("portage"))
 
 def _to_virtual_etc_path(host_dir: Path, raw_bytes: bytes | None, mode: int, is_tmpl: bool, src_path: Path | None) -> VirtualEtcPath:
     if src_path is not None:
@@ -229,7 +229,7 @@ def _to_virtual_etc_path(host_dir: Path, raw_bytes: bytes | None, mode: int, is_
 
 def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
     result: dict[Path, Path] = {}
-    for b in (*spec.common_dirs[:1], *spec.active_mixins, *spec.common_dirs[1:], spec.host_dir):
+    for b in (*spec.provider_dirs[:1], *spec.common_dirs[:1], *spec.active_mixins, *spec.provider_dirs[1:], *spec.common_dirs[1:], spec.host_dir):
         if (etc_dir := b / "etc").is_dir():
             for src in sorted((Path(e.path) for e in _walk_files(etc_dir)), key=lambda p: (p.suffix != ".tmpl", p)):
                 rel = etc_rel_path(etc_dir, src)

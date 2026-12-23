@@ -460,7 +460,7 @@ def _lookup_overlay(ctx: Context, name: str, overlay_uris: dict[str, str] | None
                     srcs = [(s.attrib.get("type", "").strip(), (s.text or "").strip()) for s in r.findall("source")]
                     if (hit := next(((t, u) for pf in ("git", "mercurial", "rsync", "svn") for t, u in srcs if t == pf and u), None) or next(((t, u) for t, u in srcs if t and u), None)) and _is_safe_uri(hit[1]):
                         return hit
-    for cdir in reversed(ctx.common_dirs):
+    for cdir in reversed((*ctx.provider_common_dirs("portage"), *ctx.common_dirs)):
         if (kv := _parse_ini_sections(cdir / "repos.conf" / f"{name}.conf").get(name)) and (u := kv.get("sync-uri")):
             return kv.get("sync-type", "git"), u
     raise ValueError(f"cannot resolve overlay '{name}' = 'auto' offline (pass overlay_uris or explicit URI)")

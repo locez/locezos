@@ -775,6 +775,52 @@ class TestServicesDeletionConvergenceAndRemoteSafety(unittest.TestCase):
             self.assertEqual(systemd.calls, [["systemctl", "disable", "--now", "--", "fstrim.timer"]])
             self.assertEqual(layers.load_services_manifest(mpath), {"system": [], "user": []})
 
+    def test_vendor_preset_enabled_orphan_released_without_disabling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, hdir, _, _ = _make_convergence_env(base)
+            mpath = layers.resolve_services_manifest_path(ctx)
+            (hdir / "host.toml").write_text(
+                '[host]\narch = "amd64"\nmixins = ["base"]\n\n[services]\nenable = ["zfs.target"]\n',
+                encoding="utf-8",
+            )
+            layers.save_services_manifest(
+                mpath,
+                {"system": ["zfs.target", "zfs-mount.service", "zfs-import-cache.service", "cronie.service"], "user": []},
+                sudo=False,
+            )
+            calls: list[list[str]] = []
+
+            def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+                c = cmd[1:] if cmd and cmd[0] == "sudo" else list(cmd)
+                if c[:2] == ["systemctl", "show"]:
+                    us = c[c.index("--") + 1 :]
+                    blocks = []
+                    for u in us:
+                        preset = "enabled" if u.startswith("zfs") else "disabled"
+                        blocks.append(f"LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nUnitFilePreset={preset}")
+                    return subprocess.CompletedProcess(cmd, 0, "\n\n".join(blocks) + "\n", "")
+                calls.append(c)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(subprocess, "run", side_effect=_fake_run):
+                chg, _ = _quiet(layers._reconcile_services, ctx, system.resolve_host(ctx, "starlight"), dry_run=False)
+            self.assertTrue(chg)
+            # Only non-preset cronie.service is disabled; preset-enabled zfs-mount & zfs-import-cache are released untouched!
+            self.assertEqual(calls, [["systemctl", "disable", "--now", "--", "cronie.service"]])
+            self.assertEqual(layers.load_services_manifest(mpath), {"system": ["zfs.target"], "user": []})
+
+            # Explicit [services].disable STILL disables even a vendor-preset-enabled unit
+            calls.clear()
+            (hdir / "host.toml").write_text(
+                '[host]\narch = "amd64"\nmixins = ["base"]\n\n[services]\ndisable = ["zfs-share.service"]\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(subprocess, "run", side_effect=_fake_run):
+                chg2, _ = _quiet(layers._reconcile_services, ctx, system.resolve_host(ctx, "starlight"), dry_run=False)
+            self.assertTrue(chg2)
+            self.assertEqual(calls, [["systemctl", "disable", "--now", "--", "zfs-share.service"]])
+
     def test_all_remote_transport_units_with_and_without_suffix_never_pass_now(self) -> None:
         transport_base_names = (
             "sshd",

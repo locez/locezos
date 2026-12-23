@@ -2905,7 +2905,7 @@ class TestDeletionConvergenceInvariants(unittest.TestCase):
             "lockfile": re.compile(r"lockfile", re.I),
         }
         hits: list[str] = []
-        for root in (config.PACKAGE_ROOT, config.REPO_ROOT / "hosts/common", config.REPO_ROOT / "profiles"):
+        for root in (config.PACKAGE_ROOT, config.REPO_ROOT / "hosts/common", config.REPO_ROOT / "providers", config.REPO_ROOT / "profiles"):
             if not root.exists():
                 continue
             for p in sorted(root.rglob("*")):
@@ -3567,6 +3567,27 @@ class TestCordisInvariants(unittest.TestCase):
                     (sb_ex["portage_dst"] / "package.use/cross-aarch64").exists(),
                     "CE-CRD5a: removed [etc.'portage/package.use/cross-aarch64'] leaked on disk due to PORTAGE_EXCLUDES",
                 )
+
+            # 4. Upstream hosts/common/ stays 100% package-manager-agnostic; Portage defaults live in providers/portage/common/
+            with self.subTest("portage-provider-defaults-isolation"):
+                hc = config.REPO_ROOT / "hosts/common"
+                pc = config.REPO_ROOT / "providers/portage/common"
+                self.assertFalse((hc / "repos.conf").exists(), "hosts/common/ must not hold Portage repos.conf/")
+                self.assertFalse((hc / "etc/dispatch-conf.conf").exists(), "hosts/common/etc/ must not hold Gentoo dispatch-conf.conf")
+                for rel in ("repos.conf/gentoo.conf", "repos.conf/locez.conf", "repos.conf/locezos.conf", "etc/dispatch-conf.conf"):
+                    self.assertTrue((pc / rel).is_file(), f"missing PortageProvider default: providers/portage/common/{rel}")
+                real_ctx = Context(config.REPO_ROOT, base / "iso_garden")
+                (real_ctx.garden_root / "profiles").mkdir(parents=True, exist_ok=True)
+                (real_ctx.garden_root / "profiles/repo_name").write_text("iso-blooms\n", encoding="utf-8")
+                (real_ctx.garden_root / "hosts/iso").mkdir(parents=True, exist_ok=True)
+                (real_ctx.garden_root / "hosts/iso/host.toml").write_text('[host]\narch = "amd64"\nmixins = ["base"]\n', encoding="utf-8")
+                iso_spec = system.resolve_host(real_ctx, "iso")
+                self.assertIn(Path("dispatch-conf.conf"), system.collect_etc_map(iso_spec))
+                self.assertIn(pc / "repos.conf", portage.repos_conf_dirs(iso_spec))
+                fctx_iso = layers.build_host_fibers(real_ctx, iso_spec, etc_root=base / "iso_etc")
+                dc_eff = [e for e in fctx_iso.effects("file") if e.rel == "dispatch-conf.conf"]
+                self.assertEqual(len(dc_eff), 1)
+                self.assertEqual(dc_eff[0].fiber_id, "provider:portage")
 
     def test_inv_crd6_hardware_ssot_incremental_profile_crossdev_and_local_overlay(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

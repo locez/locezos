@@ -55,6 +55,10 @@ class Context:
     def common_dirs(self) -> tuple[Path, ...]:
         gc = self.garden_root / "hosts" / "common"
         return (self.framework_root / "hosts" / "common", *([gc] if self.is_split_garden and gc.is_dir() else []))
+    def provider_common_dirs(self, provider: str = "portage") -> tuple[Path, ...]:
+        fw = self.framework_root / "providers" / provider / "common"
+        gc = self.garden_root / "providers" / provider / "common"
+        return (*([fw] if fw.is_dir() else []), *([gc] if self.is_split_garden and gc.is_dir() else []))
     def rel_display(self, path: Path) -> str:
         for base in (self.garden_root, self.framework_root):
             try:
@@ -70,6 +74,7 @@ class HostSpec:
     prof_dir: Path
     common_dirs: tuple[Path, ...]
     active_mixins: tuple[Path, ...] = ()
+    provider_dirs: tuple[Path, ...] = ()
 @dataclass(frozen=True, slots=True)
 class EtcChange:
     action: str
