@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import tomllib
@@ -18,11 +19,11 @@ from . import config, ui
 from .context import Context
 
 DISTILL_INLINE_MAX_LINES, DISTILL_INLINE_MAX_BYTES = 16, 1024
-_TOP_SECTIONS = ("host", "hardware", "portage", "services", "system", "users", "network", "storage", "etc")
+_TOP_SECTIONS = ("host", "hardware", "portage", "services", "system", "users", "network", "storage", "etc", "files")
 _KEYS = {k: frozenset(v.split()) for k, v in (
     ("top", " ".join(_TOP_SECTIONS)), ("host", "arch base_profile mixins"),
     ("hw", "cpu_flags video_cards input_devices l10n make_jobs emerge_jobs v3 binhost gentoo_mirror"),
-    ("portage", "packages exclude overlays use keywords mask make_conf make_defaults"),
+    ("portage", "packages exclude overlays use keywords mask make_conf make_defaults crossdev"),
     ("svc", "enable disable user_enable user_disable eselect"), ("etc", "content source mode"),
 )}
 _VALID_BINHOSTS, _VALID_MIRRORS = frozenset({"official", "ustc", "tuna", "none"}), frozenset({"official", "ustc", "tuna"})
@@ -49,6 +50,8 @@ class CompiledHost:
     profiles_desc_line: str
     etc_templates: frozenset[str] = frozenset()
     etc_sources: dict[str, Path] = field(default_factory=dict)
+    crossdev: tuple[str, ...] = ()
+    extra_fhs: dict[str, dict[str, tuple[bytes, int]]] = field(default_factory=dict)
 
 
 def is_unified_data(data: object) -> bool:
@@ -88,8 +91,69 @@ def unified_binhost_enabled(host_dir: Path) -> bool:
 def _is_safe_uri(v: object) -> bool:
     return isinstance(v, str) and "$(" not in v and bool(_URI_RE.match(v))
 
+def is_safe_crossdev_arg(v: object) -> bool:
+    """Validate a single crossdev CLI arg string against shell metacharacters, control chars, and unbalanced quotes."""
+    if not isinstance(v, str) or not (s := v.strip()):
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c in ("`", "$", "\\", ";", "|", "&", ">", "<") for c in s):
+        return False
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        return False
+    return bool(toks) and all(toks)
+
+def _reserved_portage_reason(subrel: str) -> str | None:
+    parts = Path(subrel).parts
+    if parts and parts[0] in ("make.profile", "gnupg"):
+        return f"cannot target reserved Portage path /etc/portage/{subrel}"
+    if "zz-autounmask" in parts:
+        return f"cannot target reserved Portage autounmask path /etc/portage/{subrel}"
+    return None
+
 def _is_clean_rel(raw: object) -> bool:
     return isinstance(raw, str) and bool(raw) and not raw.startswith("/") and not raw.endswith("/") and "\\" not in raw and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw) and all(p and p not in (".", "..") for p in raw.split("/"))
+
+def is_allowed_fhs_path(raw: object) -> tuple[str, str] | None:
+    """Validate an absolute canonical POSIX path under config.ALLOWED_FHS_ROOTS -> (root, rel)."""
+    if (
+        not isinstance(raw, str)
+        or not raw.startswith("/")
+        or raw.endswith("/")
+        or "//" in raw
+        or "\\" in raw
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw)
+    ):
+        return None
+    for root in sorted(config.ALLOWED_FHS_ROOTS, key=len, reverse=True):
+        prefix = f"{root}/"
+        if raw.startswith(prefix):
+            rel = raw[len(prefix):]
+            return (root, rel) if _is_clean_rel(rel) else None
+    return None
+
+def _compiled_portage_paths(data: dict[str, Any]) -> set[str]:
+    htbl = data.get("host") if isinstance(data.get("host"), dict) else {}
+    hw = data.get("hardware") if isinstance(data.get("hardware"), dict) else {}
+    pt = data.get("portage") if isinstance(data.get("portage"), dict) else {}
+    raw_m = htbl.get("mixins", ())
+    mixins = [str(m) for m in raw_m] if isinstance(raw_m, list) else []
+    binhost = str(hw["binhost"]) if "binhost" in hw else ("official" if "binpkg" in mixins else "none")
+    gm = hw.get("gentoo_mirror")
+    sync_uri = config.BINHOST_MIRRORS[gm][2] if isinstance(gm, str) and gm in config.BINHOST_MIRRORS else (gm if isinstance(gm, str) and gm else None)
+    paths = {"make.conf"}
+    if binhost != "none":
+        paths.add("binrepos.conf/gentoo.conf")
+    if sync_uri:
+        paths.add("repos.conf/gentoo.conf")
+    if isinstance(ovs := pt.get("overlays"), dict):
+        paths.update(f"repos.conf/{ov}.conf" for ov in ovs if isinstance(ov, str) and config.REPO_NAME_RE.match(ov))
+    has_kw = bool(isinstance(pt.get("keywords"), dict) and pt["keywords"])
+    if not has_kw and isinstance(pkgs := pt.get("packages"), list):
+        has_kw = any(isinstance(it, str) and "::" in it and it.partition("::")[2] not in ("", "gentoo") for it in pkgs)
+    if has_kw:
+        paths.add("package.accept_keywords/00-overlays")
+    return paths
 
 def _norm_unit(raw: object) -> str | None:
     if not isinstance(raw, str) or not (u := raw.strip()) or u.startswith("-") or "/" in u or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u):
@@ -103,7 +167,12 @@ def _resolve_source(host_dir: Path, source: str) -> Path | None:
     if not _is_clean_rel(source):
         return None
     try:
-        cand = (host_dir / source).resolve()
+        cur = host_dir
+        for part in source.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        cand = cur.resolve()
         return cand if cand.is_relative_to(host_dir.resolve()) and cand.is_file() else None
     except OSError:
         return None
@@ -196,8 +265,10 @@ def lint_unified_manifest(
             for nm, uri in ovt.items():
                 if not isinstance(nm, str) or not config.REPO_NAME_RE.match(nm) or nm in reserved:
                     add(("ERROR", f"[portage.overlays] invalid or reserved overlay name {nm!r}"))
-                if uri != "auto" and not _is_safe_uri(uri):
+                if uri not in ("auto", "local") and not _is_safe_uri(uri):
                     add(("ERROR", f"[portage.overlays.{nm}] invalid URI {uri!r}"))
+        if "crossdev" in pt and (cd := _check_strlist(pt["crossdev"], "[portage] crossdev", issues)) is not None:
+            issues.extend(("ERROR", f"[portage] invalid crossdev entry {c!r}") for c in cd if not is_safe_crossdev_arg(c))
         if "use" in pt and (ut := _check_tbl(pt["use"], None, "[portage.use]", issues)) is not None:
             for a, fls in ut.items():
                 if not isinstance(a, str) or a.startswith("-") or "*" in a or ":" in a or not config.ATOM_RE.match(a):
@@ -218,6 +289,17 @@ def lint_unified_manifest(
                         add(("ERROR", f"[portage.{mk}] invalid variable name {k!r}"))
                     if not _is_safe_make_val(v):
                         add(("ERROR", f"[portage.{mk}.{k}] unsafe or non-string value {v!r}"))
+        if isinstance(hw_tbl := data.get("hardware"), dict) and isinstance(md_tbl := pt.get("make_defaults"), dict):
+            for hk, mkeys in (
+                ("cpu_flags", ("CPU_FLAGS_X86", "CPU_FLAGS_ARM")),
+                ("video_cards", ("VIDEO_CARDS",)),
+                ("input_devices", ("INPUT_DEVICES",)),
+                ("l10n", ("L10N",)),
+            ):
+                if hw_tbl.get(hk):
+                    for mkey in mkeys:
+                        if mkey in md_tbl:
+                            add(("WARN", f"[portage.make_defaults.{mkey}] duplicates [hardware].{hk} — declare hardware flags only in [hardware]"))
     if "services" in data and (sv := _check_tbl(data["services"], _KEYS["svc"], "[services]", issues)) is not None:
         sets: dict[str, set[str]] = {}
         for sk in ("enable", "disable", "user_enable", "user_disable"):
@@ -236,28 +318,63 @@ def lint_unified_manifest(
                     add(("ERROR", f"[services.eselect] invalid module {mod!r}"))
                 if not isinstance(tgt, str) or not _ES_TGT_RE.match(tgt):
                     add(("ERROR", f"[services.eselect.{mod}] invalid target {tgt!r}"))
+    compiled_portage = _compiled_portage_paths(data)
+    seen_fhs: dict[str, str] = {}
+
+    def _lint_fhs_entry(section: str, raw_key: object, ent: object, root: str, trel: str) -> None:
+        label = f"[{section}.{raw_key!r}]"
+        full_target = f"{root}/{trel}"
+        if full_target in seen_fhs:
+            prev = seen_fhs[full_target]
+            if prev.startswith(f"[{section}."):
+                add(("ERROR", f"{label} duplicate target {full_target}"))
+            else:
+                add(("ERROR", f"{label} collision on {full_target}: already declared in {prev}"))
+        else:
+            seen_fhs[full_target] = label
+        if root == "/etc" and trel == "portage":
+            add(("ERROR", f"{label} cannot target /etc/portage directory itself"))
+        elif root == "/etc" and trel.startswith("portage/"):
+            subrel = trel[len("portage/"):]
+            if (reason := _reserved_portage_reason(subrel)) is not None:
+                add(("ERROR", f"{label} {reason}"))
+            elif subrel in compiled_portage:
+                add(("ERROR", f"{label} collision on /etc/portage/{subrel}: already compiled by [portage] — edit [portage] instead"))
+        if isinstance(ent, str) or (etbl := _check_tbl(ent, _KEYS["etc"], label, issues)) is None:
+            return
+        hc, hs = ("content" in etbl), ("source" in etbl)
+        if hc == hs:
+            add(("ERROR", f"{label} {'cannot set both' if hc else 'must specify one of'} 'content' and 'source'"))
+        if hc and not isinstance(etbl["content"], str):
+            add(("ERROR", f"{label} 'content' must be a string"))
+        if hs and (not _is_clean_rel(srel := etbl["source"]) or (host_dir is not None and _resolve_source(host_dir, srel) is None)):
+            add(("ERROR", f"{label} {'invalid relative' if not _is_clean_rel(srel) else 'missing or escaping'} 'source' {srel!r}"))
+        if "mode" in etbl and _parse_mode(etbl["mode"]) is None:
+            add(("ERROR", f"{label} invalid octal mode {etbl['mode']!r}"))
+
     if "etc" in data and (et := _check_tbl(data["etc"], None, "[etc]", issues)) is not None:
-        seen_t: set[str] = set()
         for rrel, ent in et.items():
             if not _is_clean_rel(rrel) or not _is_clean_rel(trel := (rrel[:-5] if rrel.endswith(".tmpl") else rrel)):
                 add(("ERROR", f"[etc.{rrel!r}] invalid relative /etc path"))
                 continue
-            if trel in seen_t:
-                add(("ERROR", f"[etc.{rrel!r}] duplicate target /etc/{trel}"))
-            seen_t.add(trel)
-            if isinstance(ent, str) or (etbl := _check_tbl(ent, _KEYS["etc"], f"[etc.{rrel!r}]", issues)) is None:
+            _lint_fhs_entry("etc", rrel, ent, "/etc", trel)
+    if "files" in data and (ft := _check_tbl(data["files"], None, "[files]", issues)) is not None:
+        for rabs, ent in ft.items():
+            if (parsed := is_allowed_fhs_path(rabs)) is None:
+                add(("ERROR", f"[files.{rabs!r}] invalid or disallowed FHS path (allowed roots: {', '.join(config.ALLOWED_FHS_ROOTS)})"))
                 continue
-            hc, hs = ("content" in etbl), ("source" in etbl)
-            if hc == hs:
-                add(("ERROR", f"[etc.{rrel!r}] {'cannot set both' if hc else 'must specify one of'} 'content' and 'source'"))
-            if hc and not isinstance(etbl["content"], str):
-                add(("ERROR", f"[etc.{rrel!r}] 'content' must be a string"))
-            if hs and (not _is_clean_rel(srel := etbl["source"]) or (host_dir is not None and _resolve_source(host_dir, srel) is None)):
-                add(("ERROR", f"[etc.{rrel!r}] {'invalid relative' if not _is_clean_rel(srel) else 'missing or escaping'} 'source' {srel!r}"))
-            if "mode" in etbl and _parse_mode(etbl["mode"]) is None:
-                add(("ERROR", f"[etc.{rrel!r}] invalid octal mode {etbl['mode']!r}"))
+            root, rrel = parsed
+            if not _is_clean_rel(trel := (rrel[:-5] if rrel.endswith(".tmpl") else rrel)):
+                add(("ERROR", f"[files.{rabs!r}] invalid target path under {root}"))
+                continue
+            _lint_fhs_entry("files", rabs, ent, root, trel)
     return issues
 
+
+def extract_crossdev_entries(data: dict) -> list[str]:
+    if not isinstance(pt := data.get("portage"), dict) or not isinstance(raw := pt.get("crossdev"), list):
+        return []
+    return [s for it in raw if isinstance(it, str) and is_safe_crossdev_arg(s := it.strip())]
 
 def extract_service_entries(data: dict, *, user: bool = False) -> list[tuple[str, bool]]:
     if not isinstance(sv := data.get("services"), dict):
@@ -268,31 +385,66 @@ def extract_service_entries(data: dict, *, user: bool = False) -> list[tuple[str
             merged.update((u, wd) for it in raw_l if (u := _norm_unit(it)) is not None)
     return list(merged.items())
 
-def resolve_etc_entries(data: dict, host_dir: Path) -> list[tuple[str, bytes | None, int, bool, Path | None]]:
-    """Resolve [etc."<rel>"] entries to (target_rel, inline_bytes|None, mode, is_tmpl, source_path|None)."""
-    if not isinstance(et := data.get("etc"), dict):
-        return []
-    out: list[tuple[str, bytes | None, int, bool, Path | None]] = []
-    for rrel, ent in sorted(et.items()):
-        if not _is_clean_rel(rrel) or not _is_clean_rel(trel := (rrel[:-5] if (rt := rrel.endswith(".tmpl")) else rrel)):
-            raise ValueError(f"invalid [etc] path {rrel!r}")
-        if isinstance(ent, str):
-            out.append((trel, ent.encode("utf-8"), 0o644, rt, None))
-            continue
-        if not isinstance(ent, dict) or ("content" in ent) == ("source" in ent):
-            raise ValueError(f"[etc.{rrel!r}] must specify exactly one of 'content' or 'source'")
-        exp_m = _parse_mode(ent["mode"]) if "mode" in ent else None
-        if "mode" in ent and exp_m is None:
-            raise ValueError(f"[etc.{rrel!r}] invalid mode {ent['mode']!r}")
-        if "content" in ent:
-            if not isinstance(ent["content"], str):
-                raise ValueError(f"[etc.{rrel!r}] 'content' must be a string")
-            out.append((trel, ent["content"].encode("utf-8"), 0o644 if exp_m is None else exp_m, rt, None))
+def _resolve_fhs_item(label: str, rrel: str, ent: object, host_dir: Path) -> tuple[str, bytes | None, int, bool, Path | None]:
+    rt = rrel.endswith(".tmpl")
+    trel = rrel[:-5] if rt else rrel
+    if not _is_clean_rel(trel):
+        raise ValueError(f"{label} invalid target path")
+    if isinstance(ent, str):
+        return trel, ent.encode("utf-8"), 0o644, rt, None
+    if not isinstance(ent, dict) or ("content" in ent) == ("source" in ent):
+        raise ValueError(f"{label} must specify exactly one of 'content' or 'source'")
+    exp_m = _parse_mode(ent["mode"]) if "mode" in ent else None
+    if "mode" in ent and exp_m is None:
+        raise ValueError(f"{label} invalid mode {ent['mode']!r}")
+    if "content" in ent:
+        if not isinstance(ent["content"], str):
+            raise ValueError(f"{label} 'content' must be a string")
+        return trel, ent["content"].encode("utf-8"), 0o644 if exp_m is None else exp_m, rt, None
+    if (src_p := _resolve_source(host_dir, srel := ent["source"])) is None:
+        raise ValueError(f"{label} source {srel!r} missing or escapes {host_dir}")
+    return trel, None, (stat.S_IMODE(src_p.stat().st_mode) & 0o755) if exp_m is None else exp_m, rt or srel.endswith(".tmpl"), src_p
+
+def resolve_fhs_entries(data: dict, host_dir: Path) -> dict[str, list[tuple[str, bytes | None, int, bool, Path | None]]]:
+    """Resolve [etc] & [files] entries grouped by root: /etc (non-portage), /etc/portage, /boot/loader, /usr/local."""
+    roots = ("/etc", "/etc/portage", *(r for r in config.ALLOWED_FHS_ROOTS if r != "/etc"))
+    grouped: dict[str, list[tuple[str, bytes | None, int, bool, Path | None]]] = {r: [] for r in roots}
+    seen: set[str] = set()
+
+    def _add(root: str, item: tuple[str, bytes | None, int, bool, Path | None], label: str) -> None:
+        trel, raw_b, mode, is_t, src_p = item
+        full = f"{root}/{trel}"
+        if full in seen:
+            raise ValueError(f"{label} duplicate target {full}")
+        seen.add(full)
+        if root == "/etc" and trel == "portage":
+            raise ValueError(f"{label} cannot target /etc/portage directory itself")
+        if root == "/etc" and trel.startswith("portage/"):
+            subrel = trel[len("portage/"):]
+            if (reason := _reserved_portage_reason(subrel)) is not None:
+                raise ValueError(f"{label} {reason}")
+            grouped["/etc/portage"].append((subrel, raw_b, mode, is_t, src_p))
         else:
-            if (src_p := _resolve_source(host_dir, srel := ent["source"])) is None:
-                raise ValueError(f"[etc.{rrel!r}] source {srel!r} missing or escapes {host_dir}")
-            out.append((trel, None, (stat.S_IMODE(src_p.stat().st_mode) & 0o755) if exp_m is None else exp_m, rt or srel.endswith(".tmpl"), src_p))
-    return out
+            grouped[root].append((trel, raw_b, mode, is_t, src_p))
+
+    if isinstance(et := data.get("etc"), dict):
+        for rrel, ent in sorted(et.items()):
+            if not _is_clean_rel(rrel):
+                raise ValueError(f"invalid [etc] path {rrel!r}")
+            lbl = f"[etc.{rrel!r}]"
+            _add("/etc", _resolve_fhs_item(lbl, rrel, ent, host_dir), lbl)
+    if isinstance(ft := data.get("files"), dict):
+        for rabs, ent in sorted(ft.items()):
+            if (parsed := is_allowed_fhs_path(rabs)) is None:
+                raise ValueError(f"invalid or disallowed [files] path {rabs!r}")
+            root, rrel = parsed
+            lbl = f"[files.{rabs!r}]"
+            _add(root, _resolve_fhs_item(lbl, rrel, ent, host_dir), lbl)
+    return {r: sorted(items, key=lambda x: x[0]) for r, items in grouped.items()}
+
+def resolve_etc_entries(data: dict, host_dir: Path) -> list[tuple[str, bytes | None, int, bool, Path | None]]:
+    """Resolve non-portage /etc entries from [etc] and [files.\"/etc/...\"] to (rel, bytes|None, mode, is_tmpl, src|None)."""
+    return resolve_fhs_entries(data, host_dir)["/etc"]
 
 def _lookup_overlay(ctx: Context, name: str, overlay_uris: dict[str, str] | None) -> tuple[str, str]:
     if overlay_uris and name in overlay_uris:
@@ -321,7 +473,10 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
     if not is_unified_data(data):
         raise ValueError(f"host {host_name!r} manifest does not define a [host] table")
     host_dir = ctx.garden_root / "hosts" / host_name
-    has_src = isinstance(data.get("etc"), dict) and any(isinstance(v, dict) and "source" in v for v in data["etc"].values())
+    has_src = any(
+        isinstance(sec := data.get(sn), dict) and any(isinstance(v, dict) and "source" in v for v in sec.values())
+        for sn in ("etc", "files")
+    )
     if errs := [m for s, m in lint_unified_manifest(data, reserved_repos=ctx.reserved_repos, host_dir=host_dir if has_src else None) if s == "ERROR"]:
         raise ValueError("invalid unified host.toml: " + "; ".join(errs))
 
@@ -337,7 +492,7 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
         if ov and ov != "gentoo":
             imp_kw.append((atom, ov))
     pfiles["packages"] = ("\n".join([hdr, *sorted(set(atoms))]) + "\n").encode("utf-8")
-    md = {**({"CPU_FLAGS_X86" if arch == "amd64" else "CPU_FLAGS_ARM": " ".join(hw["cpu_flags"])} if hw.get("cpu_flags") else {}), **{mk: "-* " + " ".join(hw[hk]) for hk, mk in (("video_cards", "VIDEO_CARDS"), ("input_devices", "INPUT_DEVICES"), ("l10n", "L10N")) if hw.get(hk)}, **dict(sorted((pt.get("make_defaults") or {}).items()))}
+    md = {**({"CPU_FLAGS_X86" if arch == "amd64" else "CPU_FLAGS_ARM": "-* " + " ".join(hw["cpu_flags"])} if hw.get("cpu_flags") else {}), **{mk: "-* " + " ".join(hw[hk]) for hk, mk in (("video_cards", "VIDEO_CARDS"), ("input_devices", "INPUT_DEVICES"), ("l10n", "L10N")) if hw.get(hk)}, **dict(sorted((pt.get("make_defaults") or {}).items()))}
     pfiles["make.defaults"] = ("\n".join([hdr, *(f'{k}="{v}"' for k, v in md.items())]) + "\n").encode("utf-8")
     if use_m := pt.get("use"):
         pfiles["package.use"] = ("\n".join([hdr, *(f"{a} {' '.join(_dedup_use(f))}" for a, f in sorted(use_m.items()))]) + "\n").encode("utf-8")
@@ -354,8 +509,11 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
     if sync_uri:
         port_f["repos.conf/gentoo.conf"] = f"{hdr}\n[DEFAULT]\nmain-repo = gentoo\n\n[gentoo]\nlocation = /var/db/repos/gentoo\nsync-type = git\nsync-uri = {sync_uri}\n".encode("utf-8")
     for ov, ruri in sorted((pt.get("overlays") or {}).items()):
-        st, su = _lookup_overlay(ctx, ov, overlay_uris) if ruri == "auto" else (("rsync" if ruri.startswith("rsync://") else "git"), ruri)
-        port_f[f"repos.conf/{ov}.conf"] = f"{hdr}\n[{ov}]\nlocation = /var/db/repos/{ov}\nsync-type = {st}\nsync-uri = {su}\nauto-sync = yes\n".encode("utf-8")
+        if ruri == "local":
+            port_f[f"repos.conf/{ov}.conf"] = f"{hdr}\n[{ov}]\nlocation = /var/db/repos/{ov}\n".encode("utf-8")
+        else:
+            st, su = _lookup_overlay(ctx, ov, overlay_uris) if ruri == "auto" else (("rsync" if ruri.startswith("rsync://") else "git"), ruri)
+            port_f[f"repos.conf/{ov}.conf"] = f"{hdr}\n[{ov}]\nlocation = /var/db/repos/{ov}\nsync-type = {st}\nsync-uri = {su}\nauto-sync = yes\n".encode("utf-8")
     kws = {a: ([v] if isinstance(v, str) else list(v)) for a, v in (pt.get("keywords") or {}).items()}
     for a, ov in imp_kw:
         if f"{a}::{ov}" not in kws and f"*/*::{ov}" not in kws:
@@ -363,14 +521,41 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
     if kws:
         port_f["package.accept_keywords/00-overlays"] = ("\n".join([hdr, "# Declared package keywords from host.toml", *(f"{a} {' '.join(ks)}" for a, ks in sorted(kws.items()))]) + "\n").encode("utf-8")
 
+    fhs = resolve_fhs_entries(data, host_dir)
+    for trel, rbytes, _mode, _is_t, src_p in fhs["/etc/portage"]:
+        if trel in port_f:
+            raise ValueError(f"collision on /etc/portage/{trel}: already compiled by [portage] — edit [portage] instead")
+        port_f[trel] = rbytes if rbytes is not None else src_p.read_bytes()  # type: ignore[union-attr]
+
     inline_etc, etc_tmpls, etc_srcs = {}, set(), {}
-    for trel, rbytes, mode, is_t, src_p in resolve_etc_entries(data, host_dir):
+    for trel, rbytes, mode, is_t, src_p in fhs["/etc"]:
         inline_etc[trel] = (rbytes if rbytes is not None else src_p.read_bytes(), mode)  # type: ignore[union-attr]
         if is_t:
             etc_tmpls.add(trel)
         if src_p is not None:
             etc_srcs[trel] = src_p
-    return CompiledHost(host_name, arch, pfiles, port_f, extract_service_entries(data, user=False), extract_service_entries(data, user=True), dict(sorted(((data.get("services") or {}).get("eselect") or {}).items())), inline_etc, f"{arch:<7} hosts/{host_name:<15} exp", frozenset(etc_tmpls), etc_srcs)
+    extra_fhs: dict[str, dict[str, tuple[bytes, int]]] = {}
+    for root in config.ALLOWED_FHS_ROOTS:
+        if root != "/etc" and fhs.get(root):
+            extra_fhs[root] = {
+                trel: (rbytes if rbytes is not None else src_p.read_bytes(), mode)  # type: ignore[union-attr]
+                for trel, rbytes, mode, _is_t, src_p in fhs[root]
+            }
+    return CompiledHost(
+        host_name,
+        arch,
+        pfiles,
+        port_f,
+        extract_service_entries(data, user=False),
+        extract_service_entries(data, user=True),
+        dict(sorted(((data.get("services") or {}).get("eselect") or {}).items())),
+        inline_etc,
+        f"{arch:<7} hosts/{host_name:<15} exp",
+        frozenset(etc_tmpls),
+        etc_srcs,
+        tuple(extract_crossdev_entries(data)),
+        extra_fhs,
+    )
 
 
 def _toml_bstr(s: str) -> str:
@@ -461,7 +646,32 @@ def _verify_distill_parity(ctx: Context, host_name: str, data: dict[str, Any]) -
             raise ValueError(f"distill parity mismatch on {fn}: legacy={lmap} vs compiled={dict(csvcs)}")
     if (les := {p[0]: p[1] for e in config.read_entries(hdir / "eselect") if len(p := e.split(None, 1)) == 2}) != compiled.eselect:
         raise ValueError(f"distill parity mismatch on eselect: legacy={les} vs compiled={compiled.eselect}")
+    if (lcd := [e for e in config.read_entries(hdir / "crossdev.targets") if is_safe_crossdev_arg(e)]) and tuple(lcd) != compiled.crossdev:
+        raise ValueError(f"distill parity mismatch on crossdev.targets: legacy={lcd} vs compiled={list(compiled.crossdev)}")
     return compiled
+
+def _has_active_content(raw_b: bytes) -> bool:
+    if not raw_b:
+        return False
+    if b"\x00" in raw_b:
+        return True
+    try:
+        text = raw_b.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return any((s := ln.strip()) and not s.startswith("#") for ln in text.splitlines())
+
+def _distill_file_entry(fp: Path, source_rel: str) -> dict[str, str]:
+    raw_b = fp.read_bytes()
+    mode = stat.S_IMODE(fp.stat().st_mode) & 0o755
+    txt: str | None = None
+    if len(raw_b) <= DISTILL_INLINE_MAX_BYTES and b"\x00" not in raw_b:
+        with contextlib.suppress(UnicodeDecodeError):
+            if len((cand := raw_b.decode("utf-8")).splitlines()) <= DISTILL_INLINE_MAX_LINES:
+                txt = cand
+    if txt is not None:
+        return {"content": txt, **({"mode": f"0{mode:o}"} if mode != 0o644 else {})}
+    return {"source": source_rel}
 
 
 def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
@@ -485,11 +695,16 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
     host_sec: dict[str, Any] = {"arch": arch, **({"base_profile": base_prof} if base_prof and base_prof != config.BASE_PROFILE[arch] else {}), "mixins": mixins}
     hw_sec, pt_sec, extra_md = {}, {}, {}
     for k, v in _parse_shell_vars(pdir / "make.defaults").items():
-        if k in ("CPU_FLAGS_X86", "CPU_FLAGS_ARM") and (t := v.split()) and all(_HW_TOK_RE.match(x) for x in t):
-            hw_sec["cpu_flags"] = t
-        elif k in ("VIDEO_CARDS", "INPUT_DEVICES", "L10N") and v.startswith("-*") and (t := v[2:].split()) and all(_HW_TOK_RE.match(x) for x in t):
+        parts = v.split()
+        if k in ("CPU_FLAGS_X86", "CPU_FLAGS_ARM"):
+            toks = [x for x in (parts[1:] if parts[:1] == ["-*"] else parts) if x != "-*"]
+            if toks and all(_HW_TOK_RE.match(x) for x in toks):
+                hw_sec["cpu_flags"] = toks
+                continue
+        elif k in ("VIDEO_CARDS", "INPUT_DEVICES", "L10N") and parts[:1] == ["-*"] and (t := parts[1:]) and all(_HW_TOK_RE.match(x) for x in t):
             hw_sec[k.lower()] = t
-        elif _is_safe_make_val(v):
+            continue
+        if _is_safe_make_val(v):
             extra_md[k] = v
     if extra_md:
         pt_sec["make_defaults"] = dict(sorted(extra_md.items()))
@@ -523,10 +738,19 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
                     hw_sec["gentoo_mirror"] = next((m for m, (_, _, gu) in config.BINHOST_MIRRORS.items() if gu == u), u)
                 elif sec not in ctx.reserved_repos and config.REPO_NAME_RE.match(sec) and _is_safe_uri(u):
                     ovs[sec] = u
+            elif (
+                sec != "DEFAULT"
+                and sec not in ctx.reserved_repos
+                and config.REPO_NAME_RE.match(sec)
+                and kv.get("location") == f"/var/db/repos/{sec}"
+            ):
+                ovs[sec] = "local"
     if ovs:
         pt_sec["overlays"] = dict(sorted(ovs.items()))
+    if crossdev := [e for e in config.read_entries(hdir / "crossdev.targets") if is_safe_crossdev_arg(e)]:
+        pt_sec["crossdev"] = crossdev
     mc_vars = _parse_shell_vars(hdir / "make.conf")
-    if (m := re.search(r"-j(\d+)", mc_vars.get("MAKEOPTS", ""))) and (j := int(m.group(1))) >= 1:
+    if (m := re.search(r"(?:-j\s*|--jobs[= ])(\d+)", mc_vars.get("MAKEOPTS", ""))) and (j := int(m.group(1))) >= 1:
         hw_sec["make_jobs"] = j
     if (m := re.search(r"--jobs[= ](\d+)", mc_vars.get("EMERGE_DEFAULT_OPTS", ""))) and (ej := int(m.group(1))) >= 1 and ej <= hw_sec.get("make_jobs", 2):
         hw_sec["emerge_jobs"] = ej
@@ -552,20 +776,37 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
     etc_sec: dict[str, Any] = {}
     if (ed := hdir / "etc").is_dir():
         for fp in sorted(p for p in ed.rglob("*") if p.is_file() and not p.is_symlink()):
-            rel_s, raw_b, mode, txt = fp.relative_to(ed).as_posix(), fp.read_bytes(), stat.S_IMODE(fp.stat().st_mode) & 0o755, None
-            if len(raw_b) <= DISTILL_INLINE_MAX_BYTES and b"\x00" not in raw_b:
-                with contextlib.suppress(UnicodeDecodeError):
-                    if len((cand := raw_b.decode("utf-8")).splitlines()) <= DISTILL_INLINE_MAX_LINES:
-                        txt = cand
-            etc_sec[rel_s] = ({"content": txt, **({"mode": f"0{mode:o}"} if mode != 0o644 else {})} if txt is not None else {"source": f"etc/{rel_s}"})
-    result = {"host": host_sec, **{k: v for k, v in (("hardware", hw_sec), ("portage", pt_sec), ("services", svc_sec)) if v}, **{k: existing[k] for k in ("system", "users", "network", "storage") if k in existing}, **({"etc": etc_sec} if etc_sec else {})}
+            rel_s = fp.relative_to(ed).as_posix()
+            etc_sec[rel_s] = _distill_file_entry(fp, f"etc/{rel_s}")
+    loose_portage: list[tuple[str, Path]] = [
+        (fn, p) for fn in ("sets.conf", "smart-live-rebuild.conf") if (p := hdir / fn).is_file() and not p.is_symlink()
+    ]
+    for pdir_name in ("env", "package.env", "package.mask", "package.use"):
+        if (sd := hdir / pdir_name).is_dir():
+            for fp in sorted(p for p in sd.rglob("*") if p.is_file() and not p.is_symlink() and p.name != "zz-autounmask"):
+                loose_portage.append((f"{pdir_name}/{fp.relative_to(sd).as_posix()}", fp))
+    for prel, fp in loose_portage:
+        if _has_active_content(fp.read_bytes()) and f"portage/{prel}" not in etc_sec:
+            etc_sec[f"portage/{prel}"] = _distill_file_entry(fp, prel)
+    result = {
+        "host": host_sec,
+        **{k: v for k, v in (("hardware", hw_sec), ("portage", pt_sec), ("services", svc_sec)) if v},
+        **{k: existing[k] for k in ("system", "users", "network", "storage") if k in existing},
+        **({"etc": dict(sorted(etc_sec.items()))} if etc_sec else {}),
+        **({"files": existing["files"]} if "files" in existing else {}),
+    }
     _verify_distill_parity(ctx, host_name, result)
     return result
 
 
 def _prune_legacy_host_files(ctx: Context, host_name: str, data: dict[str, Any]) -> list[str]:
     hdir, pdir = ctx.garden_root / "hosts" / host_name, ctx.garden_root / "profiles/hosts" / host_name
-    protected = {(hdir / e["source"]).resolve() for e in (data.get("etc") or {}).values() if isinstance(e, dict) and isinstance(e.get("source"), str)}
+    protected = {
+        (hdir / e["source"]).resolve()
+        for sn in ("etc", "files")
+        for e in (data.get(sn) or {}).values()
+        if isinstance(e, dict) and isinstance(e.get("source"), str)
+    }
     pruned: list[str] = []
     if pdir.is_dir():
         shutil.rmtree(pdir)
@@ -575,18 +816,25 @@ def _prune_legacy_host_files(ctx: Context, host_name: str, data: dict[str, Any])
         kept = [ln for ln in old if not (len(p := ln.split()) >= 2 and not ln.lstrip().startswith("#") and p[1] == f"hosts/{host_name}")]
         if len(kept) != len(old):
             desc.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
-    for rel in ("make.conf", "services", "user-services", "eselect", "package.accept_keywords/00-overlays"):
+    for rel in ("make.conf", "services", "user-services", "eselect", "crossdev.targets", "sets.conf", "smart-live-rebuild.conf"):
         if (p := hdir / rel).is_file() and p.resolve() not in protected:
             p.unlink()
             pruned.append(ctx.rel_display(p))
     if (bdir := hdir / "binrepos.conf").is_dir():
         shutil.rmtree(bdir)
         pruned.append(ctx.rel_display(bdir))
-    for fp in [*(sorted((hdir / "repos.conf").glob("*.conf")) if (hdir / "repos.conf").is_dir() else ()), *(sorted((p for p in (hdir / "etc").rglob("*") if p.is_file() and not p.is_symlink()), reverse=True) if (hdir / "etc").is_dir() else ())]:
+    candidates: list[Path] = [
+        *(sorted((hdir / "repos.conf").glob("*.conf")) if (hdir / "repos.conf").is_dir() else ()),
+        *(sorted((p for p in (hdir / "etc").rglob("*") if p.is_file() and not p.is_symlink()), reverse=True) if (hdir / "etc").is_dir() else ()),
+    ]
+    for sub in ("package.accept_keywords", "env", "package.env", "package.mask", "package.use"):
+        if (sd := hdir / sub).is_dir():
+            candidates.extend(sorted((p for p in sd.rglob("*") if p.is_file() and not p.is_symlink() and p.name != "zz-autounmask"), reverse=True))
+    for fp in candidates:
         if fp.resolve() not in protected:
             fp.unlink()
             pruned.append(ctx.rel_display(fp))
-    for sub in ("etc", "repos.conf", "package.accept_keywords"):
+    for sub in ("etc", "repos.conf", "package.accept_keywords", "env", "package.env", "package.mask", "package.use"):
         if (sdir := hdir / sub).is_dir():
             for d in sorted((p for p in [sdir, *sdir.rglob("*")] if p.is_dir()), reverse=True):
                 if not any(d.iterdir()):

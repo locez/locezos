@@ -23,8 +23,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>✨ Guided Wish &amp; True Add-and-Delete Convergence</strong><br/>
-      Create hosts via the interactive <code>locezos wish</code> (or <code>locezos seed host</code>) wizard, preview diffs and reconcile every layer in <code>&lt;1s</code> with <code>locezos bloom</code> (with optional <code>--weave</code>). Full add-and-delete convergence automatically prunes removed Portage overlays/binhosts/keywords, <code>/etc</code> drop-ins, revoked <code>sudoers.d/90-locezos-*</code>, orphaned systemd units, <code>authorized_keys</code> blocks, and <code>/run/secrets/</code> orphans.
+      <strong>✨ Guided Wish &amp; Cordis Reversible Convergence</strong><br/>
+      Create hosts via the interactive <code>locezos wish</code> (or <code>locezos seed host</code>) wizard, preview diffs and reconcile every layer in <code>&lt;1s</code> with <code>locezos bloom</code> (with optional <code>--weave</code>). Backed by a Cordis-inspired spatiotemporal microkernel (<code>kernel.py</code>) and unified reversible <code>EffectLedger</code> (<code>/var/lib/locezos/effects.json</code>), full add-and-delete convergence automatically prunes removed Portage overlays/binhosts/keywords/raw drop-ins, <code>/etc</code>, <code>/boot/loader</code> &amp; <code>/usr/local</code> files, revoked <code>sudoers.d/90-locezos-*</code>, orphaned systemd units, <code>authorized_keys</code> blocks, and <code>/run/secrets/</code> orphans.
     </td>
     <td width="50%" valign="top">
       <strong>⚡ Fast Binpkgs &amp; Modern UKI Boot, Pure Gentoo Underneath</strong><br/>
@@ -38,7 +38,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>🔐 Single-File <code>host.toml</code>, Veil Secrets &amp; Hardened Mesh</strong><br/>
-      Declare an entire host—<code>[host]</code>, <code>[hardware]</code>, <code>[portage]</code>, <code>[services]</code>, <code>[system]</code>, <code>[users.&lt;name&gt;]</code>, <code>[network]</code>, <code>[storage]</code>, and <code>[etc]</code> (inline <code>content</code> or file-ref <code>source</code>)—in one clean <code>hosts/&lt;host&gt;/host.toml</code> that compiles deterministically into native Portage profiles (100% compatible with classic multi-file hosts). Commit <code>age</code>-encrypted secrets safely via <code>locezos veil</code> (tmpfs <code>/run/secrets/</code> <code>0400</code>) and wire <code>nftables</code> + <code>tailscale</code> + <code>sshd</code>/<code>fail2ban</code> automatically.
+      Declare an entire host—<code>[host]</code>, <code>[hardware]</code>, <code>[portage]</code> (incl. <code>"local"</code> overlays &amp; <code>crossdev</code>), <code>[services]</code>, <code>[system]</code>, <code>[users.&lt;name&gt;]</code>, <code>[network]</code>, <code>[storage]</code>, <code>[etc]</code> (incl. <code>[etc."portage/..."]</code>), and <code>[files."/..."]</code> (safe allowlist roots <code>/etc</code>, <code>/boot/loader</code>, <code>/usr/local</code>)—in one clean <code>hosts/&lt;host&gt;/host.toml</code> that compiles deterministically into native Portage profiles with automatic owner-collision checks (100% compatible with classic multi-file hosts). Commit <code>age</code>-encrypted secrets safely via <code>locezos veil</code> (tmpfs <code>/run/secrets/</code> <code>0400</code>) and wire <code>nftables</code> + <code>tailscale</code> + <code>sshd</code>/<code>fail2ban</code> automatically.
     </td>
   </tr>
   <tr>
@@ -106,6 +106,7 @@ arch   = "amd64"
 mixins = ["binpkg", "boot-uki", "hardening", "zram", "base", "tools", "dev", "desktop-niri", "flatpak", "tailscale"]
 
 [hardware]
+# Single source of truth: cpu_flags/video_cards/input_devices/l10n auto-compile with "-* "
 cpu_flags   = ["aes", "avx2", "fma3", "sse4_2"]
 video_cards = ["amdgpu", "radeonsi"]
 make_jobs   = 16
@@ -116,9 +117,12 @@ binhost     = "official"           # official | ustc | tuna | none
 [portage]
 packages = ["app-misc/fastfetch", "media-video/mpv"]
 exclude  = ["net-misc/telnet-bsd"]
-overlays = { guru = "auto" }       # auto-resolved via Gentoo registry or explicit Git URI
+overlays = { guru = "auto", crossdev = "local" }  # "auto", Git/Rsync URI, or "local" -> /var/db/repos/<ov>
+crossdev = ["-t aarch64-unknown-linux-gnu"]       # declared toolchains read by `locezos weave crossdev`
 use      = { "media-video/mpv" = ["vaapi", "-dvd"] }
 keywords = { "gui-wm/niri::guru" = "~amd64" }
+# Incremental overrides without "-*" stay in [portage.make_defaults] (duplicating [hardware] vars warns in lint)
+make_defaults = { INPUT_DEVICES = "wacom" }
 
 [services]
 enable  = ["docker.service"]
@@ -145,19 +149,32 @@ open_tcp_ports = [80, 443]
 [storage]
 trim = true                        # filesystem-agnostic fstrim.timer (ZFS/ext4/XFS/Btrfs friendly)
 
-# Managed /etc files — inline tiny snippets with `content`, reference large/script files with `source`
+# Managed /etc & /etc/portage files — inline tiny snippets (<=16L) with `content`, larger/scripts with `source`
 [etc."sysctl.d/99-workstation.conf"]
 content = """
 vm.swappiness = 10
 fs.inotify.max_user_watches = 524288
 """
 
+[etc."portage/env/no-lto.conf"]    # raw non-colliding /etc/portage/* (collision-checked & zz-autounmask protected)
+content = """
+CFLAGS="${CFLAGS} -fno-lto"
+CXXFLAGS="${CXXFLAGS} -fno-lto"
+"""
+
 [etc."nftables.d/custom-rules.nft"]
 source = "files/custom-rules.nft"  # relative to hosts/orchid/; inherits file mode unless overridden
 mode   = "0644"
+
+# Extra FHS roots — safe allowlist only: /etc, /boot/loader, /usr/local (.tmpl supported, reversible GC)
+[files."/boot/loader/loader.conf"]
+content = """
+timeout 3
+console-mode max
+"""
 ```
 
-> **✨ Migrating Classic Hosts (`locezos garden migrate`)**: run `locezos garden migrate --dry-run --show-compiled` to preview both the unified `host.toml` and its compiled Portage files. `garden migrate` smartly inlines small UTF-8 `/etc` snippets (`<= 16` lines and `<= 1 KiB`) with `content` and keeps larger or binary files as `source = "etc/..."` references, verifies compilation parity before writing, and with `--prune-legacy` cleans up superseded profile/portage files while preserving `source`-referenced files, `veil.pub`, `secrets/`, and `kernel/`.
+> **✨ Migrating Classic Hosts (`locezos garden migrate`)**: run `locezos garden migrate --dry-run --show-compiled` to preview both the unified `host.toml` and its compiled Portage files. `garden migrate` smartly inlines small UTF-8 `/etc` & loose Portage snippets (`<= 16` lines and `<= 1 KiB`) with `content`, emits `source` references for larger or binary files, distills `crossdev.targets`, `"local"` overlays, and incremental `make.defaults`, verifies compilation parity before writing, and with `--prune-legacy` cleans up superseded profile/portage files while preserving `source`-referenced files, `veil.pub`, `secrets/`, `kernel/`, and `zz-autounmask`.
 
 ### 3. Bare-Metal / LiveCD Bootstrap & Remote One-Command Deploy
 
@@ -285,12 +302,16 @@ Run `locezos mix list` anytime for a live view of all 24 upstream mixins and you
 ## ✦ AI-Native Workflow, Engineering & Safety Guarantees
 
 - **Built-in Agent Skills (auto-installed by `make install`)**: Ships standard `SKILL.md` skills [`skills/locezos/`](skills/locezos/SKILL.md) (host operator) and [`skills/locezos-garden/`](skills/locezos-garden/SKILL.md) (multi-host garden architect & placement playbook). `make install` automatically links them into `~/.agents/skills` (cross-agent standard) plus any detected agent config dir (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.config/opencode`, `~/.config/merry`, `~/.gemini`; or run `make install-skills` / `npx skills add locez/locezos`). Any AI agent can orient with `locezos status context --json`, edit declarative Git files, self-check with `locezos doctor verify [--weave] --json` or `locezos bloom --dry-run --diff`, and hand you a clean `git diff` + impact brief to approve.
-- **Lean, Verified & Fast Zero-Dep Core**: Minimalist 12-command poetic CLI backed by 28 strictly acyclic Python 3 stdlib modules (including the `grimoire` single-file `host.toml` compiler & migrator) with pure-Python Gentoo fast-paths (zero heavy imports on `__complete`, instant TUI rendering), property-based tests, formal invariants ([`docs/INVARIANTS.md`](docs/INVARIANTS.md)), and a zero-dependency benchmark harness (`make bench`).
-- **Automatic Public-Repo Privacy & Veil Guards**: `locezos doctor lint --strict` (and `doctor verify`) scans `hosts/*/etc/`, `host.toml`, and `[etc]` `source`-referenced files for private keys, secret tokens, RFC1918 LAN IPs, and UUIDs, and audits `hosts/*/secrets/` + `veil.pub` so plaintext files or private keys can never sneak into Git—while `locezos garden export` strips sensitive paths and re-audits every staged file before writing.
+- **Cordis-Inspired Spatiotemporal Microkernel (`kernel.py`) & 29 Acyclic Modules**: Minimalist 12-command poetic CLI backed by **29 strictly acyclic Python 3 stdlib modules**, centered on L2 `grimoire.py` (single-file `host.toml` compiler/migrator) and L2.5 `kernel.py` (inspired by Cordis, `arXiv:2608.25512`):
+  - **Revertible Effects**: typed, canonical-keyed effects (`FileEffect`, `BlockEffect`, `UnitEffect`, `SecretEffect`, `TreeSyncEffect`).
+  - **Reactive Coeffects**: deterministic, order-independent `FiberContext` with `provides` / `inject` / `optional` (clean graceful degradation such as `tailscale` without `firewall`, cycle rejection) and `EffectCollisionError` (spatial confluence — distinct fibers or `[etc]`/`[files]`/`[portage]` owners colliding on the same target always fail cleanly).
+  - **Three-Role Seams**: clean provider/consumer boundaries across `fhs` (`FhsSeam`), `pkg` (`PackageSeam` / `PortageProvider`), `init` (`InitSeam` / `systemd`), `firewall` (`FirewallSeam` / `nftables`), `realm`, and `secrets` (`veil`).
+  - **Unified Reversible `EffectLedger`**: `/var/lib/locezos/effects.json` tracks active effect keys across every seam for LIFO orphan unwinding alongside pure-Python Gentoo fast-paths, property-based tests, formal invariants ([`docs/INVARIANTS.md`](docs/INVARIANTS.md)), and a zero-dependency benchmark harness (`make bench`).
+- **Automatic Public-Repo Privacy & Veil Guards**: `locezos doctor lint --strict` (and `doctor verify`) scans `hosts/*/etc/`, `host.toml`, and `[etc]`/`[files]` `source`-referenced files for private keys, secret tokens, RFC1918 LAN IPs, and UUIDs, enforces safe FHS allowlist roots (`/etc`, `/boot/loader`, `/usr/local`), owner-collision checks, and `[hardware]` single-source-of-truth hygiene, and audits `hosts/*/secrets/` + `veil.pub` so plaintext files or private keys can never sneak into Git—while `locezos garden export` strips sensitive paths and re-audits every staged file before writing.
 - **Git as the Single Source of Truth (Zero-Bloat Gentoo Purity)**: Your Git repository (`locezos-blooms`) is the sole source of truth for host configuration—rolling back config changes is simply `git revert` + `locezos bloom`. Root filesystem rollback belongs to native ZFS/Btrfs snapshots rather than a duplicate Python database, and `[storage]` keeps only filesystem-agnostic `trim = true|false` (friendly to ZFS, ext4, XFS, and Btrfs alike).
-- **True Add-and-Delete Convergence & Zero Collateral Overwrites**: Every managed layer converges both additions and deletions safely without touching unmanaged system state:
-  - `/etc/portage/` (`/var/lib/locezos/managed-portage.json`): `bloom portage` prunes removed overlays, binhosts, and keywords while strictly protecting `zz-autounmask` and unmanaged tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/`, `env/clang.conf`).
-  - `/etc/` & `realm` (`/var/lib/locezos/managed-etc.json`): `bloom etc` and `bloom realm` prune removed `[etc]` entries, mixin files, and revoked `sudoers.d/90-locezos-*` files (only when untouched on disk) + run safe reload hooks, validate sudoers with `visudo -cf` before installing `0440`, and reconcile/clean managed `authorized_keys` blocks.
-  - Systemd units (`/var/lib/locezos/managed-services.json`): `bloom services` persists the manifest before stopping services, disables orphaned LocezOS-enabled system and user units without touching unmanaged OS units, and disables remote-access/network transport units (`sshd`, `tailscaled`, `tsshd`, `systemd-networkd`, `NetworkManager`) without `--now` so active remote sessions are never cut.
-  - Secrets (`/run/secrets/`): `veil reveal` / `bloom veil` atomically prunes orphaned tmpfs secret files—even when the last `.age` secret is deleted from Git.
+- **True Add-and-Delete Convergence & Zero Collateral Overwrites**: Every managed layer converges both additions and deletions safely via `/var/lib/locezos/effects.json` and per-layer manifests without touching unmanaged system state:
+  - `/etc/portage/` (`/var/lib/locezos/managed-portage.json` + `effects.json`): `bloom portage` reconciles `[portage]`-compiled files and `[etc."portage/..."]` / `[files."/etc/portage/..."]` drop-ins (`env/`, `package.env/`, `sets.conf`, `patches/`, `postsync.d/`, etc.) with automatic owner-collision checks, prunes removed declarations + empty dirs, and strictly protects `zz-autounmask`, hand-edited files (`KEEP_MODIFIED`), and unmanaged tool paths (`cross-*`, `profile/`, `savedconfig/`, `postsync.d/` unmanaged scripts, `env/clang.conf`).
+  - `/etc/`, `realm`, `/boot/loader` & `/usr/local` (`/var/lib/locezos/managed-etc.json` + `effects.json`): `bloom etc` and `bloom realm` prune removed `[etc]`/`[files]` entries, mixin files, and revoked `sudoers.d/90-locezos-*` files (only when untouched on disk) + prune empty managed dirs + run safe reload hooks, validate sudoers with `visudo -cf` before installing `0440`, and reconcile/clean managed `authorized_keys` blocks.
+  - Systemd units (`/var/lib/locezos/managed-services.json` + `effects.json`): `bloom services` persists the manifest before stopping services, disables orphaned LocezOS-enabled system and user units without touching unmanaged OS units, and disables remote-access/network transport units (`sshd`, `tailscaled`, `tsshd`, `systemd-networkd`, `NetworkManager`) without `--now` so active remote sessions are never cut.
+  - Secrets (`/run/secrets/` + `effects.json`): `veil reveal` / `bloom veil` atomically prunes orphaned tmpfs secret files—even when the last `.age` secret is deleted from Git.
 - **Anti-Clobber Kernel `.config` & Clean `@world`**: `locezos bloom` only seeds `/usr/src/linux/.config` when missing (never overwrites a modified `.config` unless you run `locezos bloom kernel`); ad-hoc `emerge` experiments stay isolated in `/var/lib/portage/world` until `locezos mix adopt` or `locezos prune`.

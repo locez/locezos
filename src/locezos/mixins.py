@@ -117,17 +117,22 @@ def _privacy_files(hdir: Path, hd: dict | None = None) -> list[Path]:
         for p in sorted(etc_d.rglob("*")):
             if p.is_file():
                 _add(p)
-    if isinstance(hd, dict) and isinstance(et := hd.get("etc"), dict):
+    if isinstance(hd, dict):
         hres = hdir.resolve()
-        for ent in et.values():
-            if isinstance(ent, dict) and isinstance(src := ent.get("source"), str) and src and not src.startswith("/") and ".." not in Path(src).parts:
-                raw_p = hdir / src
-                try:
-                    cand = raw_p.resolve()
-                    if cand.is_relative_to(hres) and cand.is_file():
-                        _add(raw_p)
-                except OSError:
-                    continue
+        for sec_name in ("etc", "files"):
+            if not isinstance(sec := hd.get(sec_name), dict):
+                continue
+            for ent in sec.values():
+                if isinstance(ent, dict) and isinstance(src := ent.get("source"), str) and src and not src.startswith("/") and ".." not in Path(src).parts and "\x00" not in src:
+                    raw_p, cur = hdir / src, hdir
+                    try:
+                        if any((cur := cur / part).is_symlink() for part in Path(src).parts):
+                            continue
+                        cand = raw_p.resolve()
+                        if cand.is_relative_to(hres) and cand.is_file():
+                            _add(raw_p)
+                    except OSError:
+                        continue
     if (sec_d := hdir / "secrets").is_dir() and not sec_d.is_symlink():
         for p in sorted(sec_d.rglob("*")):
             if not p.is_file() or p.is_symlink():

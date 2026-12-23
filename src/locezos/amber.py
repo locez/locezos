@@ -26,7 +26,7 @@ _SAFE_HOST_TOML = {"network": frozenset({"ssh_port", "open_tcp_ports", "open_udp
 _SAFE_UNIFIED_SECTIONS = {
     "host": frozenset({"arch", "base_profile", "mixins"}),
     "hardware": frozenset({"cpu_flags", "video_cards", "input_devices", "l10n", "make_jobs", "emerge_jobs", "v3", "binhost", "gentoo_mirror"}),
-    "portage": frozenset({"packages", "exclude", "overlays", "use", "keywords", "mask", "make_conf", "make_defaults"}),
+    "portage": frozenset({"packages", "exclude", "overlays", "use", "keywords", "mask", "make_conf", "make_defaults", "crossdev"}),
     "services": frozenset({"enable", "disable", "user_enable", "user_disable", "eselect"}),
 }
 _SAFE_USER_KEYS = frozenset({"groups", "shell", "sudo"})
@@ -57,20 +57,23 @@ def _has_symlink_component(host_dir: Path, rel: str) -> bool:
             return True
     return False
 def _unified_etc_sources(host_dir: Path, data: dict) -> list[tuple[str, Path]]:
-    if not (grimoire.is_unified_data(data) and isinstance(et := data.get("etc"), dict)):
+    if not grimoire.is_unified_data(data):
         return []
     hres, found = host_dir.resolve(), {}
-    for ent in et.values():
-        if isinstance(ent, dict) and isinstance(src := ent.get("source"), str) and src and not src.startswith("/") and ".." not in Path(src).parts and "\x00" not in src:
-            raw_p = host_dir / src
-            try:
-                if _has_symlink_component(host_dir, src):
+    for sec_name in ("etc", "files"):
+        if not isinstance(sec := data.get(sec_name), dict):
+            continue
+        for ent in sec.values():
+            if isinstance(ent, dict) and isinstance(src := ent.get("source"), str) and src and not src.startswith("/") and ".." not in Path(src).parts and "\x00" not in src:
+                raw_p = host_dir / src
+                try:
+                    if _has_symlink_component(host_dir, src):
+                        continue
+                    cand = raw_p.resolve()
+                    if cand.is_relative_to(hres) and cand.is_file() and not _is_sensitive_rel(rel_pos := cand.relative_to(hres).as_posix()):
+                        found[rel_pos] = raw_p
+                except OSError:
                     continue
-                cand = raw_p.resolve()
-                if cand.is_relative_to(hres) and cand.is_file() and not _is_sensitive_rel(rel_pos := cand.relative_to(hres).as_posix()):
-                    found[rel_pos] = raw_p
-            except OSError:
-                continue
     return sorted(found.items())
 def _detect_host_binhost(spec: HostSpec, hcfg: dict, active_set: set[str]) -> str:
     if grimoire.is_unified_data(hcfg):
@@ -217,48 +220,54 @@ def _sanitize_host_toml(raw: dict, *, host_dir: Path | None = None, excluded: li
                 if sec == "hardware" and isinstance(kept.get("gentoo_mirror"), str):
                     kept["gentoo_mirror"] = _clean_url(kept["gentoo_mirror"])
                 if sec == "portage" and isinstance(kept.get("overlays"), dict):
-                    kept["overlays"] = {k: (_clean_url(v) if isinstance(v, str) and v != "auto" else v) for k, v in sorted(kept["overlays"].items())}
+                    kept["overlays"] = {k: (_clean_url(v) if isinstance(v, str) and v not in ("auto", "local") else v) for k, v in sorted(kept["overlays"].items())}
                 out[sec] = kept
     out.update({s: k for s, allow in _SAFE_HOST_TOML.items() if isinstance(t := raw.get(s), dict) and (k := {x: t[x] for x in sorted(t) if x in allow})})
     if isinstance(users := raw.get("users"), dict):
         safe_u = {u: {**{k: c[k] for k in sorted(c) if k in _SAFE_USER_KEYS}, **({"ssh_keys": gh} if isinstance(ks := c.get("ssh_keys"), list) and (gh := [k for k in ks if isinstance(k, str) and _GITHUB_KEY_RE.match(k)]) else {})} for u, c in sorted(users.items()) if isinstance(c, dict)}
         if safe_u := {u: v for u, v in safe_u.items() if v}:
             out["users"] = safe_u
-    if grimoire.is_unified_data(raw) and isinstance(et := raw.get("etc"), dict):
-        safe_etc: dict[str, object] = {}
+    if grimoire.is_unified_data(raw):
         hres = host_dir.resolve() if host_dir is not None else None
-        for rrel, ent in sorted(et.items()):
-            if not isinstance(rrel, str) or _is_sensitive_rel(rrel):
-                if excluded is not None and isinstance(rrel, str):
-                    excluded.append(ent["source"] if isinstance(ent, dict) and isinstance(ent.get("source"), str) else rrel)
+        for sec_name in ("etc", "files"):
+            if not isinstance(sec := raw.get(sec_name), dict):
                 continue
-            if isinstance(ent, str):
-                safe_etc[rrel] = ent
-            elif isinstance(ent, dict):
-                if "source" in ent:
-                    if not isinstance(srel := ent["source"], str) or not srel or srel.startswith("/") or ".." in Path(srel).parts or "\x00" in srel:
-                        raise ValueError(f"invalid [etc.{rrel!r}] source path {ent['source']!r}")
-                    if _is_sensitive_rel(srel):
-                        if excluded is not None:
-                            excluded.append(srel)
-                        continue
-                    if host_dir is not None and hres is not None:
-                        raw_p = host_dir / srel
-                        if _has_symlink_component(host_dir, srel):
+            safe_map: dict[str, object] = {}
+            for rkey, ent in sorted(sec.items()):
+                if not isinstance(rkey, str):
+                    continue
+                check_rel = (parsed[1] if (parsed := grimoire.is_allowed_fhs_path(rkey)) is not None else "") if sec_name == "files" else rkey
+                if not check_rel or _is_sensitive_rel(check_rel):
+                    if excluded is not None:
+                        excluded.append(ent["source"] if isinstance(ent, dict) and isinstance(ent.get("source"), str) else rkey)
+                    continue
+                if isinstance(ent, str):
+                    safe_map[rkey] = ent
+                elif isinstance(ent, dict):
+                    if "source" in ent:
+                        if not isinstance(srel := ent["source"], str) or not srel or srel.startswith("/") or ".." in Path(srel).parts or "\x00" in srel:
+                            raise ValueError(f"invalid [{sec_name}.{rkey!r}] source path {ent['source']!r}")
+                        if _is_sensitive_rel(srel):
                             if excluded is not None:
                                 excluded.append(srel)
                             continue
-                        cand = raw_p.resolve()
-                        if not cand.is_relative_to(hres) or not cand.is_file():
-                            raise ValueError(f"[etc.{rrel!r}] source {srel!r} missing or escapes {host_dir}")
-                        if _is_sensitive_rel(cand.relative_to(hres).as_posix()):
-                            if excluded is not None:
-                                excluded.append(srel)
-                            continue
-                if clean_e := {k: ent[k] for k in ("content", "source", "mode") if k in ent}:
-                    safe_etc[rrel] = clean_e
-        if safe_etc:
-            out["etc"] = safe_etc
+                        if host_dir is not None and hres is not None:
+                            raw_p = host_dir / srel
+                            if _has_symlink_component(host_dir, srel):
+                                if excluded is not None:
+                                    excluded.append(srel)
+                                continue
+                            cand = raw_p.resolve()
+                            if not cand.is_relative_to(hres) or not cand.is_file():
+                                raise ValueError(f"[{sec_name}.{rkey!r}] source {srel!r} missing or escapes {host_dir}")
+                            if _is_sensitive_rel(cand.relative_to(hres).as_posix()):
+                                if excluded is not None:
+                                    excluded.append(srel)
+                                continue
+                    if clean_e := {k: ent[k] for k in ("content", "source", "mode") if k in ent}:
+                        safe_map[rkey] = clean_e
+            if safe_map:
+                out[sec_name] = safe_map
     return out
 
 def _copy_sanitized_tree(src: Path, dst: Path, excluded: list[str], *, skip_host_toml: bool = False) -> None:

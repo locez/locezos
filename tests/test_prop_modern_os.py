@@ -33,7 +33,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from locezos import amber, draft, grimoire, layers, mixins, portage, realm, system, veil, wish
+from locezos import amber, draft, grimoire, kernel, layers, mixins, portage, realm, system, veil, wish
 from locezos.context import Context
 
 from helpers import make_host_ctx, make_temp_repo
@@ -1800,6 +1800,280 @@ class TestPropDeletionConvergence(unittest.TestCase):
 
             # Idempotence: a follow-up bloom with C2 on Path A is a strict no-op
             self.assertEqual(_run_convergence_bloom(ctx_a, etc_a, units_a), (False, False, False))
+
+
+# ---------------------------------------------------------------------------
+# 7. Cordis Microkernel Shrinking Properties: Fiber Commutativity & Full FHS Path-Independence
+# ---------------------------------------------------------------------------
+
+def _st_cordis_fiber_dag() -> Strategy[dict]:
+    node = fixed_dicts({
+        "provides_svc": booleans(),
+        "inject_mask": integers(0, 63),
+        "inject_missing": booleans(),
+        "optional_mask": integers(0, 63),
+        "optional_absent": booleans(),
+        "eff_kind": sampled_from(("file", "unit", "block", "secret")),
+    })
+    return fixed_dicts({
+        "nodes": lists(node, min_size=3, max_size=7),
+        "seed_a": integers(0, 100000),
+        "seed_b": integers(0, 100000),
+    })
+
+
+def _st_full_fhs_config() -> Strategy[dict]:
+    return fixed_dicts({
+        "binhost": sampled_from(("none", "official")),
+        "overlay": optional(sampled_from(("https://example.invalid/ov1.git", "local"))),
+        "portage_env": optional(sampled_from(('CFLAGS="-O2 -pipe"\n', 'CFLAGS="-O3 -pipe"\n'))),
+        "portage_pkg_env": optional(sampled_from(("net-misc/sunshine no-lto.conf\n", "app-misc/foo no-lto.conf\n"))),
+        "portage_sets": booleans(),
+        "portage_patch": optional(sampled_from(("--- a/x\n+++ b/x\n", "--- a/y\n+++ b/y\n"))),
+        "portage_postsync": optional(sampled_from(("#!/bin/sh\necho $host:$ssh_port\n", "#!/bin/sh\necho $host\n"))),
+        "ssh_port": sampled_from((22, 2222)),
+        "keymap": optional(sampled_from(("us", "uk"))),
+        "alice_sudo": sampled_from(("absent", "none", "wheel")),
+        "etc_motd": optional(sampled_from(("welcome $host\n", "hello $host ($ssh_port)\n"))),
+        "boot_loader": optional(sampled_from(("timeout 3\n", "default @saved\ntimeout 5\n"))),
+        "boot_entry": optional(sampled_from(("title $host\n", "title $host-alt\n"))),
+        "usr_local_tool": optional(sampled_from(("#!/bin/sh\necho $host\n", "#!/bin/sh\necho tool-$ssh_port\n"))),
+        "usr_local_doc": optional(sampled_from(("doc v1\n", "doc v2\n"))),
+    })
+
+
+def _materialize_full_fhs_config(hdir: Path, cfg: dict) -> None:
+    pt: dict = {"packages": ["app-editors/neovim"]}
+    if cfg["overlay"] is not None:
+        pt["overlays"] = {"crossdev" if cfg["overlay"] == "local" else "guru": cfg["overlay"]}
+    etc_sec: dict = {}
+    files_sec: dict = {}
+    if cfg["portage_env"] is not None:
+        etc_sec["portage/env/no-lto.conf"] = {"content": cfg["portage_env"]}
+    if cfg["portage_pkg_env"] is not None:
+        etc_sec["portage/package.env/sunshine"] = {"content": cfg["portage_pkg_env"]}
+    if cfg["portage_sets"]:
+        etc_sec["portage/sets.conf"] = {"content": "[locezos]\nclass = portage.sets.files.StaticFileSet\n"}
+    if cfg["portage_patch"] is not None:
+        etc_sec["portage/patches/sys-kernel/x.patch"] = {"content": cfg["portage_patch"]}
+    if cfg["portage_postsync"] is not None:
+        files_sec["/etc/portage/postsync.d/90-hook.tmpl"] = {"content": cfg["portage_postsync"], "mode": "0755"}
+    if cfg["etc_motd"] is not None:
+        etc_sec["motd.tmpl"] = {"content": cfg["etc_motd"]}
+    if cfg["boot_loader"] is not None:
+        files_sec["/boot/loader/loader.conf"] = {"content": cfg["boot_loader"]}
+    if cfg["boot_entry"] is not None:
+        files_sec["/boot/loader/entries/host.conf.tmpl"] = {"content": cfg["boot_entry"]}
+    if cfg["usr_local_tool"] is not None:
+        files_sec["/usr/local/bin/mytool.tmpl"] = {"content": cfg["usr_local_tool"], "mode": "0755"}
+    if cfg["usr_local_doc"] is not None:
+        files_sec["/usr/local/share/app/info.txt"] = {"content": cfg["usr_local_doc"]}
+
+    sys_sec: dict = {"hostname": "fhsbox"}
+    if cfg["keymap"] is not None:
+        sys_sec["keymap"] = cfg["keymap"]
+    data: dict = {
+        "host": {"arch": "amd64", "mixins": ["base"]},
+        "hardware": {"binhost": cfg["binhost"], "make_jobs": 4, "emerge_jobs": 2},
+        "portage": pt,
+        "system": sys_sec,
+        "network": {"ssh_port": cfg["ssh_port"]},
+    }
+    if cfg["alice_sudo"] != "absent":
+        data["users"] = {"alice": {"sudo": cfg["alice_sudo"]}}
+    if etc_sec:
+        data["etc"] = etc_sec
+    if files_sec:
+        data["files"] = files_sec
+    (hdir / "host.toml").write_text(grimoire.dump_host_toml(data), encoding="utf-8")
+
+
+def _build_full_fhs_world(base: Path) -> tuple[Context, Path, Path, dict[str, Path]]:
+    ctx, hdir, etc_root, _ = _build_convergence_world(base)
+    fhs_roots = {"/boot/loader": base / "boot_loader", "/usr/local": base / "usr_local"}
+    for r in fhs_roots.values():
+        r.mkdir(parents=True, exist_ok=True)
+    _write_mode_file(fhs_roots["/boot/loader"] / "random-seed", b"seed-unmanaged", 0o600)
+    _write_mode_file(fhs_roots["/usr/local"] / "unmanaged.txt", b"usr-local-unmanaged\n", 0o644)
+    return ctx, hdir, etc_root, fhs_roots
+
+
+def _run_full_fhs_bloom(ctx: Context, etc_root: Path, fhs_roots: dict[str, Path]) -> tuple[bool, bool]:
+    spec = system.resolve_host(ctx, "convbox")
+
+    def _run_cmd(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False, stdin_text: str | None = None):
+        del sudo
+        if Path(cmd[0]).name == "visudo":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        clean = [a for a in cmd if not a.startswith("--chown=")]
+        if clean[0] == "ln":
+            Path(clean[-1]).parent.mkdir(parents=True, exist_ok=True)
+        return subprocess.run(clean, check=check, text=True, capture_output=True, input=stdin_text)
+
+    with (
+        mock.patch.object(system, "run", side_effect=_run_cmd),
+        mock.patch.object(layers.shutil, "which", return_value="/usr/sbin/visudo"),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        p_chg = portage.apply_portage(ctx, spec, dry_run=False)
+        e_chg = layers._reconcile_etc(ctx, spec, dry_run=False, etc_root=etc_root, fhs_roots=fhs_roots, run_hooks=False)
+    return p_chg, e_chg
+
+
+def _capture_full_fhs_state(ctx: Context, etc_root: Path, fhs_roots: dict[str, Path]) -> dict:
+    def _tree(root: Path, *, skip: frozenset[str] = frozenset()) -> dict[str, tuple]:
+        out: dict[str, tuple] = {}
+        if not root.is_dir():
+            return out
+        for cur, dirs, files in os.walk(root, followlinks=False):
+            dirs.sort()
+            cur_p = Path(cur)
+            for name in sorted(files):
+                fp = cur_p / name
+                rel = fp.relative_to(root).as_posix()
+                if rel in skip:
+                    continue
+                out[rel] = ("symlink", os.readlink(fp)) if fp.is_symlink() else ("file", fp.read_bytes(), stat.S_IMODE(fp.stat().st_mode))
+        return out
+
+    def _dirs(root: Path) -> list[str]:
+        return sorted(
+            Path(cur).relative_to(root).as_posix()
+            for cur, _, _ in os.walk(root, followlinks=False)
+            if Path(cur) != root
+        )
+
+    return {
+        "portage_files": _tree(ctx.portage_dst, skip=frozenset({"make.profile"})),
+        "portage_dirs": _dirs(ctx.portage_dst),
+        "etc_files": _tree(etc_root),
+        "etc_dirs": _dirs(etc_root),
+        "boot_loader_files": _tree(fhs_roots["/boot/loader"]),
+        "boot_loader_dirs": _dirs(fhs_roots["/boot/loader"]),
+        "usr_local_files": _tree(fhs_roots["/usr/local"]),
+        "usr_local_dirs": _dirs(fhs_roots["/usr/local"]),
+        "portage_manifest": portage.load_portage_manifest(portage.resolve_portage_manifest_path(ctx)),
+        "etc_manifest": layers.load_etc_manifest(ctx.etc_manifest_path),
+        "effects_ledger": kernel.load_ledger(kernel.resolve_ledger_path(ctx)),
+    }
+
+
+class TestPropCordisMicrokernel(unittest.TestCase):
+    """P9.1–P9.2: Cordis Fiber order-commutativity & full FHS add-then-delete path-independence."""
+
+    @property_test(
+        examples=_examples(60),
+        dag=_st_cordis_fiber_dag(),
+    )
+    def test_p9_1_cordis_fiber_registration_order_commutativity(self, dag: dict) -> None:
+        import random
+
+        nodes = dag["nodes"]
+        provided_by_idx = [f"svc_{i}" for i, n in enumerate(nodes) if n["provides_svc"]]
+
+        def _make_specs() -> list[kernel.FiberSpec]:
+            specs: list[kernel.FiberSpec] = []
+            for i, n in enumerate(nodes):
+                fname = f"fiber_{i}"
+                provs = (f"svc_{i}",) if n["provides_svc"] else ()
+                injs = [f"svc_{j}" for j in range(i) if nodes[j]["provides_svc"] and ((n["inject_mask"] >> j) & 1)]
+                if n["inject_missing"]:
+                    injs.append("missing_svc")
+                opts = [f"svc_{j}" for j in range(i) if nodes[j]["provides_svc"] and f"svc_{j}" not in injs and ((n["optional_mask"] >> j) & 1)]
+                if n["optional_absent"]:
+                    opts.append("absent_opt")
+
+                def _make_setup(idx: int, name: str, ps: tuple[str, ...], reqs: list[str], opt_l: list[str], kind: str):
+                    def _setup(scope: kernel.FiberScope) -> None:
+                        dep_vals = [f"{r}={scope.service(r)}" for r in reqs]
+                        opt_vals = [f"{o}={scope.service(o)}" for o in opt_l]
+                        tag = "|".join([*dep_vals, *opt_vals])
+                        for p in ps:
+                            scope.provide(p, f"{name}:{tag}")
+                        if kind == "file":
+                            scope.emit(kernel.FileEffect(Path(f"/etc/f/{name}.conf"), Path("/etc"), f"f/{name}.conf", tag.encode("utf-8"), 0o644, name))
+                        elif kind == "unit":
+                            scope.emit(kernel.UnitEffect(f"{name}.service", "system", "enable", name))
+                        elif kind == "block":
+                            scope.emit(kernel.BlockEffect(Path(f"/etc/blocks/{name}"), f"M_{idx}", (tag,), name))
+                        else:
+                            scope.emit(kernel.SecretEffect(Path(f"/run/secrets/{name}"), None, name))
+                    return _setup
+
+                specs.append(kernel.FiberSpec(
+                    fname,
+                    provides=provs,
+                    inject=tuple(injs),
+                    optional=tuple(opts),
+                    setup=_make_setup(i, fname, provs, injs, opts, n["eff_kind"]),
+                ))
+            return specs
+
+        order_a = list(range(len(nodes)))
+        order_b = list(range(len(nodes)))
+        random.Random(dag["seed_a"]).shuffle(order_a)
+        random.Random(dag["seed_b"]).shuffle(order_b)
+
+        specs_a, specs_b = _make_specs(), _make_specs()
+        fc_a, fc_b = kernel.FiberContext(), kernel.FiberContext()
+        for idx in order_a:
+            fc_a.register(specs_a[idx])
+        for idx in order_b:
+            fc_b.register(specs_b[idx])
+
+        act_a = fc_a.resolve()
+        act_b = fc_b.resolve()
+        self.assertEqual(act_a, act_b)
+        self.assertEqual(fc_a.inactive_fibers(), fc_b.inactive_fibers())
+        self.assertEqual(fc_a.effects(), fc_b.effects())
+
+        # Verify topological order: every active provider precedes every active consumer
+        pos = {name: i for i, name in enumerate(act_a)}
+        prov_owner = {f"svc_{i}": f"fiber_{i}" for i, n in enumerate(nodes) if n["provides_svc"]}
+        for sp in specs_a:
+            if sp.name in pos:
+                for dep in (*sp.inject, *sp.optional):
+                    if dep in prov_owner and prov_owner[dep] in pos:
+                        self.assertLess(pos[prov_owner[dep]], pos[sp.name])
+            else:
+                self.assertIn(sp.name, fc_a.inactive_fibers())
+        del provided_by_idx
+
+    @property_test(
+        examples=_examples(25),
+        c1=_st_full_fhs_config(),
+        c2=_st_full_fhs_config(),
+        mask=sampled_from((0o022, 0o000)),
+    )
+    def test_p9_2_full_fhs_add_delete_path_independence(self, c1: dict, c2: dict, mask: int) -> None:
+        with _with_umask(mask), tempfile.TemporaryDirectory(prefix="locezos-prop-fhs-") as tmp:
+            base = Path(tmp)
+            ctx_a, hdir_a, etc_a, fhs_a = _build_full_fhs_world(base / "path_a")
+            ctx_b, hdir_b, etc_b, fhs_b = _build_full_fhs_world(base / "path_b")
+
+            # Path A: bloom(bloom(S, C1), C2)
+            _materialize_full_fhs_config(hdir_a, c1)
+            _run_full_fhs_bloom(ctx_a, etc_a, fhs_a)
+            _materialize_full_fhs_config(hdir_a, c2)
+            _run_full_fhs_bloom(ctx_a, etc_a, fhs_a)
+
+            # Path B: bloom(S, C2)
+            _materialize_full_fhs_config(hdir_b, c2)
+            _run_full_fhs_bloom(ctx_b, etc_b, fhs_b)
+
+            self.assertEqual(_capture_full_fhs_state(ctx_a, etc_a, fhs_a), _capture_full_fhs_state(ctx_b, etc_b, fhs_b))
+
+            # Unmanaged files & zz-autounmask preserved untouched across ALL FHS roots
+            for ctx_x, etc_x, fhs_x in ((ctx_a, etc_a, fhs_a), (ctx_b, etc_b, fhs_b)):
+                self.assertEqual((ctx_x.portage_dst / "custom.conf").read_bytes(), b"# unmanaged portage\n")
+                self.assertEqual((ctx_x.portage_dst / "package.accept_keywords" / "zz-autounmask").read_bytes(), b"app-misc/x ~amd64\n")
+                self.assertEqual((ctx_x.portage_dst / "package.use" / "zz-autounmask").read_bytes(), b"app-misc/x foo\n")
+                self.assertEqual((etc_x / "fstab").read_bytes(), b"# unmanaged fstab\n")
+                self.assertEqual((fhs_x["/boot/loader"] / "random-seed").read_bytes(), b"seed-unmanaged")
+                self.assertEqual((fhs_x["/usr/local"] / "unmanaged.txt").read_bytes(), b"usr-local-unmanaged\n")
+
+            # Idempotence on Path A
+            self.assertEqual(_run_full_fhs_bloom(ctx_a, etc_a, fhs_a), (False, False))
 
 
 if __name__ == "__main__":

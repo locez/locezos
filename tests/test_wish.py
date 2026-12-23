@@ -398,7 +398,7 @@ class TestWishApplyAndNonInteractive(unittest.TestCase):
                 self.assertEqual(realm.lint_host_realm(parsed), [])
                 compiled = grimoire.compile_host_manifest(ctx, "smallvps", parsed)
                 self.assertIn("../../mixins/zram", compiled.profile_files["parent"].decode("utf-8"))
-                self.assertIn('CPU_FLAGS_X86="aes avx2"', compiled.profile_files["make.defaults"].decode("utf-8"))
+                self.assertIn('CPU_FLAGS_X86="-* aes avx2"', compiled.profile_files["make.defaults"].decode("utf-8"))
 
             # Invalid draft raises ValueError before creating any files
             bad = wish.WishDraft.create(ctx, host_name="common", preset="server", arch="amd64", portable=True, detect_env=False)

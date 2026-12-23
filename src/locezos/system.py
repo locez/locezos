@@ -222,20 +222,40 @@ def resolve_host(ctx: Context, host: str) -> HostSpec:
         ui.die(f"missing profile directory: {prof_dir}")
     return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir, host_dir=host_dir))
 
+def _to_virtual_etc_path(host_dir: Path, raw_bytes: bytes | None, mode: int, is_tmpl: bool, src_path: Path | None) -> VirtualEtcPath:
+    if src_path is not None:
+        return VirtualEtcPath(src_path, data=None, mode=mode, is_tmpl=is_tmpl, real_src=src_path)
+    return VirtualEtcPath(host_dir / "host.toml", data=raw_bytes, mode=mode, is_tmpl=is_tmpl)
+
 def collect_etc_map(spec: HostSpec) -> dict[Path, Path]:
     result: dict[Path, Path] = {}
     for b in (*spec.common_dirs[:1], *spec.active_mixins, *spec.common_dirs[1:], spec.host_dir):
         if (etc_dir := b / "etc").is_dir():
             for src in sorted((Path(e.path) for e in _walk_files(etc_dir)), key=lambda p: (p.suffix != ".tmpl", p)):
-                result[etc_rel_path(etc_dir, src)] = src
+                rel = etc_rel_path(etc_dir, src)
+                if rel.parts[:1] != ("portage",):
+                    result[rel] = src
     if grimoire.is_unified_host(spec.host_dir):
         data = grimoire.load_host_toml(spec.host_dir)
         for target_rel, raw_bytes, mode, is_tmpl, src_path in grimoire.resolve_etc_entries(data, spec.host_dir):
-            if src_path is not None:
-                result[Path(target_rel)] = VirtualEtcPath(src_path, data=None, mode=mode, is_tmpl=is_tmpl, real_src=src_path)
-            else:
-                result[Path(target_rel)] = VirtualEtcPath(spec.host_dir / "host.toml", data=raw_bytes, mode=mode, is_tmpl=is_tmpl)
+            result[Path(target_rel)] = _to_virtual_etc_path(spec.host_dir, raw_bytes, mode, is_tmpl, src_path)
     return dict(sorted(result.items()))
+
+def collect_fhs_extra_map(spec: HostSpec) -> dict[str, dict[Path, Path]]:
+    """Collect non-/etc allowlisted FHS root maps (/boot/loader, /usr/local) from unified host.toml [files]."""
+    if not grimoire.is_unified_host(spec.host_dir):
+        return {}
+    fhs = grimoire.resolve_fhs_entries(grimoire.load_host_toml(spec.host_dir), spec.host_dir)
+    out: dict[str, dict[Path, Path]] = {}
+    for root in config.ALLOWED_FHS_ROOTS:
+        if root == "/etc":
+            continue
+        if entries := fhs.get(root):
+            out[root] = dict(sorted(
+                (Path(trel), _to_virtual_etc_path(spec.host_dir, raw_bytes, mode, is_tmpl, src_path))
+                for trel, raw_bytes, mode, is_tmpl, src_path in entries
+            ))
+    return out
 
 def resolve_network_policy(ctx: Context, mixin_names: tuple[str, ...] | list[str], net_cfg: dict, *, manifests: dict[str, dict] | None = None) -> dict[str, object]:
     ssh_port = parse_port(net_cfg.get("ssh_port", 22), "ssh_port in host.toml")

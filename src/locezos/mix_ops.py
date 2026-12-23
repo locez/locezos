@@ -35,7 +35,7 @@ def merge_use_flags(existing: list[str], incoming: list[str], *, replace: bool =
 
 def _clean_unified_data(data: dict) -> dict:
     if isinstance(pt := data.get("portage"), dict):
-        for k in ("packages", "exclude", "mask", "overlays", "use", "keywords", "make_conf", "make_defaults"):
+        for k in ("packages", "exclude", "mask", "overlays", "use", "keywords", "make_conf", "make_defaults", "crossdev"):
             if k in pt and not pt[k]:
                 del pt[k]
         if not pt:
@@ -91,7 +91,8 @@ def declared_overlays(spec: HostSpec) -> dict[str, tuple[str, str, Path]]:
         pt = grimoire.load_host_toml(spec.host_dir).get("portage") or {}
         for name, uri in sorted((pt.get("overlays") or {}).items()):
             u = str(uri)
-            found[str(name)] = ("rsync" if u.startswith("rsync://") else "git", u, ht)
+            st = u if u in ("local", "auto") else ("rsync" if u.startswith("rsync://") else "git")
+            found[str(name)] = (st, u, ht)
     for rc_dir in portage.repos_conf_dirs(spec):
         for conf in sorted(rc_dir.glob("*.conf")):
             sec, kv = None, {}
@@ -101,7 +102,10 @@ def declared_overlays(spec: HostSpec) -> dict[str, tuple[str, str, Path]]:
                 elif sec and "=" in s and not s.startswith(";"):
                     kv[sec][s.split("=", 1)[0].strip().lower()] = s.split("=", 1)[1].strip()
             for name, m in kv.items():
-                found.setdefault(name, (m.get("sync-type", "git"), m.get("sync-uri", "(local)"), conf))
+                if "sync-uri" in m:
+                    found.setdefault(name, (m.get("sync-type", "git"), m["sync-uri"], conf))
+                elif name != "DEFAULT":
+                    found.setdefault(name, ("local", "local", conf))
     return found
 def _stack_pkgs(dirs: list[Path] | tuple[Path, ...]) -> dict[str, str]:
     pkgs: dict[str, str] = {}
@@ -216,7 +220,8 @@ def lookup_gentoo_overlay(name: str, *, cache_path: Path | None = None) -> tuple
     return None
 def _write_overlay_conf(spec: HostSpec, name: str, sync_type: str, sync_uri: str) -> Path:
     conf = spec.host_dir / "repos.conf" / f"{name}.conf"
-    _write_lines(conf, system.render_template("host/overlay-repo.conf.tmpl", name=name, sync_type=sync_type, sync_uri=sync_uri).splitlines())
+    lines = [f"[{name}]", f"location = /var/db/repos/{name}"] if (sync_type == "local" or sync_uri == "local") else system.render_template("host/overlay-repo.conf.tmpl", name=name, sync_type=sync_type, sync_uri=sync_uri).splitlines()
+    _write_lines(conf, lines)
     return conf
 def ensure_overlays(ctx: Context, spec: HostSpec, overlay_names: tuple[str, ...], *, auto_add: bool, source_label: str) -> list[str]:
     known, added, is_uni = declared_overlays(spec) if overlay_names else {}, [], grimoire.is_unified_host(spec.host_dir)
@@ -476,7 +481,9 @@ def pick_from_mixin(ctx: Context, spec: HostSpec, mixin_name: str, queries: list
 def add_overlay(ctx: Context, spec: HostSpec, name: str, *, uri: str | None = None, sync_type: str = "git", all_keywords: bool = False) -> None:
     if name in ctx.reserved_repos or not config.REPO_NAME_RE.match(name):
         ui.die(f"invalid overlay name '{name}'")
-    if not uri:
+    if uri == "local" or sync_type == "local":
+        sync_type, uri = "local", "local"
+    elif not uri:
         if not (found := lookup_gentoo_overlay(name)):
             ui.die(f"overlay '{name}' not found in Gentoo registry — pass its Git URL explicitly: {ctx.prog} mix overlay add {name} <git-uri>")
         sync_type, uri = found

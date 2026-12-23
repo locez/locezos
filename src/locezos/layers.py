@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, make_dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-import tempfile
 import tomllib
 from typing import Callable
 
-from . import config, grimoire, portage, realm, system, ui, veil
+from . import config, grimoire, kernel, portage, realm, system, ui, veil
 from .context import Context, EselectStatus, EtcChange, HostSpec, KernelStatus, ServiceStatus
 
 DEFAULT_SERVICES_MANIFEST = Path("/var/lib/locezos/managed-services.json")
@@ -46,7 +44,7 @@ ETC_HOOK_RULES: tuple[EtcHookRule, ...] = (
 )
 
 _URL_CREDS_RE = re.compile(r"^(https?://)[^/@\s]+@")
-_sha256_bytes = lambda data: hashlib.sha256(data).hexdigest()
+_sha256_bytes = kernel.sha256_bytes
 _norm_unit = lambda u: u if "." in u else f"{u}.service"
 def _clean_manifest_unit(raw: object) -> str | None:
     if not isinstance(raw, str) or not (u := raw.strip()) or ".." in u or not _SAFE_UNIT_RE.match(u):
@@ -59,31 +57,14 @@ def _is_remote_transport(unit: str) -> bool:
     return f"{stem.split('@', 1)[0]}.{kind}" in _REMOTE_TRANSPORT_CANON
 kernel_config_path = lambda spec: spec.host_dir / "kernel" / "config"
 etc_change_dicts = lambda ctx, changes, *, include_mode=False: [{"action": c.action, "dst": str(c.dst), "src": ctx.rel_display(c.src) if c.src else None, **({"mode": f"{c.mode:o}"} if include_mode else {})} for c in changes]
-plan_etc = lambda ctx, spec, etc_root=Path("/etc"): _plan_etc_full(ctx, spec, etc_root)[0]
+def plan_etc(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc"), *, fhs_roots: dict[str, Path] | None = None) -> list[EtcChange]:
+    return _plan_etc_full(ctx, spec, etc_root, fhs_roots)[0]
 etc_changed_rels = lambda diffs, etc_root=Path("/etc"): [c.dst.relative_to(etc_root) if c.dst.is_relative_to(etc_root) else Path(c.dst.name) for c in diffs if c.action in ("NEW", "UPDATE") or (c.action == "PRUNE" and c.dst.name != "nftables.conf")]
 plan_etc_hooks = lambda changed_rels: [r.hook for r in ETC_HOOK_RULES if any(p in r.exact or any(len(p.parts) >= len(x) and p.parts[: len(x)] == x for x in r.prefixes) for p in changed_rels)]
 save_etc_manifest = lambda path, files, *, sudo=True: _install_bytes(path, (json.dumps({"files": dict(sorted(files.items()))}, indent=2) + "\n").encode("utf-8"), 0o644, sudo=sudo)
 
 def _install_bytes(dst: Path, data: bytes, mode: int, *, sudo: bool = True, validate_sudoers: bool = False) -> None:
-    if not sudo:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=None if sudo else str(dst.parent), prefix=f".{dst.name}.tmp.")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        if validate_sudoers:
-            if not (visudo := shutil.which("visudo") or next((p for p in ("/usr/sbin/visudo", "/sbin/visudo") if Path(p).is_file()), None)):
-                raise RuntimeError(f"visudo not found; refusing to install unvalidated sudoers file {dst}")
-            if (cp := system.run([visudo, "-cf", tmp], check=False, capture=True)).returncode != 0:
-                raise ValueError(f"visudo validation failed for {dst}: {' | '.join((cp.stderr or cp.stdout).strip().splitlines()[:2])}")
-        if sudo:
-            system.run(["install", "-D", "-m", f"{mode:o}", "-o", "root", "-g", "root", tmp, str(dst)], sudo=True)
-        else:
-            os.chmod(tmp, mode)
-            os.replace(tmp, dst)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    kernel.install_file_bytes(dst, data, mode, sudo=sudo, validator="visudo" if validate_sudoers else None)
 def load_etc_manifest(path: Path) -> dict[str, str]:
     try:
         f = json.loads(path.read_text(encoding="utf-8")).get("files", {}) if path.is_file() else {}
@@ -120,34 +101,94 @@ def _collect_managed_etc(ctx: Context, spec: HostSpec) -> tuple[dict[Path, Path]
     if (ht := spec.host_dir / "host.toml").is_file():
         host_cfg = system.load_host_config(spec)
         if "system" in host_cfg or "users" in host_cfg:
-            uni_etc = host_cfg.get("etc") if (grimoire.is_unified_data(host_cfg) and isinstance(host_cfg.get("etc"), dict)) else {}
+            is_uni = grimoire.is_unified_data(host_cfg)
+            uni_etc = host_cfg.get("etc") if (is_uni and isinstance(host_cfg.get("etc"), dict)) else {}
+            uni_files = host_cfg.get("files") if (is_uni and isinstance(host_cfg.get("files"), dict)) else {}
             for rel_str, (data, mode) in realm.render_realm_etc(host_cfg).items():
-                if rel_str not in uni_etc and f"{rel_str}.tmpl" not in uni_etc:
+                if (
+                    rel_str not in uni_etc
+                    and f"{rel_str}.tmpl" not in uni_etc
+                    and f"/etc/{rel_str}" not in uni_files
+                    and f"/etc/{rel_str}.tmpl" not in uni_files
+                ):
                     etc_map[Path(rel_str)] = system.VirtualEtcPath(ht, data=data, mode=mode, is_tmpl=False)
     return dict(sorted(etc_map.items())), tvars
 
-def _plan_etc_full(ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc")) -> tuple[list[EtcChange], dict[str, str]]:
-    er, (etc_map, tvars), diffs, wanted = etc_root.resolve(), _collect_managed_etc(ctx, spec), [], {}
-    for rel, src in etc_map.items():
-        if rel.is_absolute() or ".." in rel.parts or not (etc_root / rel.parent).resolve().is_relative_to(er):
-            continue
-        dst, mode, data = etc_root / rel, system.desired_mode(src), system.read_etc_content(ctx, spec, src, tvars)
-        wanted[rel.as_posix()] = _sha256_bytes(data)
-        if dst.is_dir() and not dst.is_symlink():
-            diffs.append(EtcChange("CONFLICT_DIR", dst, src, mode, data))
-        elif not dst.is_file() or dst.read_bytes() != data or system.current_mode(dst) != mode:
-            diffs.append(EtcChange("NEW" if not dst.is_file() else "UPDATE", dst, src, mode, data))
-    for rstr, rhash in sorted(load_etc_manifest(ctx.etc_manifest_path).items()):
-        if not system.is_canonical_rel(rstr):
-            continue
-        rp = Path(rstr)
-        if rp.as_posix() in wanted or not (dst := etc_root / rp).is_file() or dst.is_symlink() or not dst.resolve().is_relative_to(er):
-            continue
-        try:
-            diffs.append(EtcChange("PRUNE" if _sha256_bytes(dst.read_bytes()) == rhash else "KEEP_MODIFIED", dst, None, 0))
-        except OSError:
-            continue
-    return diffs, wanted
+def _resolve_extra_fhs_roots(etc_root: Path, fhs_roots: dict[str, Path] | None) -> dict[str, Path]:
+    allowed = tuple(r for r in config.ALLOWED_FHS_ROOTS if r != "/etc")
+    if fhs_roots is not None:
+        return {r: Path(fhs_roots[r]) for r in allowed if r in fhs_roots}
+    return {r: Path(r) for r in allowed} if etc_root == Path("/etc") else {}
+
+def _extra_fhs_desired(
+    ctx: Context, spec: HostSpec, root_map: dict[str, Path], tvars: dict[str, str] | None = None
+) -> dict[str, dict[str, tuple[bytes, int, Path | None, str | None]]]:
+    extra_maps = system.collect_fhs_extra_map(spec)
+    if not extra_maps:
+        return {}
+    if tvars is None and any(
+        (p.etc_is_tmpl if isinstance(p, system.VirtualEtcPath) else p.suffix == ".tmpl")
+        for r in root_map for p in extra_maps.get(r, {}).values()
+    ):
+        tvars = system.build_etc_template_vars(ctx, spec)
+    return {
+        lroot: {
+            rel.as_posix(): (system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), src, None)
+            for rel, src in entries.items()
+            if not rel.is_absolute() and ".." not in rel.parts
+        }
+        for lroot in root_map
+        if (entries := extra_maps.get(lroot))
+    }
+
+def _ledger_tracked_for_root(ledger: dict[str, dict], lroot: str) -> dict[str, str]:
+    prefix = f"file:{lroot}/"
+    return {
+        rel: str(meta["sha256"])
+        for key, meta in ledger.items()
+        if key.startswith(prefix) and isinstance(meta, dict) and isinstance(meta.get("sha256"), str) and system.is_canonical_rel(rel := key[len(prefix):])
+    }
+
+def _sync_ledger_scope(
+    ctx: Context,
+    drop_pred: Callable[[str], bool],
+    entries: dict[str, dict[str, object]],
+    *,
+    dry_run: bool = False,
+    sudo: bool | None = None,
+    ledger_path: Path | None = None,
+) -> None:
+    if dry_run:
+        return
+    lpath = kernel.resolve_ledger_path(ctx, ledger_path)
+    cur = {k: v for k, v in kernel.load_ledger(lpath).items() if not drop_pred(k)}
+    cur.update(entries)
+    try:
+        kernel.reconcile_effect_ledger(lpath, cur, dry_run=False, sudo=sudo)
+    except (PermissionError, OSError):
+        if lpath != kernel.DEFAULT_EFFECTS_LEDGER:
+            raise
+
+def _plan_etc_full(
+    ctx: Context, spec: HostSpec, etc_root: Path = Path("/etc"), fhs_roots: dict[str, Path] | None = None
+) -> tuple[list[EtcChange], dict[str, str]]:
+    etc_map, tvars = _collect_managed_etc(ctx, spec)
+    desired_etc = {
+        rel.as_posix(): (system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), src, "visudo" if rel.parts[:1] == ("sudoers.d",) else None)
+        for rel, src in etc_map.items()
+        if not rel.is_absolute() and ".." not in rel.parts
+    }
+    etc_ops, next_etc_tracked = kernel.plan_file_tree(etc_root, desired_etc, load_etc_manifest(ctx.etc_manifest_path))
+    diffs = [EtcChange(op.action, op.dst, op.src, op.mode, op.payload) for op in etc_ops]
+    if root_map := _resolve_extra_fhs_roots(etc_root, fhs_roots):
+        ledger = kernel.load_ledger(kernel.resolve_ledger_path(ctx))
+        desired_by_root = _extra_fhs_desired(ctx, spec, root_map, tvars)
+        for lroot, aroot in sorted(root_map.items()):
+            tracked_r, desired_r = _ledger_tracked_for_root(ledger, lroot), desired_by_root.get(lroot, {})
+            if desired_r or tracked_r:
+                ops_r, _ = kernel.plan_file_tree(aroot, desired_r, tracked_r)
+                diffs.extend(EtcChange(op.action, op.dst, op.src, op.mode, op.payload) for op in ops_r)
+    return diffs, {k: v for k, v in next_etc_tracked.items() if k in desired_etc}
 def _parse_systemctl_show(output: str, units: list[str]) -> dict[str, tuple[str, bool, bool]]:
     res = {}
     for u, blk in zip(units, [b for b in output.strip().split("\n\n") if b.strip()]):
@@ -321,49 +362,117 @@ def _declared_etc_hashes(ctx: Context, spec: HostSpec, *, skip: set[str] | froze
     etc_map, tvars = _collect_managed_etc(ctx, spec)
     return {r: _sha256_bytes(system.read_etc_content(ctx, spec, src, tvars)) for rel, src in etc_map.items() if (r := rel.as_posix()) not in skip and not rel.is_absolute() and ".." not in rel.parts}
 
-def _reconcile_etc(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False, etc_root: Path = Path("/etc"), run_hooks: bool | None = None) -> bool:
+def _reconcile_etc(
+    ctx: Context,
+    spec: HostSpec,
+    *,
+    dry_run: bool,
+    explicit: bool = False,
+    etc_root: Path = Path("/etc"),
+    run_hooks: bool | None = None,
+    fhs_roots: dict[str, Path] | None = None,
+) -> bool:
+    del explicit
     ui.heading(f"/etc whitelisted configs ({'preview, ' if dry_run else ''}host={spec.host})")
     is_real_etc = etc_root == Path("/etc")
     use_sudo = True if is_real_etc else system.needs_sudo(etc_root / "x")
-    diffs = plan_etc(ctx, spec) if is_real_etc else plan_etc(ctx, spec, etc_root=etc_root)
+    root_map = _resolve_extra_fhs_roots(etc_root, fhs_roots)
+    fhs_prefixes = tuple(f"file:{r}/" for r in root_map)
+    drop_fhs = lambda k: (k.startswith("file:/etc/") and not k.startswith("file:/etc/portage/")) or any(k.startswith(p) for p in fhs_prefixes)
+
+    def _fhs_ledger_entries(etc_hashes: dict[str, str], extra_conflicts: dict[str, set[str]], extra_kept: dict[str, dict[str, str]]) -> dict[str, dict[str, object]]:
+        out: dict[str, dict[str, object]] = {
+            f"file:/etc/{r}": {"root": "/etc", "rel": r, "path": f"/etc/{r}", "sha256": h, "fiber": "provider:fhs"}
+            for r, h in sorted(etc_hashes.items())
+            if system.is_canonical_rel(r) and not r.startswith("portage/")
+        }
+        if root_map:
+            desired_by_root = _extra_fhs_desired(ctx, spec, root_map, None)
+            for lroot in sorted(root_map):
+                for r, (data, mode, _src, _v) in sorted(desired_by_root.get(lroot, {}).items()):
+                    if r not in extra_conflicts.get(lroot, set()):
+                        out[f"file:{lroot}/{r}"] = {"root": lroot, "rel": r, "path": f"{lroot}/{r}", "sha256": kernel.sha256_bytes(data), "mode": f"{mode:o}", "fiber": "host:files"}
+                for r, h in sorted(extra_kept.get(lroot, {}).items()):
+                    out.setdefault(f"file:{lroot}/{r}", {"root": lroot, "rel": r, "path": f"{lroot}/{r}", "sha256": h, "fiber": "host:files"})
+        return out
+
+    diffs = plan_etc(ctx, spec) if (is_real_etc and fhs_roots is None) else plan_etc(ctx, spec, etc_root=etc_root, fhs_roots=fhs_roots)
     if not diffs:
-        if not dry_run and not ctx.etc_manifest_path.is_file() and (wh := _declared_etc_hashes(ctx, spec)):
-            save_etc_manifest(ctx.etc_manifest_path, wh, sudo=use_sudo)
+        if not dry_run:
+            wh = _declared_etc_hashes(ctx, spec)
+            if not ctx.etc_manifest_path.is_file() and wh:
+                save_etc_manifest(ctx.etc_manifest_path, wh, sudo=use_sudo)
+            entries = _fhs_ledger_entries(wh, {}, {})
+            if entries or any(drop_fhs(k) for k in kernel.load_ledger(kernel.resolve_ledger_path(ctx))):
+                _sync_ledger_scope(ctx, drop_fhs, entries, dry_run=False, sudo=None)
         ui.ok("All managed /etc files are already in bloom")
         return False
-    hooks, manifest, mutated, conflicts = plan_etc_hooks(etc_changed_rels(diffs, etc_root)), ({} if dry_run else load_etc_manifest(ctx.etc_manifest_path)), False, set()
+
+    etc_only_diffs = [ch for ch in diffs if not any(ch.dst.is_relative_to(ar) for ar in root_map.values())]
+    hooks = plan_etc_hooks(etc_changed_rels(etc_only_diffs, etc_root))
+    manifest = {} if dry_run else load_etc_manifest(ctx.etc_manifest_path)
+    old_ledger = {} if (dry_run or not root_map) else kernel.load_ledger(kernel.resolve_ledger_path(ctx))
+    etc_mutated = extra_mutated = False
+    etc_conflicts: set[str] = set()
+    extra_conflicts: dict[str, set[str]] = {}
+    extra_kept: dict[str, dict[str, str]] = {}
+
     for ch in diffs:
-        rstr = ch.dst.relative_to(etc_root).as_posix() if ch.dst.is_relative_to(etc_root) else ch.dst.name
+        lroot, aroot, rstr = "/etc", etc_root, (ch.dst.relative_to(etc_root).as_posix() if ch.dst.is_relative_to(etc_root) else ch.dst.name)
+        for lr, ar in root_map.items():
+            if ch.dst.is_relative_to(ar):
+                lroot, aroot, rstr = lr, ar, ch.dst.relative_to(ar).as_posix()
+                break
+        ch_sudo = use_sudo if lroot == "/etc" else ((aroot == Path(lroot)) or system.needs_sudo(aroot / "x"))
         if ch.action in ("KEEP_MODIFIED", "CONFLICT_DIR"):
             if ch.action == "CONFLICT_DIR":
-                conflicts.add(rstr)
+                (etc_conflicts if lroot == "/etc" else extra_conflicts.setdefault(lroot, set())).add(rstr)
+            elif lroot != "/etc" and isinstance(meta := old_ledger.get(f"file:{lroot}/{rstr}"), dict) and isinstance(meta.get("sha256"), str):
+                extra_kept.setdefault(lroot, {})[rstr] = str(meta["sha256"])
             (ui.warn if ch.action == "KEEP_MODIFIED" else ui.fail)(f"[{'KEEP] ' if ch.action == 'KEEP_MODIFIED' else 'CONFLICT]'} {ch.dst}")
         elif dry_run:
             ui.warn(f"[PRUNE] {ch.dst}" if ch.action == "PRUNE" else f"[{ch.action}] {ch.dst} ({ch.mode:o}) <- {ctx.rel_display(ch.src)}")  # type: ignore[arg-type]
         elif ch.action == "PRUNE":
-            system.run(["rm", "-f", str(ch.dst)], sudo=True) if use_sudo else ch.dst.unlink(missing_ok=True)
-            manifest.pop(rstr, None)
-            mutated = True
+            system.run(["rm", "-f", str(ch.dst)], sudo=True) if ch_sudo else ch.dst.unlink(missing_ok=True)
+            kernel.prune_empty_dirs(ch.dst, aroot, sudo=ch_sudo)
+            if lroot == "/etc":
+                manifest.pop(rstr, None)
+                etc_mutated = True
+            else:
+                extra_mutated = True
         else:
             assert ch.src is not None
-            is_sudoers = Path(rstr).parts[:1] == ("sudoers.d",)
+            is_sudoers = lroot == "/etc" and Path(rstr).parts[:1] == ("sudoers.d",)
             payload = ch.content if ch.content is not None else ch.src.read_bytes()
-            if is_sudoers or ch.src.suffix == ".tmpl" or not use_sudo:
-                _install_bytes(ch.dst, payload, ch.mode, sudo=use_sudo, validate_sudoers=is_sudoers)
+            kernel.install_file_bytes(ch.dst, payload, ch.mode, sudo=ch_sudo, validator="visudo" if is_sudoers else None)
+            if lroot == "/etc":
+                manifest[rstr] = kernel.sha256_bytes(payload)
+                etc_mutated = True
             else:
-                system.run(["install", "-D", "-m", f"{ch.mode:o}", "-o", "root", "-g", "root", str(ch.src), str(ch.dst)], sudo=True)
-            manifest[rstr] = _sha256_bytes(payload)
-            mutated = True
+                extra_mutated = True
     if dry_run:
         for h in hooks:
             ui.info(f"[HOOK] {h.label}")
         return any(c.action in ("NEW", "UPDATE", "PRUNE") for c in diffs)
-    if mutated:
-        save_etc_manifest(ctx.etc_manifest_path, {**manifest, **_declared_etc_hashes(ctx, spec, skip=conflicts)}, sudo=use_sudo)
-        if (etc_root.resolve() == Path("/etc").resolve()) if run_hooks is None else run_hooks:
+    if etc_mutated or extra_mutated:
+        final_etc = {**manifest, **_declared_etc_hashes(ctx, spec, skip=etc_conflicts)}
+        if etc_mutated:
+            save_etc_manifest(ctx.etc_manifest_path, final_etc, sudo=use_sudo)
+        _sync_ledger_scope(ctx, drop_fhs, _fhs_ledger_entries(final_etc, extra_conflicts, extra_kept), dry_run=False, sudo=None)
+        if etc_mutated and ((etc_root.resolve() == Path("/etc").resolve()) if run_hooks is None else run_hooks):
             run_etc_hooks(hooks)
         ui.ok("Applied managed /etc files")
-    return mutated
+    return etc_mutated or extra_mutated
+
+def _sync_services_ledger(ctx: Context, tracked: dict[str, list[str]], *, manifest_path: Path | str | None = None) -> None:
+    lpath = (Path(manifest_path).expanduser().parent / "effects.json") if (manifest_path is not None and ctx.etc_manifest_path == Path("/var/lib/locezos/managed-etc.json") and ctx.portage_dst == config.PORTAGE_DST) else None
+    entries: dict[str, dict[str, object]] = {
+        f"unit:{sc}:{u}": {"scope": sc, "unit": u, "action": "enable", "fiber": "provider:systemd"}
+        for sc in ("system", "user")
+        for u in tracked.get(sc, ())
+    }
+    _sync_ledger_scope(ctx, lambda k: k.startswith("unit:"), entries, dry_run=False, sudo=None, ledger_path=lpath)
+
 def _reconcile_services(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False, manifest_path: Path | str | None = None) -> bool:
     ui.heading(f"Systemd services ({'check' if dry_run else 'bloom'}, host={spec.host})")
     mpath = resolve_services_manifest_path(ctx, manifest_path)
@@ -372,6 +481,7 @@ def _reconcile_services(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit
     if not rows:
         if not dry_run and (old_tracked["system"] or old_tracked["user"]):
             save_services_manifest(mpath, {"system": [], "user": []})
+            _sync_services_ledger(ctx, {"system": [], "user": []}, manifest_path=manifest_path)
         ui.info(f"No services declared for host={spec.host}")
         return False
     changed = False
@@ -418,6 +528,7 @@ def _reconcile_services(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit
     target_tracked = {k: sorted(set(v)) for k, v in target_tracked.items()}
     if target_tracked != old_tracked:
         save_services_manifest(mpath, target_tracked)
+        _sync_services_ledger(ctx, target_tracked, manifest_path=manifest_path)
     failed_orphans: dict[str, list[str]] = {"system": [], "user": []}
     for u in (False, True):
         sc, base = ("user" if u else "system"), (["systemctl", "--user"] if u else ["systemctl"])
@@ -436,6 +547,7 @@ def _reconcile_services(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit
     if failed_orphans["system"] or failed_orphans["user"]:
         retry_tracked = {k: sorted(set(target_tracked[k]) | set(failed_orphans[k])) for k in ("system", "user")}
         save_services_manifest(mpath, retry_tracked)
+        _sync_services_ledger(ctx, retry_tracked, manifest_path=manifest_path)
     return changed
 def _reconcile_eselect(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
     ui.heading(f"eselect defaults ({'check' if dry_run else 'bloom'}, host={spec.host})")
@@ -505,6 +617,214 @@ def _reconcile_veil(ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bo
         ui.ok(f"Reconciled Veil secrets in {target_out}" if changed else "Veil secrets are already up to date")
     return changed
 
+class _FhsProvider:
+    def __init__(self, etc_root: Path, fhs_roots: dict[str, Path]) -> None:
+        self._roots = sorted((etc_root, *fhs_roots.values()), key=lambda p: len(p.as_posix()), reverse=True)
+
+    def put_file(self, path: Path, payload: bytes, mode: int = 0o644, *, fiber_id: str = "", validator: str | None = None, hook_tag: str | None = None, protect: bool = False) -> kernel.FileEffect:
+        root = next((r for r in self._roots if path.is_relative_to(r)), path.parent)
+        return kernel.FileEffect(path, root, path.relative_to(root).as_posix(), payload, mode, fiber_id, validator, hook_tag, protect)
+
+    def put_block(self, path: Path, marker: str, lines: tuple[str, ...], *, fiber_id: str = "", mode: int = 0o600) -> kernel.BlockEffect:
+        return kernel.BlockEffect(path, marker, lines, fiber_id, mode)
+
+
+class _SystemdProvider:
+    @property
+    def name(self) -> str:
+        return "systemd"
+
+    def enable(self, unit: str, *, scope: str = "system", fiber_id: str = "") -> kernel.UnitEffect:
+        return kernel.UnitEffect(_norm_unit(unit), scope, "enable", fiber_id, remote_safe=False)
+
+    def disable(self, unit: str, *, scope: str = "system", fiber_id: str = "", remote_safe: bool = False) -> kernel.UnitEffect:
+        nu = _norm_unit(unit)
+        return kernel.UnitEffect(nu, scope, "disable", fiber_id, remote_safe=remote_safe or _is_remote_transport(nu))
+
+
+class _NftablesProvider:
+    def __init__(self) -> None:
+        self.rules: list[tuple[str, str, str]] = []
+
+    @property
+    def name(self) -> str:
+        return "nftables"
+
+    def open_port(self, proto: str, port: str, source: str) -> None:
+        entry = (proto, str(port), source)
+        if entry not in self.rules:
+            self.rules.append(entry)
+
+
+def _walk_etc_dir(base: Path) -> dict[Path, Path]:
+    out: dict[Path, Path] = {}
+    if not (ed := base / "etc").is_dir():
+        return out
+    for src in sorted((p for p in ed.rglob("*") if p.is_file()), key=lambda p: (p.suffix != ".tmpl", p)):
+        rel = system.etc_rel_path(ed, src)
+        if rel.parts[:1] != ("portage",):
+            out[rel] = src
+    return out
+
+
+def build_host_fibers(
+    ctx: Context,
+    spec: HostSpec,
+    *,
+    etc_root: Path = Path("/etc"),
+    fhs_roots: dict[str, Path] | None = None,
+) -> kernel.FiberContext:
+    """Resolve Three-Role Seam providers, active mixin consumers & host:files via Cordis FiberContext."""
+    fctx = kernel.FiberContext()
+    host_cfg = system.load_host_config(spec) if (spec.host_dir / "host.toml").is_file() else {}
+    is_uni = grimoire.is_unified_data(host_cfg)
+    mixins_meta = system.load_merged_toml(ctx, "profiles/mixins.toml")
+    base_etc_map, tvars = system.render_etc_map(ctx, spec)
+    extra_roots = {r: Path(fhs_roots[r]) for r in config.ALLOWED_FHS_ROOTS if r != "/etc" and fhs_roots and r in fhs_roots}
+    for r in config.ALLOWED_FHS_ROOTS:
+        if r != "/etc":
+            extra_roots.setdefault(r, Path(r))
+
+    mixin_dirs: dict[str, list[Path]] = {}
+    ancestors: dict[str, set[str]] = {}
+    for mdir in spec.active_mixins:
+        mixin_dirs.setdefault(mdir.name, []).append(mdir)
+        ancestors.setdefault(mdir.name, set()).update(a.name for a in system.resolve_mixin_chain(ctx, mdir) if a.name != mdir.name)
+    active_names = list(mixin_dirs)
+    descendants = {m: {o for o in active_names if m in ancestors.get(o, set())} for m in active_names}
+
+    mixin_etc: dict[str, dict[Path, Path]] = {}
+    mixin_sys: dict[str, dict[str, bool]] = {}
+    mixin_usr: dict[str, dict[str, bool]] = {}
+    for mname, mdirs in mixin_dirs.items():
+        em, sm, um = {}, {}, {}
+        for md in mdirs:
+            em.update(_walk_etc_dir(md))
+            sm.update(system.read_service_map(md / "services"))
+            um.update(system.read_service_map(md / "user-services"))
+        mixin_etc[mname], mixin_sys[mname], mixin_usr[mname] = em, sm, um
+
+    host_etc: dict[Path, Path] = _walk_etc_dir(spec.host_dir)
+    if is_uni:
+        for trel, rbytes, mode, is_t, src_p in grimoire.resolve_etc_entries(host_cfg, spec.host_dir):
+            host_etc[Path(trel)] = system.VirtualEtcPath(src_p or (spec.host_dir / "host.toml"), data=None if src_p else rbytes, mode=mode, is_tmpl=is_t, real_src=src_p)
+    host_sys = {**system.read_service_map(spec.host_dir / "services"), **(dict(grimoire.extract_service_entries(host_cfg, user=False)) if is_uni else {})}
+    host_usr = {**system.read_service_map(spec.host_dir / "user-services"), **(dict(grimoire.extract_service_entries(host_cfg, user=True)) if is_uni else {})}
+
+    has_realm = bool(host_cfg and any(k in host_cfg for k in ("system", "users", "storage")) and not realm.lint_host_realm(host_cfg))
+    realm_etc = {Path(r): v for r, v in realm.render_realm_etc(host_cfg).items() if Path(r) not in host_etc} if has_realm else {}
+    realm_svcs = [it for it in realm.realm_services(host_cfg) if it[0] not in host_sys] if has_realm else []
+    realm_sys = {u for u, _ in realm_svcs}
+
+    owned_etc = set(host_etc) | set(realm_etc) | {r for em in mixin_etc.values() for r in em}
+    common_etc: dict[Path, Path] = {}
+    for cdir in spec.common_dirs:
+        for rel, src in _walk_etc_dir(cdir).items():
+            if rel not in owned_etc:
+                common_etc[rel] = src
+
+    net_cfg = host_cfg.get("network") if isinstance(host_cfg.get("network"), dict) else {}
+    has_firewall = ("hardening" in active_names) or bool(net_cfg) or (Path("nftables.conf") in base_etc_map)
+    sdir = spec.host_dir / "secrets"
+    has_veil = (spec.host_dir / "veil.pub").is_file() or (sdir.is_dir() and not sdir.is_symlink() and any(sdir.glob("*.age")))
+
+    def _setup_fhs(scope: kernel.FiberScope) -> None:
+        prov = _FhsProvider(etc_root, extra_roots)
+        scope.provide("fhs", prov)
+        for rel, src in sorted(common_etc.items()):
+            scope.emit(prov.put_file(etc_root / rel, system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), fiber_id="provider:fhs"))
+
+    def _setup_portage(scope: kernel.FiberScope) -> None:
+        prov = portage.PortageProvider()
+        scope.provide("package", prov)
+        for eff in prov.compile_effects(ctx, spec):
+            scope.emit(eff)
+
+    def _setup_systemd(scope: kernel.FiberScope) -> None:
+        prov = _SystemdProvider()
+        scope.provide("init", prov)
+        for sc, smap in (("system", host_sys), ("user", host_usr)):
+            for unit, dis in sorted(smap.items()):
+                scope.emit(prov.disable(unit, scope=sc, fiber_id="provider:systemd") if dis else prov.enable(unit, scope=sc, fiber_id="provider:systemd"))
+
+    def _setup_firewall(scope: kernel.FiberScope) -> None:
+        prov = _NftablesProvider()
+        scope.provide("firewall", prov)
+        prov.open_port("tcp", str(net_cfg.get("ssh_port", 22)), "host:network")
+        for p in net_cfg.get("open_tcp_ports", ()):
+            prov.open_port("tcp", str(p), "host:network")
+        for p in net_cfg.get("open_udp_ports", ()):
+            prov.open_port("udp", str(p), "host:network")
+
+    def _setup_realm(scope: kernel.FiberScope) -> None:
+        scope.provide("realm", True)
+        if (fhs := scope.service("fhs")) is not None:
+            for rel, (data, mode) in sorted(realm_etc.items()):
+                scope.emit(fhs.put_file(etc_root / rel, data, mode, fiber_id="provider:realm", validator="visudo" if rel.parts[:1] == ("sudoers.d",) else None))
+            for uname, ucfg in sorted((host_cfg.get("users") or {}).items()):
+                if isinstance(ucfg, dict) and isinstance(ks := ucfg.get("ssh_keys"), list) and ks:
+                    scope.emit(fhs.put_block(Path(f"/home/{uname}/.ssh/authorized_keys"), realm.AUTH_KEYS_BEGIN, tuple(str(k) for k in ks), fiber_id="provider:realm"))
+        if (init := scope.service("init")) is not None:
+            for unit, dis in realm_svcs:
+                scope.emit(init.disable(unit, scope="system", fiber_id="provider:realm") if dis else init.enable(unit, scope="system", fiber_id="provider:realm"))
+
+    def _setup_veil(scope: kernel.FiberScope) -> None:
+        scope.provide("veil", True)
+        if sdir.is_dir() and not sdir.is_symlink():
+            for fp in sorted(sdir.glob("*.age")):
+                if fp.is_file() and not fp.is_symlink():
+                    scope.emit(kernel.SecretEffect(veil.DEFAULT_OUT_DIR / fp.name.removesuffix(".age"), fp, "provider:veil"))
+
+    def _make_mixin_setup(mname: str) -> Callable[[kernel.FiberScope], None]:
+        desc = descendants[mname]
+        desc_etc = {r for d in desc for r in mixin_etc[d]}
+        desc_sys = {u for d in desc for u in mixin_sys[d]}
+        desc_usr = {u for d in desc for u in mixin_usr[d]}
+
+        def _setup(scope: kernel.FiberScope) -> None:
+            if (fw := scope.service("firewall")) is not None and isinstance(meta := mixins_meta.get(mname), dict):
+                for p in meta.get("open_tcp", ()):
+                    fw.open_port("tcp", str(p), f"mixin:{mname}")
+                for p in meta.get("open_udp", ()):
+                    fw.open_port("udp", str(p), f"mixin:{mname}")
+            if (fhs := scope.service("fhs")) is not None:
+                for rel, src in sorted(mixin_etc[mname].items()):
+                    if rel not in desc_etc and rel not in host_etc and rel not in realm_etc:
+                        scope.emit(fhs.put_file(etc_root / rel, system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), fiber_id=f"mixin:{mname}", validator="visudo" if rel.parts[:1] == ("sudoers.d",) else None))
+            if (init := scope.service("init")) is not None:
+                for sc, smap, dskip, hskip in (("system", mixin_sys[mname], desc_sys | realm_sys, host_sys), ("user", mixin_usr[mname], desc_usr, host_usr)):
+                    for unit, dis in sorted(smap.items()):
+                        if unit not in dskip and unit not in hskip:
+                            scope.emit(init.disable(unit, scope=sc, fiber_id=f"mixin:{mname}") if dis else init.enable(unit, scope=sc, fiber_id=f"mixin:{mname}"))
+
+        return _setup
+
+    def _setup_host_files(scope: kernel.FiberScope) -> None:
+        fhs = scope.service("fhs")
+        for rel, src in sorted(host_etc.items()):
+            scope.emit(fhs.put_file(etc_root / rel, system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), fiber_id="host:files", validator="visudo" if rel.parts[:1] == ("sudoers.d",) else None))
+        extra_desired = _extra_fhs_desired(ctx, spec, extra_roots, tvars)
+        for lroot, desired_r in sorted(extra_desired.items()):
+            aroot = extra_roots[lroot]
+            for rstr, (payload, mode, _src, _v) in sorted(desired_r.items()):
+                scope.emit(fhs.put_file(aroot / rstr, payload, mode, fiber_id="host:files"))
+
+    fctx.register(kernel.FiberSpec("provider:fhs", provides=("fhs",), setup=_setup_fhs))
+    fctx.register(kernel.FiberSpec("provider:portage", provides=("package",), setup=_setup_portage))
+    fctx.register(kernel.FiberSpec("provider:systemd", provides=("init",), setup=_setup_systemd))
+    if has_firewall:
+        fctx.register(kernel.FiberSpec("provider:firewall", provides=("firewall",), setup=_setup_firewall))
+    if has_realm:
+        fctx.register(kernel.FiberSpec("provider:realm", provides=("realm",), optional=("fhs", "init"), setup=_setup_realm))
+    if has_veil:
+        fctx.register(kernel.FiberSpec("provider:veil", provides=("veil",), setup=_setup_veil))
+    for mname in active_names:
+        fctx.register(kernel.FiberSpec(f"mixin:{mname}", optional=("firewall", "fhs", "init"), setup=_make_mixin_setup(mname)))
+    fctx.register(kernel.FiberSpec("host:files", inject=("fhs",), setup=_setup_host_files))
+    fctx.resolve()
+    return fctx
+
+
 @dataclass(frozen=True)
 class Layer:
     name: str
@@ -544,9 +864,10 @@ def _show_diff_scope(ctx: Context, spec: HostSpec, scope: str) -> None:
     if scope in ("all", "portage"):
         covered: set[str] = set()
         if grimoire.is_unified_host(spec.host_dir):
-            compiled = grimoire.compile_host_manifest(ctx, spec.host, grimoire.load_host_toml(spec.host_dir))
+            data = grimoire.load_host_toml(spec.host_dir)
+            compiled = grimoire.compile_host_manifest(ctx, spec.host, data)
             ht_lbl = ctx.rel_display(spec.host_dir / "host.toml")
-            for rel, payload in sorted(compiled.portage_files.items()):
+            for rel, (payload, _mode) in sorted(portage.render_portage_entries(ctx, spec, data, compiled).items()):
                 covered.add(rel)
                 dst = ctx.portage_dst / rel
                 live = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
@@ -595,6 +916,25 @@ def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
 def bloom_layers(ctx: Context, spec: HostSpec, target: str = "all", *, dry_run: bool = False, show_diff: bool = False) -> bool:
     ui.banner(f"✿ {ctx.brand} · Bloom ✦ host: {spec.host} [{'preview:' + target if dry_run else target}]")
     changed = any([l.reconcile(ctx, spec, dry_run=dry_run, explicit=(target == l.name)) for l in (LAYERS if target == "all" else (LAYER_MAP[target],))])
+    if not dry_run:
+        if target in ("all", "veil"):
+            sdir = spec.host_dir / "secrets"
+            sec_entries: dict[str, dict[str, object]] = {
+                f"secret:{(veil.DEFAULT_OUT_DIR / fp.name.removesuffix('.age')).as_posix()}": {"path": (veil.DEFAULT_OUT_DIR / fp.name.removesuffix(".age")).as_posix(), "fiber": "provider:veil"}
+                for fp in (sorted(sdir.glob("*.age")) if (sdir.is_dir() and not sdir.is_symlink()) else ())
+                if fp.is_file() and not fp.is_symlink()
+            }
+            if sec_entries or any(k.startswith("secret:") for k in kernel.load_ledger(kernel.resolve_ledger_path(ctx))):
+                _sync_ledger_scope(ctx, lambda k: k.startswith("secret:"), sec_entries, dry_run=False, sudo=None)
+        if target in ("all", "realm") and (spec.host_dir / "host.toml").is_file():
+            hcfg = system.load_host_config(spec)
+            blk_entries: dict[str, dict[str, object]] = {
+                f"block:/home/{u}/.ssh/authorized_keys#{realm.AUTH_KEYS_BEGIN}": {"path": f"/home/{u}/.ssh/authorized_keys", "fiber": "provider:realm"}
+                for u, uc in sorted((hcfg.get("users") or {}).items())
+                if isinstance(uc, dict) and isinstance(uc.get("ssh_keys"), list) and uc["ssh_keys"]
+            }
+            if blk_entries or any(k.startswith("block:") for k in kernel.load_ledger(kernel.resolve_ledger_path(ctx))):
+                _sync_ledger_scope(ctx, lambda k: k.startswith("block:"), blk_entries, dry_run=False, sudo=None)
     if dry_run and show_diff and changed and target in ("all", "portage", "etc", "kernel"):
         ui.heading("Inline unified diff")
         _show_diff_scope(ctx, spec, target)

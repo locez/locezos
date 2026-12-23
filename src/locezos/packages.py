@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import shutil
 import subprocess
 
-from . import layers, portage, system, ui
+from . import grimoire, layers, portage, system, ui
 from .context import Context
 
 def _portage_prep(ctx: Context, spec, *, dry_run: bool) -> None:
@@ -115,9 +116,30 @@ def cmd_gather(ctx: Context, args: argparse.Namespace) -> None:
         system.run(["git", "-C", str(ctx.garden_root), "status", "-s"])
 
 def cmd_crossdev(ctx: Context, args: argparse.Namespace) -> None:
-    if not (entries := system.read_entries(system.resolve_host(ctx, args.host).host_dir / "crossdev.targets")):
+    spec = system.resolve_host(ctx, args.host)
+    entries: list[str] = []
+    use_legacy = True
+    if grimoire.is_unified_host(spec.host_dir):
+        data = grimoire.load_host_toml(spec.host_dir)
+        pt = data.get("portage") if isinstance(data.get("portage"), dict) else {}
+        if "crossdev" in pt:
+            use_legacy = False
+            raw_cd = pt["crossdev"]
+            if not isinstance(raw_cd, list):
+                ui.die(f"invalid [portage].crossdev in {ctx.rel_display(spec.host_dir / 'host.toml')} (expected list of strings)")
+            for item in raw_cd:
+                if not grimoire.is_safe_crossdev_arg(item):
+                    ui.die(f"invalid or unsafe crossdev target in {ctx.rel_display(spec.host_dir / 'host.toml')}: {item!r}")
+                entries.append(item.strip())
+    if use_legacy:
+        for item in system.read_entries(spec.host_dir / "crossdev.targets"):
+            if not grimoire.is_safe_crossdev_arg(item):
+                ui.die(f"invalid or unsafe crossdev target in {ctx.rel_display(spec.host_dir / 'crossdev.targets')}: {item!r}")
+            entries.append(item.strip())
+    if not entries:
         ui.info(f"No crossdev targets declared for host={args.host}")
         return
     for line in entries:
+        argv = shlex.split(line)
         ui.heading(f"{'' if args.dry_run else 'sudo '}crossdev {line}")
-        system.run(["crossdev", *(["--show-target-cfg"] if args.dry_run else []), *line.split()], sudo=not args.dry_run)
+        system.run(["crossdev", *(["--show-target-cfg"] if args.dry_run else []), *argv], sudo=not args.dry_run)

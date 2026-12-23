@@ -14,6 +14,7 @@ TEMPLATES_DIR, SCRIPTS_DIR = PACKAGE_ROOT / "templates", PACKAGE_ROOT / "scripts
 VALID_TIERS, VALID_ARCHES = ("core", "desktop", "extra", "garden"), ("amd64", "arm64")
 BASE_PROFILE: dict[str, str] = {"amd64": "gentoo:default/linux/amd64/23.0/systemd", "arm64": "gentoo:default/linux/arm64/23.0/systemd"}
 REPO_DST, PORTAGE_DST = Path("/var/db/repos/locezos"), Path("/etc/portage")
+ALLOWED_FHS_ROOTS: tuple[str, ...] = ("/etc", "/boot/loader", "/usr/local")
 GARDEN_CONFIG_PATHS = (Path.home() / ".config" / "locezos" / "garden", Path("/etc/locezos/garden"))
 WORLD_FILE, KERNEL_LINK = Path("/var/lib/portage/world"), Path("/usr/src/linux")
 KERNEL_DOTCONFIG, PROC_CONFIG_GZ = KERNEL_LINK / ".config", Path("/proc/config.gz")

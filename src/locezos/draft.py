@@ -209,7 +209,8 @@ class HostDraft:
     def add_overlay(self, name: str, sync_type: str, sync_uri: str) -> tuple[bool, str]:
         if not config.REPO_NAME_RE.match(name := name.strip()) or name in self.reserved_repos:
             return False, f"Invalid overlay name '{name}'"
-        self.overlays[name] = (sync_type, sync_uri)
+        st, su = ("local", "local") if (sync_type.strip() == "local" or sync_uri.strip() == "local") else (sync_type, sync_uri)
+        self.overlays[name] = (st, su)
         return True, f"Declared overlay '{name}' (draft)"
     def remove_overlay(self, name: str) -> str:
         return f"Removed overlay '{name}' (draft)" if self.overlays.pop(name, None) else f"'{name}' is managed outside host repos.conf"
@@ -246,7 +247,13 @@ class HostDraft:
                 new_ov.extend(mix_ops.add_mixin(ctx, spec, self.host_arch, str(arg), with_overlays=with_overlays)) if k == "mixin_add" else mix_ops.rm_mixin(ctx, spec, str(arg))
                 spec = system.resolve_host(ctx, spec.host)
             elif k in ("ov_set", "ov_rm"):
-                (mix_ops.add_overlay(ctx, spec, str(arg), uri=self.overlays[str(arg)][1], sync_type=self.overlays[str(arg)][0], all_keywords=False), new_ov.append(str(arg))) if k == "ov_set" else mix_ops.rm_overlay(ctx, spec, str(arg))
+                if k == "ov_set":
+                    ov_st, ov_uri = self.overlays[str(arg)]
+                    mix_ops.add_overlay(ctx, spec, str(arg), uri=ov_uri, sync_type=ov_st, all_keywords=False)
+                    if ov_st != "local" and ov_uri != "local":
+                        new_ov.append(str(arg))
+                else:
+                    mix_ops.rm_overlay(ctx, spec, str(arg))
             elif k in ("pkg_pick", "pkg_add", "pkg_ov"):
                 new_ov.extend(mix_ops.pick_from_mixin(ctx, spec, self.picked_from[str(arg)], [str(arg)], with_overlays=with_overlays)) if k == "pkg_pick" else (mix_ops.add_package(ctx, spec, self.host_arch, str(arg)) if k == "pkg_add" else mix_ops.unlock_overlay_keyword(ctx, spec, self.host_arch, str(arg[0]), str(arg[1])))  # type: ignore[index]
             elif k in ("use_rm", "use_set"):

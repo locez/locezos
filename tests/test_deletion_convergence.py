@@ -21,7 +21,7 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from helpers import make_temp_repo
-from locezos import grimoire, layers, packages, portage, realm, system, veil
+from locezos import grimoire, kernel, layers, packages, portage, realm, system, veil
 from locezos.context import Context
 
 _ED25519_MANUAL_TOP = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIManualTopKey1234567890 manual@top"
@@ -1049,6 +1049,102 @@ class TestVeilLastSecretOrphanPruning(unittest.TestCase):
                     argparse.Namespace(host="starlight", target="all", dry_run=False, diff=False, weave=False, yes=False),
                 )
             self.assertFalse(live_all.exists())
+
+
+class TestCordisUnifiedEffectsLedgerConvergence(unittest.TestCase):
+    def test_effects_json_tracks_and_prunes_across_portage_etc_extra_fhs_and_services(self) -> None:
+        with _with_umask(0o000), tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, hdir, etc_root, _ = _make_convergence_env(base)
+            fhs_roots = {"/boot/loader": base / "boot_loader", "/usr/local": base / "usr_local"}
+            for r in fhs_roots.values():
+                r.mkdir(parents=True, exist_ok=True)
+            unmanaged = _seed_unmanaged_portage(ctx.portage_dst)
+            (etc_root / "fstab").write_text("# unmanaged fstab\n", encoding="utf-8")
+            (fhs_roots["/usr/local"] / "manual.txt").write_text("manual\n", encoding="utf-8")
+
+            c1_toml = (
+                '[host]\narch = "amd64"\nmixins = ["base"]\n\n'
+                '[system]\nhostname = "starlight"\nkeymap = "us"\n\n'
+                '[services]\nenable = ["cronie.service"]\n\n'
+                '[etc."sysctl.d/99-a.conf"]\ncontent = "vm.swappiness = 10\\n"\n\n'
+                '[etc."portage/env/no-lto.conf"]\ncontent = "CFLAGS=\\"-O2\\"\\n"\n\n'
+                '[files."/etc/portage/postsync.d/90-hook"]\ncontent = "#!/bin/sh\\necho ok\\n"\nmode = "0755"\n\n'
+                '[files."/boot/loader/loader.conf"]\ncontent = "timeout 3\\n"\n\n'
+                '[files."/usr/local/bin/helper"]\ncontent = "#!/bin/sh\\necho help\\n"\nmode = "0755"\n'
+            )
+            (hdir / "host.toml").write_text(c1_toml, encoding="utf-8")
+            systemd = _FakeSystemd(system_units={"dbus.service": ("enabled", True), "cronie.service": ("disabled", False)})
+            hrun = _make_hermetic_portage_run(ctx.portage_dst)
+            lpath = kernel.resolve_ledger_path(ctx)
+
+            spec1 = system.resolve_host(ctx, "starlight")
+            with mock.patch.object(system, "run", side_effect=hrun):
+                _quiet(portage.apply_portage, ctx, spec1, dry_run=False)
+            _quiet(layers._reconcile_etc, ctx, spec1, dry_run=False, etc_root=etc_root, fhs_roots=fhs_roots, run_hooks=False)
+            with mock.patch.object(subprocess, "run", side_effect=systemd.handle_subprocess_run):
+                _quiet(layers._reconcile_services, ctx, spec1, dry_run=False)
+
+            ledger1 = kernel.load_ledger(lpath)
+            for k in (
+                "file:/etc/portage/env/no-lto.conf",
+                "file:/etc/portage/postsync.d/90-hook",
+                "file:/etc/sysctl.d/99-a.conf",
+                "file:/etc/vconsole.conf",
+                "file:/boot/loader/loader.conf",
+                "file:/usr/local/bin/helper",
+                "unit:system:cronie.service",
+            ):
+                self.assertIn(k, ledger1, f"expected {k} in unified effects.json after C1")
+            self.assertEqual(stat.S_IMODE((ctx.portage_dst / "postsync.d/90-hook").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((fhs_roots["/usr/local"] / "bin/helper").stat().st_mode), 0o755)
+
+            # C2: drop all declared extras, services & keymap
+            (hdir / "host.toml").write_text(
+                '[host]\narch = "amd64"\nmixins = ["base"]\n\n[system]\nhostname = "starlight"\n',
+                encoding="utf-8",
+            )
+            systemd.units[False]["cronie.service"] = ("enabled", True)
+            spec2 = system.resolve_host(ctx, "starlight")
+            with mock.patch.object(system, "run", side_effect=hrun):
+                _quiet(portage.apply_portage, ctx, spec2, dry_run=False)
+            _quiet(layers._reconcile_etc, ctx, spec2, dry_run=False, etc_root=etc_root, fhs_roots=fhs_roots, run_hooks=False)
+            with mock.patch.object(subprocess, "run", side_effect=systemd.handle_subprocess_run):
+                _quiet(layers._reconcile_services, ctx, spec2, dry_run=False)
+
+            # All removed files & empty subdirs pruned across every FHS root!
+            for gone in (
+                ctx.portage_dst / "env/no-lto.conf",
+                ctx.portage_dst / "postsync.d/90-hook",
+                ctx.portage_dst / "postsync.d",
+                etc_root / "sysctl.d/99-a.conf",
+                etc_root / "vconsole.conf",
+                fhs_roots["/boot/loader"] / "loader.conf",
+                fhs_roots["/usr/local"] / "bin/helper",
+                fhs_roots["/usr/local"] / "bin",
+            ):
+                self.assertFalse(gone.exists(), f"{gone} should have been pruned in C2")
+
+            # Unified effects.json dropped every removed key while retaining active hostname!
+            ledger2 = kernel.load_ledger(lpath)
+            for k in (
+                "file:/etc/portage/env/no-lto.conf",
+                "file:/etc/portage/postsync.d/90-hook",
+                "file:/etc/sysctl.d/99-a.conf",
+                "file:/etc/vconsole.conf",
+                "file:/boot/loader/loader.conf",
+                "file:/usr/local/bin/helper",
+                "unit:system:cronie.service",
+            ):
+                self.assertNotIn(k, ledger2, f"stale key {k} remained in effects.json after C2")
+            self.assertIn("file:/etc/hostname", ledger2)
+
+            # Unmanaged files & zz-autounmask & unmanaged systemd units remain untouched!
+            for rel, data in unmanaged.items():
+                self.assertEqual((ctx.portage_dst / rel).read_bytes(), data)
+            self.assertEqual((etc_root / "fstab").read_text(encoding="utf-8"), "# unmanaged fstab\n")
+            self.assertEqual((fhs_roots["/usr/local"] / "manual.txt").read_text(encoding="utf-8"), "manual\n")
+            self.assertEqual(systemd.units[False]["dbus.service"], ("enabled", True))
 
 
 if __name__ == "__main__":

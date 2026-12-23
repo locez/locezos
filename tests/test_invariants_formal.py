@@ -1,16 +1,18 @@
 """Executable formal-verification & bounded-model-checking suite for LocezOS invariants.
 
-Encodes all 71 formal invariants specified in `docs/INVARIANTS.md`:
+Encodes all 77 formal invariants specified in `docs/INVARIANTS.md`:
   - 16 baseline-proved invariants (`TestProvedInvariants`)
   - 33 regression & counterexample invariants (`TestCounterexampleInvariants`, covering
     `CE-01`..`CE-23` and Wave-2 regressions `NEW-CE-01`..`NEW-CE-06`)
   - 10 Phase-4 Modern OS invariants (`TestModernOSInvariants`,
     `INV-M4`..`INV-M8`, `INV-M11`..`INV-M15`, covering resolved `CE-M1`, `CE-M2`, `CE-M4`, `CE-M6`
-    & 28-module/12-cmd poetic CLI closure)
+    & 29-module/12-cmd poetic CLI closure)
   - 6 Phase-5 ("Grimoire" unified single-file `host.toml`) invariants
     (`TestGrimoireInvariants`, `INV-G1`..`INV-G6`)
   - 6 Wave-7 Path-Independence & Deletion Convergence invariants
-    (`TestDeletionConvergenceInvariants`, `INV-DEL1`..`INV-DEL6`).
+    (`TestDeletionConvergenceInvariants`, `INV-DEL1`..`INV-DEL6`)
+  - 6 Wave-8 Cordis Spatiotemporal Microkernel invariants
+    (`TestCordisInvariants`, `INV-CRD1`..`INV-CRD6`).
 
 Completely hermetic: runs in temporary directories with zero mutations to `/etc` or the repo.
 """
@@ -21,6 +23,7 @@ import argparse
 import ast
 from contextlib import redirect_stdout
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -41,6 +44,7 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from locezos import (
+    ai,
     amber,
     cli,
     completions,
@@ -51,10 +55,12 @@ from locezos import (
     grimoire,
     hardware,
     init_host,
+    kernel,
     layers,
     mix_ops,
     mix_tui,
     mixins,
+    packages,
     portage,
     plugins,
     realm,
@@ -408,9 +414,20 @@ class TestProvedInvariants(unittest.TestCase):
 
     def test_inv_c1_full_import_dag_acyclic(self) -> None:
         graph, _, _, _ = self._scan_pkg_ast()
-        self.assertEqual(len(graph), 28, f"Expected 28 modules, got {len(graph)}: {sorted(graph)}")
+        self.assertEqual(len(graph), 29, f"Expected 29 modules, got {len(graph)}: {sorted(graph)}")
+        self.assertIn("kernel", graph)
         self.assertNotIn("chrono", graph)
+        l3_plus = {"portage", "layers", "realm", "veil", "mixins"}
+        self.assertTrue(
+            graph["kernel"].isdisjoint(l3_plus),
+            f"L2.5 kernel.py must never import L3+ modules: {sorted(graph['kernel'] & l3_plus)}",
+        )
+        self.assertTrue(
+            graph["kernel"] <= {"config", "context", "system", "ui"},
+            f"L2.5 kernel.py may only import L0-L2 modules, got: {sorted(graph['kernel'])}",
+        )
         self.assertNotIn("realm", graph.get("system", set()), "L2 system.py must never import L3 realm.py")
+        self.assertNotIn("kernel", graph.get("system", set()), "L2 system.py must never import L2.5 kernel.py")
         state: dict[str, int] = {}
 
         def _dfs(u: str, path: list[str]) -> None:
@@ -1590,16 +1607,23 @@ class TestModernOSInvariants(unittest.TestCase):
         self.assertIn("--no-weave", cp_nw.stdout)
         self.assertNotIn("weave --bloom", cp_nw.stdout)
 
-    def test_inv_m15_closure_28_modules_12_cmds_24_mixins_6_presets(self) -> None:
-        # 1. Exactly 28 Python modules (incl. grimoire, zero chrono) with acyclic DAG and zero encapsulation violations
+    def test_inv_m15_closure_29_modules_12_cmds_24_mixins_6_presets(self) -> None:
+        # 1. Exactly 29 Python modules (incl. L2.5 kernel + grimoire, zero chrono) with acyclic DAG and zero encapsulation violations
         py_mods = sorted(p.stem for p in config.PACKAGE_ROOT.glob("*.py"))
-        self.assertEqual(len(py_mods), 28, f"Expected 28 modules, got {len(py_mods)}: {py_mods}")
+        self.assertEqual(len(py_mods), 29, f"Expected 29 modules, got {len(py_mods)}: {py_mods}")
         self.assertIn("grimoire", py_mods)
+        self.assertIn("kernel", py_mods)
         self.assertNotIn("chrono", py_mods)
         t_proved = TestProvedInvariants()
         graph, func_local, priv_from, priv_attr = t_proved._scan_pkg_ast()
-        self.assertEqual(len(graph), 28)
+        self.assertEqual(len(graph), 29)
+        l3_plus = {"portage", "layers", "realm", "veil", "mixins"}
+        self.assertTrue(
+            graph["kernel"].isdisjoint(l3_plus),
+            f"L2.5 kernel.py must never import L3+ modules: {sorted(graph['kernel'] & l3_plus)}",
+        )
         self.assertNotIn("realm", graph.get("system", set()), "L2 system.py must never import L3 realm.py")
+        self.assertNotIn("kernel", graph.get("system", set()), "L2 system.py must never import L2.5 kernel.py")
         self.assertEqual((func_local, priv_from, priv_attr), ([], [], []))
 
         # 2. Exactly 12 visible poetic top-level commands + hidden `completions`, all subcommands callable, 18 retired + `garden lock` rejected
@@ -2898,6 +2922,775 @@ class TestDeletionConvergenceInvariants(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     cli.main(argv)
             self.assertEqual(cm.exception.code, 2, f"Ghost CLI {argv!r} must exit 2")
+
+
+class TestCordisInvariants(unittest.TestCase):
+    """6 Wave-8 Cordis Spatiotemporal Microkernel invariants (`INV-CRD1`..`INV-CRD6`)."""
+
+    def test_inv_crd1_temporal_invertibility_lifo_ledger_and_file_tree_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ledger = base / "state/effects.json"
+
+            # 1. Exact LIFO unwind order across incremental registrations + dry_run purity
+            e1 = {f"file:/etc/k{i}.conf": {"rel": f"k{i}.conf", "path": f"/etc/k{i}.conf", "sha256": f"h{i}"} for i in (1, 2)}
+            ch1, orph1 = kernel.reconcile_effect_ledger(ledger, e1, dry_run=True, sudo=False)
+            self.assertEqual(ch1, ["file:/etc/k1.conf", "file:/etc/k2.conf"])
+            self.assertEqual(orph1, [])
+            self.assertFalse(ledger.exists(), "dry_run=True must not create effects.json")
+
+            kernel.reconcile_effect_ledger(ledger, e1, dry_run=False, sudo=False)
+            e2 = {**e1, **{f"file:/etc/k{i}.conf": {"rel": f"k{i}.conf", "path": f"/etc/k{i}.conf", "sha256": f"h{i}"} for i in (3, 4)}}
+            kernel.reconcile_effect_ledger(ledger, e2, dry_run=False, sudo=False)
+            self.assertEqual(list(kernel.load_ledger(ledger)), [f"file:/etc/k{i}.conf" for i in (1, 2, 3, 4)])
+
+            # Drop k2 and k4 -> orphans MUST yield [k4, k2] (exact LIFO)
+            e3 = {k: v for k, v in e2.items() if k in ("file:/etc/k1.conf", "file:/etc/k3.conf")}
+            _, orph3 = kernel.reconcile_effect_ledger(ledger, e3, dry_run=False, sudo=False)
+            self.assertEqual(orph3, ["file:/etc/k4.conf", "file:/etc/k2.conf"])
+            # Drop remaining k1 and k3 -> orphans MUST yield [k3, k1]
+            _, orph4 = kernel.reconcile_effect_ledger(ledger, {}, dry_run=False, sudo=False)
+            self.assertEqual(orph4, ["file:/etc/k3.conf", "file:/etc/k1.conf"])
+
+            # 2. Corrupt / malformed / traversal / symlink effects.json never crashes or deletes live files
+            victim = base / "outside_victim.conf"
+            victim.write_text("KEEP\n", encoding="utf-8")
+            corrupt_payloads = (
+                "{broken",
+                "[]",
+                "null",
+                json.dumps({"version": 99, "effects": {"file:/etc/a": {"sha256": "x"}}}),
+                json.dumps({"version": 1, "effects": "not-a-dict"}),
+                json.dumps({
+                    "version": 1,
+                    "order": [123, None, "file:/etc/../outside_victim.conf"],
+                    "effects": {
+                        "file:/etc/not_dict": "bad",
+                        "file:/etc/../outside_victim.conf": {"sha256": kernel.sha256_bytes(b"KEEP\n")},
+                        "file:/etc//dup": {"sha256": "abc"},
+                        "file:/etc/./dot": {"sha256": "abc"},
+                        "file:/etc/trailing/": {"sha256": "abc"},
+                        "file:/etc/ctrl\nbad": {"sha256": "abc"},
+                        "file:/etc/rel_bad": {"rel": "../outside_victim.conf", "sha256": "abc"},
+                        "file:/etc/path_bad": {"path": "/etc/../outside_victim.conf", "sha256": "abc"},
+                        "block:/etc/a": {"sha256": "abc"},
+                        "BAD:/etc/a": {"sha256": "abc"},
+                    },
+                }),
+            )
+            for raw in corrupt_payloads:
+                ledger.write_text(raw, encoding="utf-8")
+                self.assertEqual(kernel.load_ledger(ledger), {}, f"corrupt ledger {raw!r} must sanitize to empty")
+            # Symlinked effects.json must be ignored on load & safely replaced without touching target
+            sym_ledger = base / "state/sym-effects.json"
+            sym_ledger.symlink_to(victim)
+            self.assertEqual(kernel.load_ledger(sym_ledger), {})
+            kernel.reconcile_effect_ledger(sym_ledger, e1, dry_run=False, sudo=False)
+            self.assertFalse(sym_ledger.is_symlink())
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+
+            # 3. plan_file_tree canonical rels, KEEP_MODIFIED, protect_names, CONFLICT_DIR & symlink/traversal safety
+            root = base / "fhs_root"
+            root.mkdir()
+            outside = base / "outside"
+            outside.mkdir()
+            ext_file = outside / "target.txt"
+            ext_file.write_text("SAFE\n", encoding="utf-8")
+            (root / "kept.conf").write_text("HAND_EDITED\n", encoding="utf-8")
+            (root / "prune_me.conf").write_text("ORIG\n", encoding="utf-8")
+            (root / "zz-autounmask").write_text("AUTO\n", encoding="utf-8")
+            (root / "zz-autounmask").chmod(0o644)
+            (root / "existing_dir").mkdir()
+            (root / "sym_dir").symlink_to(outside)
+            (root / "sym_file").symlink_to(ext_file)
+            desired = {
+                "good.conf": (b"OK\n", 0o644, None, None),
+                "zz-autounmask": (b"AUTO\n", 0o644, None, None),
+                "existing_dir": (b"NO\n", 0o644, None, None),
+                "./noncanon.conf": (b"NO\n", 0o644, None, None),
+                "a//b.conf": (b"NO\n", 0o644, None, None),
+                "../escape.conf": (b"NO\n", 0o644, None, None),
+                "sym_dir/target.txt": (b"NO\n", 0o644, None, None),
+            }
+            tracked = {
+                "kept.conf": kernel.sha256_bytes(b"ORIG\n"),
+                "prune_me.conf": kernel.sha256_bytes(b"ORIG\n"),
+                "zz-autounmask": kernel.sha256_bytes(b"AUTO\n"),
+                "./good.conf": kernel.sha256_bytes(b"OK\n"),
+                "../outside/target.txt": kernel.sha256_bytes(b"SAFE\n"),
+                "sym_dir/target.txt": kernel.sha256_bytes(b"SAFE\n"),
+                "sym_file": kernel.sha256_bytes(b"SAFE\n"),
+            }
+            ops, next_tracked = kernel.plan_file_tree(root, desired, tracked, protect_names=frozenset({"zz-autounmask"}))
+            by_rel = {op.rel: op.action for op in ops}
+            self.assertEqual(by_rel, {"existing_dir": "CONFLICT_DIR", "good.conf": "NEW", "kept.conf": "KEEP_MODIFIED", "prune_me.conf": "PRUNE"})
+            self.assertIn("good.conf", next_tracked)
+            self.assertIn("kept.conf", next_tracked)
+            self.assertNotIn("zz-autounmask", next_tracked)
+            self.assertNotIn("prune_me.conf", next_tracked)
+            self.assertNotIn("existing_dir", next_tracked)
+
+            # 4. CE-CRD1: install_file_bytes(sudo=True) onto a symlink-to-directory MUST NOT drop a file inside the target dir
+            if shutil.which("install"):
+                with self.subTest("CE-CRD1-install-symlink-to-dir"):
+                    esc_dir = base / "esc_dir"
+                    esc_dir.mkdir()
+                    sym_to_dir = root / "link_to_dir.conf"
+                    sym_to_dir.symlink_to(esc_dir)
+                    orig_run = system.run
+
+                    def _unpriv_install(cmd, *, sudo=False, check=True, capture=False, stdin_text=None):
+                        cleaned = []
+                        it = iter(cmd)
+                        for tok in it:
+                            if tok in ("-o", "-g"):
+                                next(it, None)
+                            else:
+                                cleaned.append(tok)
+                        return orig_run(cleaned, sudo=False, check=check, capture=True, stdin_text=stdin_text)
+
+                    with mock.patch.object(system, "run", side_effect=_unpriv_install):
+                        kernel.install_file_bytes(sym_to_dir, b"REPLACED\n", 0o644, sudo=True)
+                    self.assertEqual(
+                        list(esc_dir.iterdir()),
+                        [],
+                        f"CE-CRD1: install_file_bytes followed symlink-to-dir and wrote into target dir: {list(esc_dir.iterdir())}",
+                    )
+                    self.assertFalse(sym_to_dir.is_symlink(), "CE-CRD1: symlink-to-dir was not replaced")
+                    self.assertEqual(sym_to_dir.read_bytes(), b"REPLACED\n")
+
+            # 5. CE-CRD1b: install_file_bytes(sudo=False) under umask 0000 MUST NOT create world-writable 0o777 parent dirs
+            with self.subTest("CE-CRD1b-umask-0000-parent-dir-mode"):
+                old_um = os.umask(0o000)
+                try:
+                    deep_dst = root / "nested_a/nested_b/secret.conf"
+                    kernel.install_file_bytes(deep_dst, b"k=v\n", 0o600, sudo=False)
+                finally:
+                    os.umask(old_um)
+                self.assertEqual(stat.S_IMODE(deep_dst.stat().st_mode), 0o600)
+                for pdir in (deep_dst.parent, deep_dst.parent.parent):
+                    self.assertEqual(
+                        stat.S_IMODE(pdir.stat().st_mode) & 0o022,
+                        0,
+                        f"CE-CRD1b: newly created dir {pdir} widened to {oct(stat.S_IMODE(pdir.stat().st_mode))} under umask 0000",
+                    )
+
+    def test_inv_crd2_spatial_coeffect_activation_permutation_and_cycle_rejection(self) -> None:
+        # 1. Exhaustive permutation invariance across all 5! = 120 registration orders + cascade deactivation + optional degradation
+        def _make_specs() -> list[kernel.FiberSpec]:
+            def _s_fhs(sc: kernel.FiberScope) -> None:
+                sc.provide("fhs", "FHS_SVC")
+                sc.emit(kernel.FileEffect(Path("/etc/base.conf"), Path("/etc"), "base.conf", b"1\n", 0o644, sc.name))
+
+            def _s_fw(sc: kernel.FiberScope) -> None:
+                sc.provide("firewall", [])
+
+            def _s_ts(sc: kernel.FiberScope) -> None:
+                assert sc.service("fhs") == "FHS_SVC"
+                if (fw := sc.service("firewall")) is not None:
+                    fw.append("udp/41641")
+                assert sc.service("vpn") is None
+                sc.emit(kernel.UnitEffect("tailscaled.service", "system", "enable", sc.name))
+
+            def _s_vpn(sc: kernel.FiberScope) -> None:
+                sc.provide("vpn", "VPN_SVC")
+
+            def _s_vpn_user(sc: kernel.FiberScope) -> None:
+                sc.emit(kernel.UnitEffect("vpn-client.service", "system", "enable", sc.name))
+
+            return [
+                kernel.FiberSpec("provider:fhs", provides=("fhs",), setup=_s_fhs),
+                kernel.FiberSpec("provider:firewall", provides=("firewall",), setup=_s_fw),
+                kernel.FiberSpec("mixin:tailscale", inject=("fhs",), optional=("firewall", "vpn"), setup=_s_ts),
+                kernel.FiberSpec("provider:vpn", provides=("vpn",), inject=("missing_cap",), setup=_s_vpn),
+                kernel.FiberSpec("consumer:vpn", inject=("vpn",), setup=_s_vpn_user),
+            ]
+
+        baseline = None
+        for perm in itertools.permutations(_make_specs()):
+            fc = kernel.FiberContext()
+            for sp in perm:
+                fc.register(sp)
+            act = fc.resolve()
+            snap = (act, fc.inactive_fibers(), fc.effects(), fc.service("firewall"), fc.service("vpn"))
+            if baseline is None:
+                baseline = snap
+            else:
+                self.assertEqual(snap, baseline)
+        assert baseline is not None
+        self.assertEqual(baseline[0], ("provider:fhs", "provider:firewall", "mixin:tailscale"))
+        self.assertEqual(baseline[1], {"provider:vpn": ("missing_cap",), "consumer:vpn": ("vpn",)})
+        self.assertEqual(baseline[3], ["udp/41641"])
+        self.assertIsNone(baseline[4])
+
+        # 2. Cycle rejection (self, 2-cycle, 3-cycle, optional-cycle) + duplicate provider/fiber + undeclared service
+        cycle_cases = (
+            [kernel.FiberSpec("a", provides=("x",), inject=("x",))],
+            [kernel.FiberSpec("a", provides=("x",), optional=("x",))],
+            [kernel.FiberSpec("a", provides=("x",), inject=("y",)), kernel.FiberSpec("b", provides=("y",), inject=("x",))],
+            [
+                kernel.FiberSpec("a", provides=("x",), inject=("z",)),
+                kernel.FiberSpec("b", provides=("y",), inject=("x",)),
+                kernel.FiberSpec("c", provides=("z",), inject=("y",)),
+            ],
+            [kernel.FiberSpec("a", provides=("x",), optional=("y",)), kernel.FiberSpec("b", provides=("y",), inject=("x",))],
+        )
+        for specs in cycle_cases:
+            fc = kernel.FiberContext()
+            for sp in specs:
+                fc.register(sp)
+            with self.assertRaises(ValueError, msg=f"cyclic fiber graph must raise ValueError: {[s.name for s in specs]}"):
+                fc.resolve()
+
+        fc_dup = kernel.FiberContext()
+        fc_dup.register(kernel.FiberSpec("a", provides=("x",)))
+        fc_dup.register(kernel.FiberSpec("b", provides=("x",)))
+        with self.assertRaises(ValueError):
+            fc_dup.resolve()
+
+        fc_undec = kernel.FiberContext()
+        fc_undec.provide("secret_svc", 42)
+        fc_undec.register(kernel.FiberSpec("sneaky", setup=lambda sc: sc.service("secret_svc")))
+        with self.assertRaises(KeyError):
+            fc_undec.resolve()
+
+        # 3. Real build_host_fibers (against real upstream profiles/mixins): tailscale optional firewall degradation vs activation
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gd = base / "garden"
+            (gd / "profiles/hosts").mkdir(parents=True)
+            (gd / "profiles/repo_name").write_text("g\n", encoding="utf-8")
+            hdir = gd / "hosts/uni"
+            hdir.mkdir(parents=True)
+            ctx = Context(config.REPO_ROOT, gd)
+
+            (hdir / "host.toml").write_text(grimoire.dump_host_toml({"host": {"arch": "amd64", "mixins": ["base", "tailscale"]}}), encoding="utf-8")
+            f_nofw = layers.build_host_fibers(ctx, system.resolve_host(ctx, "uni"))
+            self.assertIn("mixin:tailscale", f_nofw.active_fibers())
+            self.assertIsNone(f_nofw.service("firewall"))
+
+            (hdir / "host.toml").write_text(
+                grimoire.dump_host_toml({"host": {"arch": "amd64", "mixins": ["base", "hardening", "tailscale"]}}),
+                encoding="utf-8",
+            )
+            f_fw = layers.build_host_fibers(ctx, system.resolve_host(ctx, "uni"))
+            self.assertIn("provider:firewall", f_fw.active_fibers())
+            self.assertIn(("udp", "41641", "mixin:tailscale"), f_fw.service("firewall").rules)
+
+            # 4. CE-CRD2: default `locezos wish` / `base` + `[storage] trim = true` host MUST resolve without false EffectCollisionError
+            with self.subTest("CE-CRD2-base-plus-storage-trim-fiber-collision"):
+                (hdir / "host.toml").write_text(
+                    grimoire.dump_host_toml({
+                        "host": {"arch": "amd64", "mixins": ["base"]},
+                        "system": {"hostname": "uni", "timezone": "UTC", "locale": "en_US.UTF-8", "keymap": "us"},
+                        "storage": {"trim": True},
+                    }),
+                    encoding="utf-8",
+                )
+                try:
+                    f_trim = layers.build_host_fibers(ctx, system.resolve_host(ctx, "uni"))
+                except kernel.EffectCollisionError as exc:
+                    self.fail(f"CE-CRD2: valid host with base + [storage].trim crashed build_host_fibers: {exc}")
+                self.assertIn("provider:realm", f_trim.active_fibers())
+                self.assertIn("mixin:base", f_trim.active_fibers())
+
+    def test_inv_crd3_spatial_confluence_and_owner_collision_freedom(self) -> None:
+        # 1. Distinct fibers emitting the same Effect.key ALWAYS raise EffectCollisionError across all 5 Effect types
+        sample_effects = (
+            lambda fid: kernel.FileEffect(Path("/etc/clash.conf"), Path("/etc"), "clash.conf", b"same\n", 0o644, fid),
+            lambda fid: kernel.BlockEffect(Path("/home/a/.ssh/authorized_keys"), "# MARK", ("k1",), fid),
+            lambda fid: kernel.UnitEffect("sshd.service", "system", "enable", fid),
+            lambda fid: kernel.SecretEffect(Path("/run/secrets/tok"), None, fid),
+            lambda fid: kernel.TreeSyncEffect("repo", Path("/var/db/repos/x"), (), fid),
+        )
+        for mk in sample_effects:
+            fc = kernel.FiberContext()
+            # Even with identical payloads and identical fiber_id, distinct fibers MUST collide
+            fc.register(kernel.FiberSpec("f1", setup=lambda sc, _mk=mk: sc.emit(_mk("shared"))))
+            fc.register(kernel.FiberSpec("f2", setup=lambda sc, _mk=mk: sc.emit(_mk("shared"))))
+            with self.assertRaises(kernel.EffectCollisionError):
+                fc.resolve()
+
+        # Same fiber emitting identical effect twice is idempotent; differing payload on same key collides
+        fc_idem = kernel.FiberContext()
+        e_a = kernel.FileEffect(Path("/etc/x"), Path("/etc"), "x", b"A\n", 0o644, "f1")
+        e_b = kernel.FileEffect(Path("/etc/x"), Path("/etc"), "x", b"B\n", 0o644, "f1")
+        fc_idem.register(kernel.FiberSpec("f1", setup=lambda sc: (sc.emit(e_a), sc.emit(e_a))))
+        fc_idem.resolve()
+        fc_diff = kernel.FiberContext()
+        fc_diff.register(kernel.FiberSpec("f1", setup=lambda sc: (sc.emit(e_a), sc.emit(e_b))))
+        with self.assertRaises(kernel.EffectCollisionError):
+            fc_diff.resolve()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sb = _make_convergence_sandbox(base, "uni")
+            ctx, hdir = sb["ctx"], sb["hdir"]
+
+            # 2. Two independent mixins declaring the same /etc file raise EffectCollisionError in build_host_fibers
+            for mname in ("mix_x", "mix_y"):
+                md = ctx.garden_root / "profiles/mixins" / mname / "etc"
+                md.mkdir(parents=True)
+                (md / "clash.conf").write_text(f"{mname}\n", encoding="utf-8")
+            (hdir / "host.toml").write_text(
+                grimoire.dump_host_toml({"host": {"arch": "amd64", "mixins": ["mix_x", "mix_y"]}}), encoding="utf-8"
+            )
+            with self.assertRaises(kernel.EffectCollisionError):
+                layers.build_host_fibers(ctx, system.resolve_host(ctx, "uni"))
+
+            # 3. Manifest owner collisions (incl. .tmpl variants) ALWAYS fail lint_unified_manifest & compile_host_manifest
+            collision_manifests = (
+                {"host": {"arch": "amd64"}, "etc": {"portage/make.conf": {"content": "X\n"}}},
+                {"host": {"arch": "amd64"}, "etc": {"portage/make.conf.tmpl": {"content": "X\n"}}},
+                {"host": {"arch": "amd64"}, "files": {"/etc/portage/make.conf": {"content": "X\n"}}},
+                {"host": {"arch": "amd64"}, "files": {"/etc/portage/make.conf.tmpl": {"content": "X\n"}}},
+                {
+                    "host": {"arch": "amd64"},
+                    "portage": {"overlays": {"guru": "https://example.invalid/guru.git"}},
+                    "files": {"/etc/portage/repos.conf/guru.conf.tmpl": {"content": "X\n"}},
+                },
+                {
+                    "host": {"arch": "amd64"},
+                    "portage": {"overlays": {"crossdev": "local"}},
+                    "etc": {"portage/repos.conf/crossdev.conf": {"content": "X\n"}},
+                },
+                {
+                    "host": {"arch": "amd64"},
+                    "hardware": {"gentoo_mirror": "ustc"},
+                    "files": {"/etc/portage/repos.conf/gentoo.conf": {"content": "X\n"}},
+                },
+                {
+                    "host": {"arch": "amd64", "mixins": ["binpkg"]},
+                    "files": {"/etc/portage/binrepos.conf/gentoo.conf": {"content": "X\n"}},
+                },
+                {
+                    "host": {"arch": "amd64"},
+                    "portage": {"packages": ["app-misc/foo::guru"]},
+                    "etc": {"portage/package.accept_keywords/00-overlays": {"content": "X\n"}},
+                },
+                {"host": {"arch": "amd64"}, "etc": {"x.conf": {"content": "A\n"}}, "files": {"/etc/x.conf": {"content": "B\n"}}},
+                {"host": {"arch": "amd64"}, "etc": {"x.conf.tmpl": {"content": "A\n"}}, "files": {"/etc/x.conf": {"content": "B\n"}}},
+                {"host": {"arch": "amd64"}, "etc": {"x.conf": {"content": "A\n"}}, "files": {"/etc/x.conf.tmpl": {"content": "B\n"}}},
+            )
+            for bm in collision_manifests:
+                issues = grimoire.lint_unified_manifest(bm)
+                self.assertTrue(any(s == "ERROR" for s, _ in issues), f"Expected collision ERROR for {bm!r}")
+                with self.assertRaises(ValueError, msg=f"compile_host_manifest must reject collision {bm!r}"):
+                    grimoire.compile_host_manifest(ctx, "uni", bm)
+
+            # 4. CE-CRD3a: reserved Portage-owned paths (make.profile, gnupg/*, zz-autounmask/*) MUST fail lint & compile
+            reserved_portage = (
+                {"host": {"arch": "amd64"}, "etc": {"portage/make.profile": {"content": "OOPS\n"}}},
+                {"host": {"arch": "amd64"}, "files": {"/etc/portage/make.profile": {"content": "OOPS\n"}}},
+                {"host": {"arch": "amd64"}, "etc": {"portage/gnupg/pubring.kbx": {"content": "OOPS\n"}}},
+                {"host": {"arch": "amd64"}, "files": {"/etc/portage/package.use/zz-autounmask/sub": {"content": "OOPS\n"}}},
+            )
+            for bm in reserved_portage:
+                with self.subTest("CE-CRD3a-reserved-portage-collision", manifest=bm):
+                    issues = grimoire.lint_unified_manifest(bm)
+                    self.assertTrue(
+                        any(s == "ERROR" for s, _ in issues),
+                        f"CE-CRD3a: lint_unified_manifest allowed reserved Portage path collision: {bm!r}",
+                    )
+                    with self.assertRaises(ValueError, msg=f"CE-CRD3a: compile_host_manifest allowed {bm!r}"):
+                        grimoire.compile_host_manifest(ctx, "uni", bm)
+
+            # 5. CE-CRD3b: [files."/etc/hostname"] must have identical precedence to [etc."hostname"] over [system].hostname
+            with self.subTest("CE-CRD3b-files-etc-realm-precedence"):
+                m_f = {
+                    "host": {"arch": "amd64", "mixins": ["base"]},
+                    "system": {"hostname": "from-system"},
+                    "files": {"/etc/hostname": {"content": "from-files\n"}},
+                }
+                (hdir / "host.toml").write_text(grimoire.dump_host_toml(m_f), encoding="utf-8")
+                spec_f = system.resolve_host(ctx, "uni")
+                emap, _ = layers._collect_managed_etc(ctx, spec_f)
+                self.assertEqual(
+                    emap[Path("hostname")].read_bytes(),
+                    b"from-files\n",
+                    "CE-CRD3b: _collect_managed_etc silently overwrote [files.'/etc/hostname'] with [system].hostname",
+                )
+
+    def test_inv_crd4_safe_fhs_allowlist_containment_and_no_symlink_guards(self) -> None:
+        self.assertEqual(config.ALLOWED_FHS_ROOTS, ("/etc", "/boot/loader", "/usr/local"))
+        # Allowed canonical paths
+        for raw, exp in (
+            ("/etc/motd", ("/etc", "motd")),
+            ("/etc/portage/env/no-lto.conf", ("/etc", "portage/env/no-lto.conf")),
+            ("/boot/loader/loader.conf", ("/boot/loader", "loader.conf")),
+            ("/boot/loader/entries/gentoo.conf", ("/boot/loader", "entries/gentoo.conf")),
+            ("/usr/local/bin/tool", ("/usr/local", "bin/tool")),
+        ):
+            self.assertEqual(grimoire.is_allowed_fhs_path(raw), exp)
+
+        # Disallowed roots, bare roots, prefix traps, non-canonical paths, zz-autounmask
+        bad_fhs_paths = (
+            "/proc/sys/kernel/hostname",
+            "/sys/class/leds/x",
+            "/dev/null",
+            "/tmp/x",
+            "/root/.bashrc",
+            "/home/alice/.bashrc",
+            "/var/lib/foo",
+            "/usr/bin/foo",
+            "/boot/vmlinuz",
+            "/etc2/foo",
+            "/boot/loader2/x",
+            "/usr/local2/x",
+            "/",
+            "/etc",
+            "/boot/loader",
+            "/usr/local",
+            "/etc/",
+            "/etc/foo/",
+            "/boot/loader/entries/",
+            "//etc/foo",
+            "/etc//foo",
+            "/usr/local//bin/a",
+            "/etc/./foo",
+            "/etc/../etc/foo",
+            "/boot/loader/../vmlinuz",
+            "/usr/local/bin/../lib/x",
+            "etc/foo",
+            "",
+            "/etc/foo\x00bar",
+            "/etc/foo\nbar",
+            "/etc/a\\b",
+            "/etc/.tmpl",
+            "/etc/portage",
+            "/etc/portage/zz-autounmask",
+            "/etc/portage/package.use/zz-autounmask",
+            "/etc/portage/package.accept_keywords/zz-autounmask",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sb = _make_convergence_sandbox(base, "uni")
+            ctx, hdir = sb["ctx"], sb["hdir"]
+            for bad in bad_fhs_paths:
+                bm = {"host": {"arch": "amd64"}, "files": {bad: {"content": "x\n"}}}
+                issues = grimoire.lint_unified_manifest(bm)
+                self.assertTrue(any(s == "ERROR" for s, _ in issues), f"Expected ERROR for disallowed [files] path {bad!r}")
+                with self.assertRaises(ValueError, msg=f"compile_host_manifest must reject [files] path {bad!r}"):
+                    grimoire.compile_host_manifest(ctx, "uni", bm)
+
+            # Containment & no-symlink guards in amber.export_bouquet & mixins._privacy_files on [files] source
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "out.conf").write_text("OUT\n", encoding="utf-8")
+            (hdir / "assets").mkdir()
+            (hdir / "assets/ext_link").symlink_to(outside / "out.conf")
+            (hdir / "assets/clean.conf").write_text("timeout 3\n", encoding="utf-8")
+            (hdir / "assets/leak.conf").write_text("token = ghp_1234567890abcdefghij1234567890\n", encoding="utf-8")
+            (hdir / "secrets").mkdir()
+            (hdir / "secrets/plain.txt").write_text("TOP_SECRET\n", encoding="utf-8")
+            (hdir / "sym_sec").symlink_to(hdir / "secrets")
+
+            for bad_src in ("../outside/out.conf", "/etc/passwd", "assets/ext_link", "assets/missing"):
+                bm = {"host": {"arch": "amd64", "mixins": ["base"]}, "files": {"/usr/local/etc/a.conf": {"source": bad_src}}}
+                self.assertTrue(any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest(bm, host_dir=hdir)))
+                with self.assertRaises(ValueError):
+                    grimoire.compile_host_manifest(ctx, "uni", bm)
+
+            # Privacy leak in [files] inline content & regular [files] source caught by lint_repo & export_bouquet
+            for f_ent, exp_loc in (
+                ({"content": "ip = 192.168.10.20\n"}, "hosts/uni/host.toml"),
+                ({"source": "assets/leak.conf"}, "assets/leak.conf"),
+            ):
+                m_lk = {"host": {"arch": "amd64", "mixins": ["base"]}, "files": {"/usr/local/etc/app.conf": f_ent}}
+                (hdir / "host.toml").write_text(grimoire.dump_host_toml(m_lk), encoding="utf-8")
+                self.assertTrue(
+                    any(s == "WARN" and exp_loc in loc for s, loc, _ in mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)),
+                    f"lint_repo missed [files] privacy leak ({exp_loc})",
+                )
+                dest = base / f"bq_{exp_loc.replace('/', '_')}"
+                with self.assertRaises(ValueError):
+                    amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), dest)
+                self.assertFalse(dest.exists())
+
+            # Symlinked dir to secrets/ & sensitive key path in [files] stripped by amber.export_bouquet
+            m_sym = {
+                "host": {"arch": "amd64", "mixins": ["base"]},
+                "files": {
+                    "/boot/loader/loader.conf": {"source": "assets/clean.conf"},
+                    "/usr/local/etc/leak.conf": {"source": "sym_sec/plain.txt"},
+                    "/usr/local/etc/api.key": {"content": "SECRET_KEY\n"},
+                },
+            }
+            (hdir / "host.toml").write_text(grimoire.dump_host_toml(m_sym), encoding="utf-8")
+            bq_ok = base / "bq_sanitized"
+            res = amber.export_bouquet(ctx, system.resolve_host(ctx, "uni"), bq_ok)
+            self.assertIn("hosts/uni/assets/clean.conf", res["files"])
+            self.assertFalse(any("secrets/" in f or "plain.txt" in f or "api.key" in f for f in res["files"]))
+
+            # CE-CRD4: in-host-dir symlink in [files].source MUST NOT bypass mixins.lint_repo privacy guard
+            with self.subTest("CE-CRD4-in-host-symlink-source-privacy-bypass"):
+                (hdir / "secrets").rmdir() if not any((hdir / "secrets").iterdir()) else shutil.rmtree(hdir / "secrets")
+                (hdir / "sym_sec").unlink()
+                (hdir / "assets/in_host_link.conf").symlink_to(hdir / "assets/leak.conf")
+                m_in = {
+                    "host": {"arch": "amd64", "mixins": ["base"]},
+                    "files": {"/usr/local/etc/app.conf": {"source": "assets/in_host_link.conf"}},
+                }
+                (hdir / "host.toml").write_text(grimoire.dump_host_toml(m_in), encoding="utf-8")
+                issues_in = mixins.lint_repo(ctx, ctx.garden_root, is_upstream=False)
+                self.assertTrue(
+                    bool(issues_in),
+                    "CE-CRD4: in-host-dir symlink in [files].source bypassed BOTH grimoire._resolve_source AND mixins._privacy_files!",
+                )
+
+    def test_inv_crd5_three_role_seam_conformance_and_universal_portage_fhs_path_independence(self) -> None:
+        if not shutil.which("rsync"):
+            self.skipTest("rsync unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Three-role seam protocol conformance + PortageProvider works on BOTH classic & unified hosts
+            self.assertIsInstance(portage.PortageProvider(), kernel.PackageSeam)
+            self.assertEqual(portage.PortageProvider().name, "portage")
+            self.assertIsInstance(layers._FhsProvider(base / "etc", {}), kernel.FhsSeam)
+            self.assertIsInstance(layers._SystemdProvider(), kernel.InitSeam)
+            self.assertIsInstance(layers._NftablesProvider(), kernel.FirewallSeam)
+
+            sb_cls = _make_convergence_sandbox(base / "classic_check", "seed")
+            (sb_cls["ctx"].garden_root / "hosts/seed/make.conf").write_text('CFLAGS="-O2 -pipe"\n', encoding="utf-8")
+            spec_cls = system.resolve_host(sb_cls["ctx"], "seed")
+            prov = portage.PortageProvider()
+            cls_effs = prov.compile_effects(sb_cls["ctx"], spec_cls)
+            self.assertTrue(any(isinstance(e, kernel.TreeSyncEffect) for e in cls_effs))
+            self.assertTrue(any(isinstance(e, kernel.FileEffect) and e.rel == "make.conf" for e in cls_effs))
+            self.assertIsInstance(prov.plan(sb_cls["ctx"], spec_cls), list)
+
+            # 2. Full path-independence bloom(bloom(S, C1), C2) == bloom(S, C2) for arbitrary /etc/portage/* & extra FHS roots
+            c1 = {
+                "host": {"arch": "amd64", "mixins": ["base"]},
+                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "none"},
+                "etc": {
+                    "portage/env/no-lto.conf": {"content": 'CFLAGS="-O2"\n'},
+                    "portage/env/host.conf.tmpl": {"content": "# host=$host\n"},
+                    "portage/package.env/heavy.conf": {"content": "app-misc/jq no-lto.conf\n"},
+                    "portage/sets.conf": {"content": "[custom]\nclass = portage.sets.files.StaticFileSet\n"},
+                    "portage/patches/app-misc/foo/01-fix.patch": {"content": "--- a\n+++ b\n"},
+                    "portage/postsync.d/99-notify": {"content": "#!/bin/sh\necho ok\n", "mode": "0755"},
+                },
+                "files": {
+                    "/boot/loader/loader.conf": {"content": "timeout 3\n", "mode": "0644"},
+                    "/boot/loader/entries/gentoo.conf.tmpl": {"content": "title $host\n", "mode": "0644"},
+                    "/usr/local/bin/helper": {"content": "#!/bin/sh\necho helper\n", "mode": "0755"},
+                    "/usr/local/etc/secret.conf": {"content": "mode=strict\n", "mode": "0600"},
+                },
+            }
+            c2 = {
+                "host": {"arch": "amd64", "mixins": ["base"]},
+                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "none"},
+                "etc": {"portage/env/no-lto.conf": {"content": 'CFLAGS="-O2 -pipe"\n'}},
+                "files": {"/boot/loader/loader.conf": {"content": "timeout 5\n", "mode": "0644"}},
+            }
+
+            def _init_s(sub: str):
+                sb = _make_convergence_sandbox(base / sub, "uni")
+                pdst, bl, ul = sb["portage_dst"], base / sub / "boot_loader", base / sub / "usr_local"
+                (pdst / "gnupg").mkdir()
+                (pdst / "package.use").mkdir()
+                (pdst / "package.use/zz-autounmask").write_text("app-misc/auto bar\n", encoding="utf-8")
+                (pdst / "env").mkdir()
+                (pdst / "env/99-manual.conf").write_text("# unmanaged\n", encoding="utf-8")
+                bl.mkdir(parents=True)
+                (bl / "unmanaged.conf").write_text("KEEP_BL\n", encoding="utf-8")
+                ul.mkdir(parents=True)
+                (ul / "unmanaged.txt").write_text("KEEP_UL\n", encoding="utf-8")
+                return sb, {"/boot/loader": bl, "/usr/local": ul}
+
+            def _bloom_pf(sb, fhs_map, cfg: dict) -> None:
+                ctx, hdir, etc_root, gdst, mp = sb["ctx"], sb["hdir"], sb["etc_root"], sb["garden_dst"], sb["portage_manifest"]
+                (hdir / "host.toml").write_text(grimoire.dump_host_toml(cfg), encoding="utf-8")
+                spec = system.resolve_host(ctx, "uni")
+                _apply_portage_local(ctx, spec, gdst, mp, dry_run=False)
+                _quiet(layers._reconcile_etc, ctx, spec, dry_run=False, etc_root=etc_root, run_hooks=False, fhs_roots=fhs_map)
+
+            for um in (0o022, 0o000):
+                old_um = os.umask(um)
+                try:
+                    sb_a, fhs_a = _init_s(f"um{um:o}_a")
+                    _bloom_pf(sb_a, fhs_a, c1)
+                    # Verify C1 modes & template rendering under current umask
+                    self.assertEqual(stat.S_IMODE((sb_a["portage_dst"] / "postsync.d/99-notify").stat().st_mode), 0o755)
+                    self.assertEqual((sb_a["portage_dst"] / "env/host.conf").read_text(encoding="utf-8"), "# host=uni\n")
+                    self.assertEqual((fhs_a["/boot/loader"] / "entries/gentoo.conf").read_text(encoding="utf-8"), "title uni\n")
+                    self.assertEqual(stat.S_IMODE((fhs_a["/usr/local"] / "bin/helper").stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE((fhs_a["/usr/local"] / "etc/secret.conf").stat().st_mode), 0o600)
+                    # Now transition to C2
+                    _bloom_pf(sb_a, fhs_a, c2)
+
+                    sb_b, fhs_b = _init_s(f"um{um:o}_b")
+                    _bloom_pf(sb_b, fhs_b, c2)
+
+                    self.assertEqual(_snapshot_tree(sb_a["portage_dst"]), _snapshot_tree(sb_b["portage_dst"]))
+                    self.assertEqual(_snapshot_tree(sb_a["etc_root"]), _snapshot_tree(sb_b["etc_root"]))
+                    self.assertEqual(_snapshot_tree(fhs_a["/boot/loader"]), _snapshot_tree(fhs_b["/boot/loader"]))
+                    self.assertEqual(_snapshot_tree(fhs_a["/usr/local"]), _snapshot_tree(fhs_b["/usr/local"]))
+                    self.assertEqual(
+                        kernel.load_ledger(kernel.resolve_ledger_path(sb_a["ctx"])),
+                        kernel.load_ledger(kernel.resolve_ledger_path(sb_b["ctx"])),
+                    )
+                    # Empty subdirs pruned & unmanaged files preserved
+                    self.assertFalse((sb_a["portage_dst"] / "postsync.d").exists())
+                    self.assertFalse((sb_a["portage_dst"] / "patches").exists())
+                    self.assertFalse((fhs_a["/boot/loader"] / "entries").exists())
+                    self.assertFalse((fhs_a["/usr/local"] / "bin").exists())
+                    self.assertEqual((sb_a["portage_dst"] / "env/99-manual.conf").read_text(encoding="utf-8"), "# unmanaged\n")
+                    self.assertEqual((sb_a["portage_dst"] / "package.use/zz-autounmask").read_text(encoding="utf-8"), "app-misc/auto bar\n")
+                    self.assertEqual((fhs_a["/boot/loader"] / "unmanaged.conf").read_text(encoding="utf-8"), "KEEP_BL\n")
+                    self.assertEqual((fhs_a["/usr/local"] / "unmanaged.txt").read_text(encoding="utf-8"), "KEEP_UL\n")
+                finally:
+                    os.umask(old_um)
+
+            # 3. CE-CRD5a: declared [etc."portage/env/clang.conf"] & [etc."portage/package.use/cross-aarch64"] MUST prune on removal
+            with self.subTest("CE-CRD5a-portage-excludes-orphan-leak"):
+                sb_ex, fhs_ex = _init_s("ce_crd5a")
+                c_ex1 = {
+                    "host": {"arch": "amd64", "mixins": ["base"]},
+                    "etc": {
+                        "portage/env/clang.conf": {"content": 'CC="clang"\n'},
+                        "portage/package.use/cross-aarch64": {"content": "cross-aarch64-unknown-linux-gnu/gcc cxx\n"},
+                    },
+                }
+                c_ex2 = {"host": {"arch": "amd64", "mixins": ["base"]}}
+                _bloom_pf(sb_ex, fhs_ex, c_ex1)
+                self.assertTrue((sb_ex["portage_dst"] / "env/clang.conf").is_file())
+                self.assertTrue((sb_ex["portage_dst"] / "package.use/cross-aarch64").is_file())
+                _bloom_pf(sb_ex, fhs_ex, c_ex2)
+                self.assertFalse(
+                    (sb_ex["portage_dst"] / "env/clang.conf").exists(),
+                    "CE-CRD5a: removed [etc.'portage/env/clang.conf'] leaked on disk due to PORTAGE_EXCLUDES",
+                )
+                self.assertFalse(
+                    (sb_ex["portage_dst"] / "package.use/cross-aarch64").exists(),
+                    "CE-CRD5a: removed [etc.'portage/package.use/cross-aarch64'] leaked on disk due to PORTAGE_EXCLUDES",
+                )
+
+    def test_inv_crd6_hardware_ssot_incremental_profile_crossdev_and_local_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ctx, _ = _make_modern_ctx(base, host="legacy")
+            hdir, pdir = ctx.garden_root / "hosts/legacy", ctx.garden_root / "profiles/hosts/legacy"
+
+            # 1. [hardware].cpu_flags ALWAYS compiles with "-* " prefix on amd64 & arm64
+            c_x86 = grimoire.compile_host_manifest(ctx, "uni", {"host": {"arch": "amd64"}, "hardware": {"cpu_flags": ["aes", "avx2"]}})
+            self.assertIn('CPU_FLAGS_X86="-* aes avx2"', c_x86.profile_files["make.defaults"].decode("utf-8"))
+            c_arm = grimoire.compile_host_manifest(ctx, "uni", {"host": {"arch": "arm64"}, "hardware": {"cpu_flags": ["neon", "sha2"]}})
+            self.assertIn('CPU_FLAGS_ARM="-* neon sha2"', c_arm.profile_files["make.defaults"].decode("utf-8"))
+
+            # 2. Incremental INPUT_DEVICES="wacom" (no -*) preserved in make_defaults on distill; VIDEO_CARDS="-* ..." & CPU_FLAGS_* promoted
+            (pdir / "make.defaults").write_text(
+                'CPU_FLAGS_X86="aes avx2"\nVIDEO_CARDS="-* amdgpu"\nINPUT_DEVICES="wacom"\n', encoding="utf-8"
+            )
+            (hdir / "repos.conf").mkdir()
+            (hdir / "repos.conf/crossdev.conf").write_text("[crossdev]\nlocation = /var/db/repos/crossdev\n", encoding="utf-8")
+            (hdir / "crossdev.targets").write_text("-t aarch64-unknown-linux-gnu --ov-output /var/db/repos/crossdev\n", encoding="utf-8")
+            distilled = grimoire.distill_legacy_host(ctx, "legacy")
+            self.assertEqual(distilled["hardware"]["cpu_flags"], ["aes", "avx2"])
+            self.assertEqual(distilled["hardware"]["video_cards"], ["amdgpu"])
+            self.assertNotIn("input_devices", distilled["hardware"])
+            self.assertEqual(distilled["portage"]["make_defaults"]["INPUT_DEVICES"], "wacom")
+            self.assertEqual(distilled["portage"]["overlays"]["crossdev"], "local")
+            self.assertEqual(distilled["portage"]["crossdev"], ["-t aarch64-unknown-linux-gnu --ov-output /var/db/repos/crossdev"])
+            recompiled = grimoire.compile_host_manifest(ctx, "legacy", distilled)
+            md_txt = recompiled.profile_files["make.defaults"].decode("utf-8")
+            self.assertIn('CPU_FLAGS_X86="-* aes avx2"', md_txt)
+            self.assertIn('VIDEO_CARDS="-* amdgpu"', md_txt)
+            self.assertIn('INPUT_DEVICES="wacom"', md_txt)
+            self.assertNotIn('INPUT_DEVICES="-*', md_txt)
+            self.assertEqual(
+                recompiled.portage_files["repos.conf/crossdev.conf"].decode("utf-8"),
+                "# Generated by LocezOS from hosts/legacy/host.toml\n[crossdev]\nlocation = /var/db/repos/crossdev\n",
+            )
+
+            # 3. Duplicating [hardware] vars in [portage.make_defaults] triggers WARN; non-duplicating incremental override has 0 warnings
+            for hk, hval, mkey in (
+                ("cpu_flags", ["aes"], "CPU_FLAGS_X86"),
+                ("cpu_flags", ["neon"], "CPU_FLAGS_ARM"),
+                ("video_cards", ["amdgpu"], "VIDEO_CARDS"),
+                ("input_devices", ["libinput"], "INPUT_DEVICES"),
+                ("l10n", ["en"], "L10N"),
+            ):
+                dup_m = {
+                    "host": {"arch": "amd64"},
+                    "hardware": {hk: hval},
+                    "portage": {"make_defaults": {mkey: " ".join(hval)}},
+                }
+                self.assertTrue(
+                    any(s == "WARN" and mkey in msg for s, msg in grimoire.lint_unified_manifest(dup_m)),
+                    f"Expected WARN for duplicating [hardware].{hk} in [portage.make_defaults.{mkey}]",
+                )
+            inc_ok = {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"INPUT_DEVICES": "wacom"}}}
+            self.assertEqual(grimoire.lint_unified_manifest(inc_ok), [])
+
+            # 4. [portage.overlays] "local" rejects reserved repos (gentoo, DEFAULT, locezos, and split garden repo name)
+            for res_repo in ("gentoo", "DEFAULT", "locezos"):
+                bm = {"host": {"arch": "amd64"}, "portage": {"overlays": {res_repo: "local"}}}
+                self.assertTrue(any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest(bm)))
+                with self.assertRaises(ValueError):
+                    grimoire.compile_host_manifest(ctx, "uni", bm)
+
+            # 5. [portage].crossdev rejects shell-injection tokens
+            for bad_cd in (
+                "-t aarch64; id",
+                "-t aarch64 | cat",
+                "-t aarch64 && id",
+                "-t aarch64 > /tmp/pwn",
+                "-t aarch64 < /etc/passwd",
+                "-t `id`",
+                "-t $(id)",
+                "-t aarch64\nid",
+                "-t aarch64\x00id",
+                "",
+                "   ",
+            ):
+                bm = {"host": {"arch": "amd64"}, "portage": {"crossdev": [bad_cd]}}
+                self.assertTrue(any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest(bm)), f"Expected ERROR for {bad_cd!r}")
+                with self.assertRaises(ValueError):
+                    grimoire.compile_host_manifest(ctx, "uni", bm)
+
+            # 6. CE-CRD6a: packages.cmd_crossdev MUST NOT split quoted crossdev arguments unsafely via line.split()
+            with self.subTest("CE-CRD6a-crossdev-quote-splitting"):
+                quoted_cd = "-t aarch64-unknown-linux-gnu --env 'USE=foo bar'"
+                bm_q = {"host": {"arch": "amd64", "mixins": ["base"]}, "portage": {"crossdev": [quoted_cd]}}
+                if not any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest(bm_q)):
+                    uh = ctx.garden_root / "hosts/uni_cd"
+                    uh.mkdir(parents=True)
+                    (uh / "host.toml").write_text(grimoire.dump_host_toml(bm_q), encoding="utf-8")
+                    ran: list[list[str]] = []
+                    with mock.patch.object(system, "run", side_effect=lambda cmd, **kw: ran.append(list(cmd))):
+                        _quiet(packages.cmd_crossdev, ctx, type("A", (), {"host": "uni_cd", "dry_run": True})())
+                    self.assertEqual(
+                        ran,
+                        [["crossdev", "--show-target-cfg", "-t", "aarch64-unknown-linux-gnu", "--env", "USE=foo bar"]],
+                        f"CE-CRD6a: packages.cmd_crossdev corrupted quoted crossdev args with line.split(): {ran}",
+                    )
+
+            # 7. CE-CRD6b: [portage].crossdev MUST reject shell expansions ($VAR / ${...}), unbalanced quotes & backslashes
+            for bad_meta in ("-t ${TARGET}", "-t $HOME", "-t 'unterminated", "-t aarch64\\n"):
+                with self.subTest("CE-CRD6b-crossdev-metachars", entry=bad_meta):
+                    bm = {"host": {"arch": "amd64"}, "portage": {"crossdev": [bad_meta]}}
+                    self.assertTrue(
+                        any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest(bm)),
+                        f"CE-CRD6b: lint_unified_manifest accepted unsafe crossdev entry {bad_meta!r}",
+                    )
+
+            # 8. CE-CRD6c: packages.cmd_crossdev on classic hosts MUST reject shell-injection tokens in crossdev.targets
+            with self.subTest("CE-CRD6c-classic-crossdev-targets-injection"):
+                (hdir / "crossdev.targets").write_text("-t aarch64-unknown-linux-gnu; id\n", encoding="utf-8")
+                ran_cls: list[list[str]] = []
+                with mock.patch.object(system, "run", side_effect=lambda cmd, **kw: ran_cls.append(list(cmd))):
+                    try:
+                        _quiet(packages.cmd_crossdev, ctx, type("A", (), {"host": "legacy", "dry_run": True})())
+                    except (SystemExit, ValueError):
+                        pass
+                self.assertEqual(
+                    ran_cls,
+                    [],
+                    f"CE-CRD6c: packages.cmd_crossdev executed unvalidated classic crossdev.targets injection: {ran_cls}",
+                )
 
 
 if __name__ == "__main__":

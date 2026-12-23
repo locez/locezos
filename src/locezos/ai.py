@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shutil
 
-from . import config, doctor, grimoire, hardware, layers, mix_ops, mixins as mixin_lib, portage, system, ui
+from . import config, doctor, grimoire, hardware, kernel, layers, mix_ops, mixins as mixin_lib, portage, system, ui
 from .context import Context, HostSpec
 
 PLACEMENT_CONSTRAINTS: dict[str, str] = {
@@ -17,10 +17,11 @@ PLACEMENT_CONSTRAINTS: dict[str, str] = {
     "garden_mixin_override": "<garden>/profiles/mixins/<name>/ (parent 'locezos:mixins/<name>'): personal override across your fleet.",
     "garden_custom_mixin": "<garden>/profiles/mixins/<custom>/: personal stack shared by 2+ hosts in your garden.",
     "host_profile": "<garden>/profiles/hosts/<host>/{parent,make.defaults,packages,package.use,package.mask}: single-host overrides (no '*/*' or 'USE_EXPAND:').",
-    "host_portage": "<garden>/hosts/<host>/{make.conf,repos.conf/,binrepos.conf/,package.accept_keywords/00-overlays}: host Portage config & overlay keywords.",
-    "host_toml": "<garden>/hosts/<host>/host.toml: single-file unified host manifest ([host], [hardware], [portage], [services], [system], [users.<name>], [network], [storage], and [etc.\"<rel>\"] with inline content or host-relative source); hosts without [host] remain classic multi-file.",
+    "host_portage": "Semantic Portage intent (packages, exclude, overlays incl. 'local', use, keywords, mask, make_conf, make_defaults, crossdev) belongs in [portage]; raw non-colliding Portage files (env/, package.env/, sets.conf, bashrc, patches/, postsync.d/) belong in [etc.\"portage/...\"] or [files.\"/etc/portage/...\"] (classic hosts use hosts/<host>/).",
+    "host_toml": "<garden>/hosts/<host>/host.toml: single-file unified host manifest ([host], [hardware], [portage] semantic intent, [services], [system], [users.<name>], [network], [storage], [etc.\"<rel>\"] incl. [etc.\"portage/...\"], and [files.\"/<abs>\"] under /etc, /boot/loader, /usr/local with inline content or host-relative source); hosts without [host] remain classic multi-file.",
     "hardware_toml": "profiles/hardware.toml (upstream or garden override): declarative hardware init tuning rules.",
-    "managed_etc": "hosts/common/etc/ -> mixin/etc/ -> garden common/etc/ -> host/etc/: 4-layer merge tracked in managed-etc.json; never overwrite /etc/gitconfig.",
+    "managed_etc": "Unified FHS projection across /etc (4-layer common -> mixin -> garden common -> host + [etc]/[files]), /boot/loader, and /usr/local; tracked in managed-etc.json and unified reversible /var/lib/locezos/effects.json ledger (KEEP_MODIFIED safety, empty-dir pruning); never overwrite /etc/gitconfig or zz-autounmask.",
+    "cordis_3_rules": "Rule 1: declare semantic Portage intent in [portage]. Rule 2: project raw FHS files via [etc.\"...\"] (incl. [etc.\"portage/...\"]) or [files.\"/...\"] under /etc, /boot/loader, /usr/local tracked in effects.json. Rule 3: validate every edit via 'locezos doctor verify' before 'locezos bloom'.",
     "privacy_rule": "Public repos must NEVER contain secrets, private keys, tokens, LAN IPs, MAC addresses, or disk UUIDs.",
 }
 
@@ -59,13 +60,26 @@ def collect_context_snapshot(ctx: Context, spec: HostSpec, *, include_doctor: bo
         ht_src = ctx.rel_display(spec.host_dir / "host.toml")
         for n, uri in sorted(u_ovs.items()):
             if isinstance(n, str) and n not in ctx.reserved_repos and isinstance(uri, str):
-                overlays[n] = {"sync_type": "auto" if uri == "auto" else ("rsync" if uri.startswith("rsync://") else "git"), "sync_uri": uri, "source": ht_src}
+                st_type = uri if uri in ("auto", "local") else ("rsync" if uri.startswith("rsync://") else "git")
+                overlays[n] = {"sync_type": st_type, "sync_uri": uri, "source": ht_src}
+    crossdev = (grimoire.extract_crossdev_entries(hcfg) if is_uni else []) or system.read_entries(spec.host_dir / "crossdev.targets")
+    extra_files = sorted(k for k in hcfg["files"] if isinstance(k, str)) if (is_uni and isinstance(hcfg.get("files"), dict)) else []
+    active_fibers: list[str] = []
+    fiber_collision: str | None = None
+    try:
+        active_fibers = list(layers.build_host_fibers(ctx, spec).active_fibers())
+    except kernel.EffectCollisionError as exc:
+        fiber_collision = str(exc)
+    except ValueError:
+        pass
     return {
         "schema_version": 1, "locezos_version": config.locezos_version(ctx.framework_root), "host": spec.host, "arch": host_arch, "is_local_host": is_local, "is_split_garden": ctx.is_split_garden,
         "paths": {"framework_root": str(ctx.framework_root), "garden_root": str(ctx.garden_root), "host_dir": str(spec.host_dir), "profile_dir": str(spec.prof_dir), "host_toml": str(spec.host_dir / "host.toml"), "etc_manifest": str(ctx.etc_manifest_path)},
-        "hardware": hw_data, "active_mixins": system.active_mixin_names(spec),
+        "hardware": hw_data, "active_mixins": system.active_mixin_names(spec), "active_fibers": active_fibers,
+        **({"fiber_collision": fiber_collision} if fiber_collision is not None else {}),
         "available_mixins": {n: {"tier": i.tier, "source": i.source, "arches": list(i.arches), "overlays": list(i.overlays), "binpkg_friendly": i.binpkg_friendly, "overrides_upstream": i.overrides_upstream, "summary": i.summary} for n, i in sorted(mixin_lib.discover_mixins(ctx).items())},
         "packages": {"host_added": sorted(host_added), "host_excluded": sorted(host_excluded), "inherited_count": len(mix_ops.inherited_mixin_packages(spec)), "profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing": missing, "adhoc_world": portage.world_breakdown(prof, world)[2]},
+        "crossdev": crossdev, "extra_files": extra_files,
         "host_use_rules": use_rules,
         "services": {k: [{"unit": u, "disabled": d} for u, d in system.collect_service_entries(spec, fn)] for k, fn in (("system", "services"), ("user", "user-services"))},
         "network": {"host_toml": hcfg.get("network", {}), "effective_ssh_port": int(etc_vars["ssh_port"]), "effective_tcp_ports": [p.strip() for p in etc_vars["tcp_ports"].split(",") if p.strip()], "effective_forward_policy": etc_vars["fwd_policy"]},

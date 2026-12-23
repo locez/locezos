@@ -296,7 +296,7 @@ class TestCompilationAndSerialization(unittest.TestCase):
             self.assertIn("-net-misc/telnet-bsd", pkgs_txt)
 
             md_txt = c1.profile_files["make.defaults"].decode("utf-8")
-            self.assertIn('CPU_FLAGS_X86="aes avx2"', md_txt)
+            self.assertIn('CPU_FLAGS_X86="-* aes avx2"', md_txt)
             self.assertIn('VIDEO_CARDS="-* amdgpu radeonsi"', md_txt)
             self.assertIn('GRUB_PLATFORMS="efi-64"', md_txt)
             self.assertIn("media-video/mpv -dvd vaapi", c1.profile_files["package.use"].decode("utf-8"))
@@ -332,7 +332,7 @@ class TestCompilationAndSerialization(unittest.TestCase):
             sr_ctx, _ = _make_pure_unified_ctx(base / "sr", host="pi", split=False, toml_text='[host]\narch = "arm64"\nmixins = ["base"]\n[hardware]\ncpu_flags = ["neon", "sha2"]\n')
             c_arm = grimoire.compile_host_manifest(sr_ctx, "pi", grimoire.load_host_toml(sr_ctx.garden_root / "hosts" / "pi"))
             self.assertIn("../../mixins/base", c_arm.profile_files["parent"].decode("utf-8"))
-            self.assertIn('CPU_FLAGS_ARM="neon sha2"', c_arm.profile_files["make.defaults"].decode("utf-8"))
+            self.assertIn('CPU_FLAGS_ARM="-* neon sha2"', c_arm.profile_files["make.defaults"].decode("utf-8"))
             self.assertIn('COMMON_FLAGS="-mcpu=native -O2 -pipe"', c_arm.portage_files["make.conf"].decode("utf-8"))
             self.assertNotIn("binrepos.conf/gentoo.conf", c_arm.portage_files)
 
@@ -577,7 +577,7 @@ class TestDistillLegacyHostAndPrune(unittest.TestCase):
                 encoding="utf-8",
             )
             (pdir / "make.defaults").write_text(
-                'CPU_FLAGS_X86="aes avx2"\nVIDEO_CARDS="-* amdgpu"\nGRUB_PLATFORMS="efi-64"\n',
+                'CPU_FLAGS_X86="-* aes avx2"\nVIDEO_CARDS="-* amdgpu"\nGRUB_PLATFORMS="efi-64"\n',
                 encoding="utf-8",
             )
             (pdir / "packages").write_text("# Host pkgs\napp-editors/neovim\n-net-misc/telnet-bsd\n", encoding="utf-8")
@@ -712,6 +712,15 @@ class TestDistillLegacyHostAndPrune(unittest.TestCase):
 
             # Distilling an already-unified pure host is idempotent!
             self.assertEqual(grimoire.distill_legacy_host(ctx, "legacybox"), distilled)
+
+            # Distilling arm64 CPU_FLAGS_ARM="-* neon sha2" also lifts into [hardware].cpu_flags cleanly
+            arm_ctx = make_host_ctx(base / "arm", "pibox", arch="arm64", split=True)
+            arm_pdir = arm_ctx.garden_root / "profiles" / "hosts" / "pibox"
+            (arm_pdir / "make.defaults").write_text('CPU_FLAGS_ARM="-* neon sha2"\n', encoding="utf-8")
+            arm_distilled = grimoire.distill_legacy_host(arm_ctx, "pibox")
+            self.assertEqual(arm_distilled["hardware"]["cpu_flags"], ["neon", "sha2"])
+            arm_compiled = grimoire.compile_host_manifest(arm_ctx, "pibox", arm_distilled)
+            self.assertIn('CPU_FLAGS_ARM="-* neon sha2"', arm_compiled.profile_files["make.defaults"].decode("utf-8"))
 
 
 if __name__ == "__main__":
