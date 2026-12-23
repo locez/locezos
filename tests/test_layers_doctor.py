@@ -544,12 +544,12 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             script.chmod(0o755)
             (hdir / "host.toml").write_text(
                 '[host]\narch = "arm64"\nmixins = ["binpkg", "base", "tools", "hardening"]\n\n'
-                '[hardware]\nmake_jobs = 4\nemerge_jobs = 2\nbinhost = "ustc"\n\n'
-                '[portage]\npackages = ["app-editors/neovim"]\nexclude = ["net-misc/telnet-bsd"]\n'
+                '[hardware]\nmake_jobs = 4\n\n'
+                '[portage]\nemerge_jobs = 2\nbinhost = "ustc"\npackages = ["app-editors/neovim"]\nexclude = ["net-misc/telnet-bsd"]\n'
                 '[portage.overlays]\nguru = "https://github.com/gentoo-mirror/guru.git"\n'
-                '[portage.use]\n"media-video/mpv" = ["vaapi", "-dvd"]\n\n'
-                '[services]\nenable = ["sshd"]\ndisable = ["fstrim.timer"]\n'
-                '[services.eselect]\npinentry = "pinentry-qt6"\n\n'
+                '[portage.use]\n"media-video/mpv" = ["vaapi", "-dvd"]\n'
+                '[portage.eselect]\npinentry = "pinentry-qt6"\n\n'
+                '[services]\nenable = ["sshd"]\ndisable = ["fstrim.timer"]\n\n'
                 '[storage]\ntrim = true\n\n'
                 '[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n\n'
                 '[etc."sysctl.d/99-uni.conf"]\ncontent = "vm.swappiness = 10\\n"\nmode = "0644"\n\n'
@@ -561,7 +561,7 @@ class TestDoctorFleetAndServices(unittest.TestCase):
             spec = system.resolve_host(ctx, "unibox")
             parser = cli.build_parser()
 
-            # inspect_eselect merges [services.eselect] and preserves classic hosts/<h>/eselect entries
+            # inspect_eselect merges [portage.eselect] and preserves classic hosts/<h>/eselect entries
             with mock.patch.object(system, "run", return_value=mock.Mock(returncode=0, stdout="pinentry-curses\n")):
                 es = layers.inspect_eselect(spec)
             self.assertEqual([(r.module, r.target, r.is_ok) for r in es], [("pinentry", "pinentry-qt6", False)])

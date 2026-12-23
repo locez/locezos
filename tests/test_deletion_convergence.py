@@ -224,8 +224,8 @@ class TestPortageDeletionConvergence(unittest.TestCase):
             # C1: overlays, binhost, keywords, env/, package.env/, package.use, package.mask
             c1_toml = (
                 '[host]\narch = "amd64"\nmixins = ["binpkg", "base"]\n\n'
-                '[hardware]\nbinhost = "ustc"\nmake_jobs = 4\nemerge_jobs = 2\n\n'
-                '[portage]\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\n'
+                '[hardware]\nmake_jobs = 4\n\n'
+                '[portage]\nbinhost = "ustc"\nemerge_jobs = 2\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\n'
                 'mask = ["app-misc/broken"]\n'
                 '[portage.overlays]\n'
                 'guru = "https://example.invalid/guru.git"\n'
@@ -269,8 +269,8 @@ class TestPortageDeletionConvergence(unittest.TestCase):
             # C2: remove overlays, binhost, keywords, env/, package.env/, use & mask
             c2_toml = (
                 '[host]\narch = "amd64"\nmixins = ["base"]\n\n'
-                '[hardware]\nbinhost = "none"\nmake_jobs = 4\nemerge_jobs = 2\n\n'
-                '[portage]\npackages = ["app-editors/neovim"]\n'
+                '[hardware]\nmake_jobs = 4\n\n'
+                '[portage]\nbinhost = "none"\nemerge_jobs = 2\npackages = ["app-editors/neovim"]\n'
             )
             (hdir / "host.toml").write_text(c2_toml, encoding="utf-8")
             shutil.rmtree(hdir / "env")
@@ -371,8 +371,8 @@ class TestPortageDeletionConvergence(unittest.TestCase):
     def test_portage_path_independence_bloom_c1_c2_equals_c2(self) -> None:
         c1_toml = (
             '[host]\narch = "amd64"\nmixins = ["binpkg", "base", "tools"]\n\n'
-            '[hardware]\nbinhost = "ustc"\nv3 = true\nmake_jobs = 8\nemerge_jobs = 4\n\n'
-            '[portage]\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\n'
+            '[hardware]\nmake_jobs = 8\n\n'
+            '[portage]\nbinhost = "ustc"\nv3 = true\nemerge_jobs = 4\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\n'
             'mask = ["app-misc/broken"]\n'
             '[portage.overlays]\nguru = "https://example.invalid/guru.git"\n'
             '[portage.use]\n"media-video/mpv" = ["vaapi"]\n'
@@ -380,8 +380,8 @@ class TestPortageDeletionConvergence(unittest.TestCase):
         )
         c2_toml = (
             '[host]\narch = "amd64"\nmixins = ["base"]\n\n'
-            '[hardware]\nbinhost = "none"\nmake_jobs = 4\nemerge_jobs = 2\n\n'
-            '[portage]\npackages = ["app-misc/jq"]\n'
+            '[hardware]\nmake_jobs = 4\n\n'
+            '[portage]\nbinhost = "none"\nemerge_jobs = 2\npackages = ["app-misc/jq"]\n'
         )
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -431,7 +431,8 @@ class TestPortageDeletionConvergence(unittest.TestCase):
             mpath = portage.resolve_portage_manifest_path(ctx)
             c1_toml = (
                 '[host]\narch = "amd64"\nmixins = ["binpkg", "base"]\n\n'
-                '[hardware]\nbinhost = "ustc"\nmake_jobs = 4\nemerge_jobs = 2\n\n'
+                '[hardware]\nmake_jobs = 4\n\n'
+                '[portage]\nbinhost = "ustc"\nemerge_jobs = 2\n'
                 '[portage.overlays]\nguru = "https://example.invalid/guru.git"\n'
             )
             (hdir / "host.toml").write_text(c1_toml, encoding="utf-8")
@@ -462,7 +463,7 @@ class TestPortageDeletionConvergence(unittest.TestCase):
 
             # Subsequent removal in C2 now prunes guru.conf & binrepos.conf cleanly!
             (hdir / "host.toml").write_text(
-                '[host]\narch = "amd64"\nmixins = ["base"]\n\n[hardware]\nbinhost = "none"\nmake_jobs = 4\nemerge_jobs = 2\n',
+                '[host]\narch = "amd64"\nmixins = ["base"]\n\n[hardware]\nmake_jobs = 4\n\n[portage]\nbinhost = "none"\nemerge_jobs = 2\n',
                 encoding="utf-8",
             )
             with mock.patch.object(system, "run", side_effect=hrun):

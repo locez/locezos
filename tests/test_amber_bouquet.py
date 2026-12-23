@@ -307,8 +307,8 @@ class TestBouquet(unittest.TestCase):
             (hdir / "files" / "private.key").write_text("-----BEGIN PRIVATE KEY-----\nsecret\n", encoding="utf-8")
             (hdir / "host.toml").write_text(
                 '[host]\narch = "arm64"\nmixins = ["base", "tools", "hardening"]\n\n'
-                '[hardware]\nmake_jobs = 4\nemerge_jobs = 2\nbinhost = "ustc"\n\n'
-                '[portage]\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\nexclude = ["net-misc/telnet-bsd"]\n'
+                '[hardware]\nmake_jobs = 4\n\n'
+                '[portage]\nemerge_jobs = 2\nbinhost = "ustc"\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\nexclude = ["net-misc/telnet-bsd"]\n'
                 '[portage.overlays]\nguru = "https://user:pass@github.com/gentoo-mirror/guru.git"\n\n'
                 '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n'
                 'ssh_keys = ["github:alice", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey alice@box"]\n\n'
@@ -412,7 +412,7 @@ class TestBouquet(unittest.TestCase):
             self.assertEqual(distilled_ht["host"]["mixins"], ["base", "tools"])
             self.assertEqual(distilled_ht["portage"]["packages"], ["app-misc/jq"])
             self.assertEqual(distilled_ht["portage"]["exclude"], ["net-misc/telnet-bsd"])
-            self.assertEqual(distilled_ht["services"]["eselect"], {"pinentry": "pinentry-qt6"})
+            self.assertEqual(distilled_ht["portage"]["eselect"], {"pinentry": "pinentry-qt6"})
             self.assertEqual(distilled_ht["users"]["alice"], {"groups": ["wheel"], "shell": "/usr/bin/fish", "ssh_keys": ["github:alice"], "sudo": "wheel"})
             self.assertNotIn("secrets", distilled_ht)
             self.assertEqual(distilled_ht["etc"]["small.conf"]["content"], "small = true\n")

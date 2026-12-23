@@ -1184,10 +1184,10 @@ def _st_grimoire_toml_dict() -> Strategy[dict]:
         }),
         "hardware": fixed_dicts({
             "make_jobs": integers(1, 16),
-            "emerge_jobs": integers(1, 4),
-            "v3": booleans(),
         }),
         "portage": fixed_dicts({
+            "emerge_jobs": integers(1, 4),
+            "v3": booleans(),
             "packages": lists(st_portage_atom(), min_size=0, max_size=3, unique_by=lambda x: x),
             "use": dicts(st_portage_atom(), lists(sampled_from(("vaapi", "-dvd", "vulkan", "ssl")), min_size=1, max_size=3, unique_by=lambda x: x.lstrip("-")), min_size=0, max_size=2),
         }),
@@ -1364,20 +1364,30 @@ class TestPropGrimoire(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grimoire.compile_host_manifest(ctx, "uni", dm_inj)
 
-            # 2. Shell injection in [hardware] MUST be rejected
-            for hw_key in ("cpu_flags", "video_cards", "input_devices", "l10n"):
-                dm_hw = {"host": {"arch": "amd64"}, "hardware": {hw_key: [hw_inj]}}
+            # 2. Shell injection in [hardware] and [portage].l10n MUST be rejected
+            for sec_name, key_name in (
+                ("hardware", "cpu_flags"),
+                ("hardware", "video_cards"),
+                ("hardware", "input_devices"),
+                ("portage", "l10n"),
+            ):
+                dm_hw = {"host": {"arch": "amd64"}, sec_name: {key_name: [hw_inj]}}
                 self.assertTrue(any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest(dm_hw)))
                 with self.assertRaises(ValueError):
                     grimoire.compile_host_manifest(ctx, "uni", dm_hw)
 
-            # 3. Strict 1 <= emerge_jobs <= make_jobs (rejecting bool & omitted make_jobs with emerge_jobs > 2)
+            # 3. Strict 1 <= [portage].emerge_jobs <= [hardware].make_jobs (rejecting bool & omitted make_jobs with emerge_jobs > 2)
             hw_tbl: dict[str, object] = {}
+            pt_tbl: dict[str, object] = {}
             if mj is not None:
                 hw_tbl["make_jobs"] = mj
             if ej is not None:
-                hw_tbl["emerge_jobs"] = ej
-            dm_jobs = {"host": {"arch": "amd64", "mixins": ["base"]}, "hardware": hw_tbl}
+                pt_tbl["emerge_jobs"] = ej
+            dm_jobs: dict[str, object] = {"host": {"arch": "amd64", "mixins": ["base"]}}
+            if hw_tbl:
+                dm_jobs["hardware"] = hw_tbl
+            if pt_tbl:
+                dm_jobs["portage"] = pt_tbl
             mj_valid = mj is None or (not isinstance(mj, bool) and isinstance(mj, int) and mj >= 1)
             ej_valid = ej is None or (not isinstance(ej, bool) and isinstance(ej, int) and ej >= 1)
             eff_mj = 2 if mj is None else mj
@@ -1424,9 +1434,9 @@ class TestPropGrimoire(unittest.TestCase):
             (hdir / "assets/big.conf").write_text("line\n" * 20, encoding="utf-8")
             orig = {
                 "host": {"arch": "amd64", "mixins": ["base", "tools"]},
-                "hardware": {"cpu_flags": ["aes"], "make_jobs": 4, "emerge_jobs": 2, "v3": True, "binhost": "official"},
-                "portage": {"packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi"]}},
-                "services": {"enable": ["sshd.service"], "eselect": {"editor": "vi"}},
+                "hardware": {"cpu_flags": ["aes"], "make_jobs": 4},
+                "portage": {"emerge_jobs": 2, "v3": True, "binhost": "official", "packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi"]}, "eselect": {"editor": "vi"}},
+                "services": {"enable": ["sshd.service"]},
                 "system": {"hostname": "uni", "timezone": "UTC", "locale": "en_US.UTF-8", "keymap": "us"},
                 "users": {"alice": {"groups": ["wheel"], "shell": "/usr/bin/fish", "sudo": "wheel", "ssh_keys": ["github:alice"]}},
                 "network": {"ssh_port": 2222, "open_tcp_ports": [443], "forward_policy": "drop"},
@@ -1481,7 +1491,7 @@ class TestPropGrimoire(unittest.TestCase):
             after = grimoire.load_host_toml(hdir)
             for sec in ("system", "users", "storage", "hardware", "etc"):
                 self.assertEqual(after[sec], orig[sec], f"section [{sec}] lost/mutated after HostDraft.commit")
-            self.assertEqual(after["services"]["eselect"], orig["services"]["eselect"])
+            self.assertEqual(after["portage"]["eselect"], orig["portage"]["eselect"])
             self.assertEqual(grimoire.lint_unified_manifest(after, host_dir=hdir), [])
             grimoire.compile_host_manifest(ctx, "uni", after)
 
@@ -1554,9 +1564,9 @@ def _st_convergence_config() -> Strategy[dict]:
 def _materialize_convergence_config(hdir: Path, cfg: dict) -> None:
     data: dict = {
         "host": {"arch": "amd64", "mixins": ["base", *cfg["mixins"]]},
-        "hardware": {"binhost": cfg["binhost"], "make_jobs": 4, "emerge_jobs": 2},
+        "hardware": {"make_jobs": 4},
     }
-    pt: dict = {"packages": ["app-editors/neovim"]}
+    pt: dict = {"binhost": cfg["binhost"], "emerge_jobs": 2, "packages": ["app-editors/neovim"]}
     if cfg["overlays"]:
         pt["overlays"] = dict(cfg["overlays"])
     if cfg["keywords"]:
@@ -1843,7 +1853,7 @@ def _st_full_fhs_config() -> Strategy[dict]:
 
 
 def _materialize_full_fhs_config(hdir: Path, cfg: dict) -> None:
-    pt: dict = {"packages": ["app-editors/neovim"]}
+    pt: dict = {"binhost": cfg["binhost"], "emerge_jobs": 2, "packages": ["app-editors/neovim"]}
     if cfg["overlay"] is not None:
         pt["overlays"] = {"crossdev" if cfg["overlay"] == "local" else "guru": cfg["overlay"]}
     etc_sec: dict = {}
@@ -1874,7 +1884,7 @@ def _materialize_full_fhs_config(hdir: Path, cfg: dict) -> None:
         sys_sec["keymap"] = cfg["keymap"]
     data: dict = {
         "host": {"arch": "amd64", "mixins": ["base"]},
-        "hardware": {"binhost": cfg["binhost"], "make_jobs": 4, "emerge_jobs": 2},
+        "hardware": {"make_jobs": 4},
         "portage": pt,
         "system": sys_sec,
         "network": {"ssh_port": cfg["ssh_port"]},

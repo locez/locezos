@@ -270,13 +270,13 @@ class TestMixAndStudio(unittest.TestCase):
         hdir = garden / "hosts" / host
         hdir.mkdir(parents=True)
         (hdir / "host.toml").write_text(
-            '[host]\narch = "amd64"\nbase_profile = "gentoo:default/linux/amd64/23.0/systemd"\nmixins = ["binpkg", "base", "tools"]\n\n'
-            '[hardware]\ncpu_flags = ["aes", "avx2"]\nmake_jobs = 8\nemerge_jobs = 4\nv3 = true\nbinhost = "official"\n\n'
-            '[portage]\npackages = ["app-editors/neovim"]\n'
+            '[host]\narch = "amd64"\nmixins = ["binpkg", "base", "tools"]\n\n'
+            '[hardware]\ncpu_flags = ["aes", "avx2"]\nmake_jobs = 8\n\n'
+            '[portage]\nbase_profile = "gentoo:default/linux/amd64/23.0/systemd"\nemerge_jobs = 4\nv3 = true\nbinhost = "official"\npackages = ["app-editors/neovim"]\n'
             '[portage.use]\n"media-video/mpv" = ["dvd"]\n'
-            '[portage.make_conf]\nFEATURES = "candy"\n\n'
-            '[services]\nenable = ["sshd.service"]\n'
-            '[services.eselect]\npinentry = "pinentry-qt6"\n\n'
+            '[portage.make_conf]\nFEATURES = "candy"\n'
+            '[portage.eselect]\npinentry = "pinentry-qt6"\n\n'
+            '[services]\nenable = ["sshd.service"]\n\n'
             '[system]\nhostname = "unibox"\ntimezone = "Asia/Tokyo"\nlocale = "en_US.UTF-8"\nkeymap = "us"\n\n'
             '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n\n'
             '[network]\nssh_port = 2222\n\n'
@@ -294,7 +294,7 @@ class TestMixAndStudio(unittest.TestCase):
         for sec in ("hardware", "system", "users", "storage", "etc"):
             self.assertEqual(data[sec], orig[sec], f"section [{sec}] was not preserved verbatim")
         self.assertEqual(data["portage"]["make_conf"], orig["portage"]["make_conf"])
-        self.assertEqual(data["services"]["eselect"], orig["services"]["eselect"])
+        self.assertEqual(data["portage"]["eselect"], orig["portage"]["eselect"])
         self.assertEqual(grimoire.lint_unified_manifest(data, all_mixins=set(mixins.discover_mixins(ctx)), reserved_repos=ctx.reserved_repos), [])
         self.assertEqual(realm.lint_host_realm(data), [])
         grimoire.compile_host_manifest(ctx, host, data)

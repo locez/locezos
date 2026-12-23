@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
+import os
 from pathlib import Path
 
 from . import config
@@ -59,6 +60,14 @@ class Context:
         fw = self.framework_root / "providers" / provider / "common"
         gc = self.garden_root / "providers" / provider / "common"
         return (*([fw] if fw.is_dir() else []), *([gc] if self.is_split_garden and gc.is_dir() else []))
+    def state_file(self, name: str) -> Path:
+        if env_dir := os.environ.get("LOCEZOS_STATE_DIR", "").strip():
+            return Path(env_dir).expanduser() / name
+        if self.etc_manifest_path != Path("/var/lib/locezos/managed-etc.json"):
+            return self.etc_manifest_path.parent / name
+        if self.portage_dst != config.PORTAGE_DST:
+            return self.portage_dst.parent / f".{name}"
+        return Path("/var/lib/locezos") / name
     def rel_display(self, path: Path) -> str:
         for base in (self.garden_root, self.framework_root):
             try:

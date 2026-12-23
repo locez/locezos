@@ -253,7 +253,7 @@ def _eselect_entries(spec: HostSpec) -> list[tuple[str, str]]:
             ui.die(f"invalid eselect entry in {spec.host_dir / 'eselect'}: {entry!r}")
         merged[p[0]] = p[1]
     if grimoire.is_unified_host(spec.host_dir):
-        es = (grimoire.load_host_toml(spec.host_dir).get("services") or {}).get("eselect")
+        es = (grimoire.load_host_toml(spec.host_dir).get("portage") or {}).get("eselect")
         if isinstance(es, dict):
             merged.update((str(k), str(v)) for k, v in sorted(es.items()))
     return list(merged.items())

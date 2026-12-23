@@ -24,10 +24,10 @@ _SENSITIVE_DIRS = frozenset({"secrets"})
 _SENSITIVE_GLOBS = ("*.key", "*.pem", "*.age", "id_ed25519*", "id_rsa*", "id_ecdsa*", "id_dsa*", "shadow*", "*.secret", "*.p12", "*.pfx")
 _SAFE_HOST_TOML = {"network": frozenset({"ssh_port", "open_tcp_ports", "open_udp_ports", "forward_policy"}), "system": frozenset({"hostname", "timezone", "locale", "keymap", "kernel"}), "storage": frozenset({"trim"})}
 _SAFE_UNIFIED_SECTIONS = {
-    "host": frozenset({"arch", "base_profile", "mixins"}),
-    "hardware": frozenset({"cpu_flags", "video_cards", "input_devices", "l10n", "make_jobs", "emerge_jobs", "v3", "binhost", "gentoo_mirror"}),
-    "portage": frozenset({"packages", "exclude", "overlays", "use", "keywords", "mask", "make_conf", "make_defaults", "crossdev"}),
-    "services": frozenset({"enable", "disable", "user_enable", "user_disable", "eselect"}),
+    "host": frozenset({"arch", "mixins"}),
+    "hardware": frozenset({"cpu_flags", "video_cards", "input_devices", "make_jobs"}),
+    "portage": frozenset({"base_profile", "binhost", "mirror", "emerge_jobs", "v3", "l10n", "packages", "exclude", "overlays", "use", "keywords", "mask", "make_conf", "make_defaults", "crossdev", "eselect"}),
+    "services": frozenset({"enable", "disable", "user_enable", "user_disable"}),
 }
 _SAFE_USER_KEYS = frozenset({"groups", "shell", "sudo"})
 _GITHUB_KEY_RE = re.compile(r"^github:[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
@@ -77,8 +77,8 @@ def _unified_etc_sources(host_dir: Path, data: dict) -> list[tuple[str, Path]]:
     return sorted(found.items())
 def _detect_host_binhost(spec: HostSpec, hcfg: dict, active_set: set[str]) -> str:
     if grimoire.is_unified_data(hcfg):
-        hw = hcfg.get("hardware") if isinstance(hcfg.get("hardware"), dict) else {}
-        return str(hw["binhost"]) if "binhost" in hw else ("official" if "binpkg" in active_set else "none")
+        pt = hcfg.get("portage") if isinstance(hcfg.get("portage"), dict) else {}
+        return str(pt["binhost"]) if "binhost" in pt else ("official" if "binpkg" in active_set else "none")
     if (bdir := spec.host_dir / "binrepos.conf").is_dir():
         for cf in sorted(bdir.glob("*.conf")):
             for ln in config.read_entries(cf):
@@ -217,8 +217,8 @@ def _sanitize_host_toml(raw: dict, *, host_dir: Path | None = None, excluded: li
     if grimoire.is_unified_data(raw):
         for sec, allow in _SAFE_UNIFIED_SECTIONS.items():
             if isinstance(t := raw.get(sec), dict) and (kept := {x: t[x] for x in sorted(t) if x in allow}):
-                if sec == "hardware" and isinstance(kept.get("gentoo_mirror"), str):
-                    kept["gentoo_mirror"] = _clean_url(kept["gentoo_mirror"])
+                if sec == "portage" and isinstance(kept.get("mirror"), str):
+                    kept["mirror"] = _clean_url(kept["mirror"])
                 if sec == "portage" and isinstance(kept.get("overlays"), dict):
                     kept["overlays"] = {k: (_clean_url(v) if isinstance(v, str) and v not in ("auto", "local") else v) for k, v in sorted(kept["overlays"].items())}
                 out[sec] = kept

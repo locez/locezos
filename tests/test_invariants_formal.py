@@ -344,7 +344,7 @@ class TestProvedInvariants(unittest.TestCase):
             uni1 = (ctx1.garden_root / "hosts/newhost/host.toml").read_text(encoding="utf-8")
             self.assertEqual(uni1, (ctx2.garden_root / "hosts/newhost/host.toml").read_text(encoding="utf-8"))
             self.assertEqual(tomllib.loads(uni1)["hardware"]["make_jobs"], 2)
-            self.assertEqual(tomllib.loads(uni1)["hardware"]["emerge_jobs"], 2)
+            self.assertEqual(tomllib.loads(uni1)["portage"]["emerge_jobs"], 2)
             cls1 = (ctx1.garden_root / "hosts/classicbox/make.conf").read_text(encoding="utf-8")
             self.assertEqual(cls1, (ctx2.garden_root / "hosts/classicbox/make.conf").read_text(encoding="utf-8"))
             self.assertIn('MAKEOPTS="-j2 -l2"', cls1)
@@ -1712,9 +1712,9 @@ def _make_pure_unified_host(base: Path, host: str = "uni", data: dict | None = N
     hdir.mkdir(parents=True, exist_ok=True)
     manifest = data if data is not None else {
         "host": {"arch": "amd64", "mixins": ["base", "tools"]},
-        "hardware": {"cpu_flags": ["aes", "avx2"], "video_cards": ["amdgpu"], "make_jobs": 8, "emerge_jobs": 4, "v3": True, "binhost": "official"},
-        "portage": {"packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi"]}},
-        "services": {"enable": ["sshd.service"], "eselect": {"editor": "vi"}},
+        "hardware": {"cpu_flags": ["aes", "avx2"], "video_cards": ["amdgpu"], "make_jobs": 8},
+        "portage": {"emerge_jobs": 4, "v3": True, "binhost": "official", "packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi"]}, "eselect": {"editor": "vi"}},
+        "services": {"enable": ["sshd.service"]},
         "system": {"hostname": host, "timezone": "UTC", "locale": "en_US.UTF-8", "keymap": "us", "kernel": "bin"},
         "users": {"alice": {"groups": ["wheel"], "shell": "/usr/bin/fish", "sudo": "wheel", "ssh_keys": ["github:alice"]}},
         "network": {"ssh_port": 2222, "open_tcp_ports": [443], "forward_policy": "drop"},
@@ -1736,8 +1736,13 @@ class TestGrimoireInvariants(unittest.TestCase):
             (hdir / "assets/app.conf").write_text("KEY=1\n", encoding="utf-8")
             manifest = {
                 "host": {"arch": "amd64", "mixins": ["base", "tools"]},
-                "hardware": {"cpu_flags": ["aes", "avx2"], "video_cards": ["amdgpu", "radeonsi"], "input_devices": ["libinput"], "l10n": ["en"], "make_jobs": 8, "emerge_jobs": 4, "v3": True, "binhost": "ustc", "gentoo_mirror": "ustc"},
+                "hardware": {"cpu_flags": ["aes", "avx2"], "video_cards": ["amdgpu", "radeonsi"], "input_devices": ["libinput"], "make_jobs": 8},
                 "portage": {
+                    "emerge_jobs": 4,
+                    "v3": True,
+                    "binhost": "ustc",
+                    "mirror": "ustc",
+                    "l10n": ["en"],
                     "packages": ["app-misc/zeta", "app-misc/alpha::guru", "app-misc/beta::locez"],
                     "exclude": ["app-misc/mc"],
                     "overlays": {"zebra": "https://example.invalid/z.git", "guru": "https://example.invalid/g.git"},
@@ -1746,8 +1751,9 @@ class TestGrimoireInvariants(unittest.TestCase):
                     "mask": ["z/broken", "a/broken"],
                     "make_conf": {"Z_VAR": "1", "FEATURES": "ccache"},
                     "make_defaults": {"Z_DEF": "1", "USE": "wayland"},
+                    "eselect": {"zmod": "1", "amod": "2"},
                 },
-                "services": {"enable": ["sshd"], "disable": ["bluetooth"], "user_enable": ["pipewire"], "eselect": {"zmod": "1", "amod": "2"}},
+                "services": {"enable": ["sshd"], "disable": ["bluetooth"], "user_enable": ["pipewire"]},
                 "etc": {"z.conf": {"content": "z\n"}, "a.conf": {"source": "assets/app.conf"}},
             }
             c1 = grimoire.compile_host_manifest(ctx, "uni", manifest)
@@ -1791,7 +1797,7 @@ class TestGrimoireInvariants(unittest.TestCase):
                 {"host": {"arch": "amd64"}, "portage": {"keywords": {"*/foo::guru": "~amd64"}}},
                 {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"bad_lower": "1"}}},
                 {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"USE": 'unclosed"'}}},
-                {"host": {"arch": "amd64", "base_profile": "../../etc/passwd"}},
+                {"host": {"arch": "amd64"}, "portage": {"base_profile": "../../etc/passwd"}},
             ]
             for bm in bad_manifests:
                 issues = grimoire.lint_unified_manifest(bm)
@@ -1938,10 +1944,10 @@ class TestGrimoireInvariants(unittest.TestCase):
                 {"host": {"arch": "amd64"}, "hardware": {"cpu_flags": ["$(id)"]}},
                 {"host": {"arch": "amd64"}, "hardware": {"video_cards": ["amdgpu;id"]}},
                 {"host": {"arch": "amd64"}, "hardware": {"input_devices": ["libinput`id`"]}},
-                {"host": {"arch": "amd64"}, "hardware": {"l10n": ['en" ; id']}},
-                {"host": {"arch": "amd64"}, "hardware": {"binhost": "official;id"}},
-                {"host": {"arch": "amd64"}, "hardware": {"gentoo_mirror": "https://example.invalid/$(id)"}},
-                {"host": {"arch": "amd64"}, "hardware": {"gentoo_mirror": "https://example.invalid/a;id"}},
+                {"host": {"arch": "amd64"}, "portage": {"l10n": ['en" ; id']}},
+                {"host": {"arch": "amd64"}, "portage": {"binhost": "official;id"}},
+                {"host": {"arch": "amd64"}, "portage": {"mirror": "https://example.invalid/$(id)"}},
+                {"host": {"arch": "amd64"}, "portage": {"mirror": "https://example.invalid/a;id"}},
                 {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": "$(id)"}}},
                 {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": "`id`"}}},
                 {"host": {"arch": "amd64"}, "portage": {"make_conf": {"FEATURES": 'a"; id #'}}},
@@ -1957,13 +1963,13 @@ class TestGrimoireInvariants(unittest.TestCase):
                 {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 0}},
                 {"host": {"arch": "amd64"}, "hardware": {"make_jobs": -2}},
                 {"host": {"arch": "amd64"}, "hardware": {"make_jobs": "4"}},
-                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": True}},
-                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": False}},
-                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": 0}},
-                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": -1}},
-                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": 5}},
-                {"host": {"arch": "arm64"}, "hardware": {"v3": True}},
-                {"host": {"arch": "amd64"}, "hardware": {"v3": 1}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4}, "portage": {"emerge_jobs": True}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4}, "portage": {"emerge_jobs": False}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4}, "portage": {"emerge_jobs": 0}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4}, "portage": {"emerge_jobs": -1}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4}, "portage": {"emerge_jobs": 5}},
+                {"host": {"arch": "arm64"}, "portage": {"v3": True}},
+                {"host": {"arch": "amd64"}, "portage": {"v3": 1}},
             ]
             for bm in bad_cases:
                 issues = grimoire.lint_unified_manifest(bm)
@@ -1989,7 +1995,7 @@ class TestGrimoireInvariants(unittest.TestCase):
                 self.assertFalse(marker.exists(), f"CE-G1: compiled {sec} executed injected touch command!")
 
             # 3. CE-G2: emerge_jobs > default make_jobs (2) when make_jobs is omitted
-            omitted_mj = {"host": {"arch": "amd64"}, "hardware": {"emerge_jobs": 8}}
+            omitted_mj = {"host": {"arch": "amd64"}, "portage": {"emerge_jobs": 8}}
             omitted_issues = grimoire.lint_unified_manifest(omitted_mj)
             self.assertTrue(
                 any(s == "ERROR" for s, _ in omitted_issues),
@@ -2001,10 +2007,10 @@ class TestGrimoireInvariants(unittest.TestCase):
     def test_inv_g4_dump_host_toml_lossless_roundtrip_totality(self) -> None:
         samples = [
             {
-                "host": {"arch": "amd64", "base_profile": config.BASE_PROFILE["amd64"], "mixins": ["base", "tools"]},
-                "hardware": {"cpu_flags": ["aes", "avx2"], "make_jobs": 8, "emerge_jobs": 4, "v3": True, "binhost": "official"},
-                "portage": {"packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi", "-dvd"]}, "keywords": {"*/*::locez": "~amd64"}},
-                "services": {"enable": ["sshd.service"], "eselect": {"editor": "vi"}},
+                "host": {"arch": "amd64", "mixins": ["base", "tools"]},
+                "hardware": {"cpu_flags": ["aes", "avx2"], "make_jobs": 8},
+                "portage": {"base_profile": config.BASE_PROFILE["amd64"], "emerge_jobs": 4, "v3": True, "binhost": "official", "packages": ["app-misc/jq"], "use": {"media-video/mpv": ["vaapi", "-dvd"]}, "keywords": {"*/*::locez": "~amd64"}, "eselect": {"editor": "vi"}},
+                "services": {"enable": ["sshd.service"]},
                 "system": {"hostname": "uni", "timezone": "UTC", "locale": "en_US.UTF-8", "keymap": "us"},
                 "users": {"alice": {"groups": ["wheel"], "shell": "/usr/bin/fish", "sudo": "wheel", "ssh_keys": ['ssh-ed25519 AAAA "quoted" \\path']}},
                 "network": {"ssh_port": 2222, "open_tcp_ports": [80, 443], "open_udp_ports": ["61001-61999"], "forward_policy": "drop"},
@@ -2091,8 +2097,8 @@ class TestGrimoireInvariants(unittest.TestCase):
             self.assertEqual(distilled["system"]["timezone"], "UTC")
             self.assertEqual(distilled["network"]["ssh_port"], 2222)
             self.assertEqual(distilled["hardware"]["make_jobs"], 8)
-            self.assertEqual(distilled["hardware"]["emerge_jobs"], 4)
-            self.assertTrue(distilled["hardware"]["v3"])
+            self.assertEqual(distilled["portage"]["emerge_jobs"], 4)
+            self.assertTrue(distilled["portage"]["v3"])
 
             # Refuses --prune-legacy with non-default --out (exercised via `garden migrate` CLI)
             p_cli = cli.build_parser()
@@ -2154,7 +2160,7 @@ class TestGrimoireInvariants(unittest.TestCase):
                 cur = grimoire.load_host_toml(hdir)
                 for sec in ("system", "users", "storage", "hardware", "etc"):
                     self.assertEqual(cur[sec], orig[sec], f"Section [{sec}] was mutated/lost")
-                self.assertEqual(cur["services"]["eselect"], orig["services"]["eselect"])
+                self.assertEqual(cur["portage"]["eselect"], orig["portage"]["eselect"])
                 return cur
 
             # 1. Direct mix_ops round-trip on pure unified host
@@ -2312,8 +2318,10 @@ class TestDeletionConvergenceInvariants(unittest.TestCase):
 
             c1 = {
                 "host": {"arch": "amd64", "mixins": ["base"]},
-                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "official"},
+                "hardware": {"make_jobs": 4},
                 "portage": {
+                    "emerge_jobs": 2,
+                    "binhost": "official",
                     "overlays": {"guru": "https://example.invalid/guru.git"},
                     "keywords": {"*/*::guru": "~amd64"},
                     "use": {"media-video/mpv": ["vaapi"]},
@@ -2341,7 +2349,8 @@ class TestDeletionConvergenceInvariants(unittest.TestCase):
             shutil.rmtree(hdir / "env")
             c2 = {
                 "host": {"arch": "amd64", "mixins": ["base"]},
-                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "none"},
+                "hardware": {"make_jobs": 4},
+                "portage": {"emerge_jobs": 2, "binhost": "none"},
             }
             (hdir / "host.toml").write_text(grimoire.dump_host_toml(c2), encoding="utf-8")
 
@@ -2754,8 +2763,10 @@ class TestDeletionConvergenceInvariants(unittest.TestCase):
 
             c1 = {
                 "host": {"arch": "amd64", "mixins": ["base", "tools"]},
-                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "official"},
+                "hardware": {"make_jobs": 4},
                 "portage": {
+                    "emerge_jobs": 2,
+                    "binhost": "official",
                     "overlays": {"guru": "https://example.invalid/guru.git"},
                     "keywords": {"*/*::guru": "~amd64"},
                     "use": {"media-video/mpv": ["vaapi"]},
@@ -2769,7 +2780,8 @@ class TestDeletionConvergenceInvariants(unittest.TestCase):
             }
             c2 = {
                 "host": {"arch": "amd64", "mixins": ["base"]},
-                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "none"},
+                "hardware": {"make_jobs": 4},
+                "portage": {"emerge_jobs": 2, "binhost": "none"},
                 "services": {"enable": ["sshd.service"]},
                 "system": {"hostname": "uni", "locale": "en_US.UTF-8"},
                 "users": {"alice": {"groups": ["wheel"], "shell": "/bin/sh", "sudo": "none"}},
@@ -3256,7 +3268,7 @@ class TestCordisInvariants(unittest.TestCase):
                 },
                 {
                     "host": {"arch": "amd64"},
-                    "hardware": {"gentoo_mirror": "ustc"},
+                    "portage": {"mirror": "ustc"},
                     "files": {"/etc/portage/repos.conf/gentoo.conf": {"content": "X\n"}},
                 },
                 {
@@ -3463,7 +3475,8 @@ class TestCordisInvariants(unittest.TestCase):
             # 2. Full path-independence bloom(bloom(S, C1), C2) == bloom(S, C2) for arbitrary /etc/portage/* & extra FHS roots
             c1 = {
                 "host": {"arch": "amd64", "mixins": ["base"]},
-                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "none"},
+                "hardware": {"make_jobs": 4},
+                "portage": {"emerge_jobs": 2, "binhost": "none"},
                 "etc": {
                     "portage/env/no-lto.conf": {"content": 'CFLAGS="-O2"\n'},
                     "portage/env/host.conf.tmpl": {"content": "# host=$host\n"},
@@ -3481,7 +3494,8 @@ class TestCordisInvariants(unittest.TestCase):
             }
             c2 = {
                 "host": {"arch": "amd64", "mixins": ["base"]},
-                "hardware": {"make_jobs": 4, "emerge_jobs": 2, "binhost": "none"},
+                "hardware": {"make_jobs": 4},
+                "portage": {"emerge_jobs": 2, "binhost": "none"},
                 "etc": {"portage/env/no-lto.conf": {"content": 'CFLAGS="-O2 -pipe"\n'}},
                 "files": {"/boot/loader/loader.conf": {"content": "timeout 5\n", "mode": "0644"}},
             }
@@ -3626,13 +3640,12 @@ class TestCordisInvariants(unittest.TestCase):
                 "# Generated by LocezOS from hosts/legacy/host.toml\n[crossdev]\nlocation = /var/db/repos/crossdev\n",
             )
 
-            # 3. Duplicating [hardware] vars in [portage.make_defaults] triggers WARN; non-duplicating incremental override has 0 warnings
+            # 3. Duplicating [hardware] / [portage].l10n vars in [portage.make_defaults] triggers WARN; non-duplicating incremental override has 0 warnings
             for hk, hval, mkey in (
                 ("cpu_flags", ["aes"], "CPU_FLAGS_X86"),
                 ("cpu_flags", ["neon"], "CPU_FLAGS_ARM"),
                 ("video_cards", ["amdgpu"], "VIDEO_CARDS"),
                 ("input_devices", ["libinput"], "INPUT_DEVICES"),
-                ("l10n", ["en"], "L10N"),
             ):
                 dup_m = {
                     "host": {"arch": "amd64"},
@@ -3643,10 +3656,35 @@ class TestCordisInvariants(unittest.TestCase):
                     any(s == "WARN" and mkey in msg for s, msg in grimoire.lint_unified_manifest(dup_m)),
                     f"Expected WARN for duplicating [hardware].{hk} in [portage.make_defaults.{mkey}]",
                 )
+            dup_l10n = {"host": {"arch": "amd64"}, "portage": {"l10n": ["en"], "make_defaults": {"L10N": "en"}}}
+            self.assertTrue(any(s == "WARN" and "L10N" in msg for s, msg in grimoire.lint_unified_manifest(dup_l10n)))
             inc_ok = {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"INPUT_DEVICES": "wacom"}}}
             self.assertEqual(grimoire.lint_unified_manifest(inc_ok), [])
 
-            # 4. [portage.overlays] "local" rejects reserved repos (gentoo, DEFAULT, locezos, and split garden repo name)
+            # 4. Protocol purity: kernel.py has zero Portage/Gentoo references & distro-agnostic sections reject Portage keys
+            kernel_src = (config.PACKAGE_ROOT / "kernel.py").read_text(encoding="utf-8")
+            self.assertIsNone(
+                re.search(r"portage|gentoo", kernel_src, re.IGNORECASE),
+                "L2.5 kernel.py must stay 100% distro/package-manager-agnostic (zero portage/gentoo references)",
+            )
+            for leaked_manifest in (
+                {"host": {"arch": "amd64", "base_profile": config.BASE_PROFILE["amd64"]}},
+                {"host": {"arch": "amd64"}, "hardware": {"binhost": "official"}},
+                {"host": {"arch": "amd64"}, "hardware": {"gentoo_mirror": "ustc"}},
+                {"host": {"arch": "amd64"}, "hardware": {"mirror": "ustc"}},
+                {"host": {"arch": "amd64"}, "hardware": {"emerge_jobs": 2}},
+                {"host": {"arch": "amd64"}, "hardware": {"v3": True}},
+                {"host": {"arch": "amd64"}, "hardware": {"l10n": ["en"]}},
+                {"host": {"arch": "amd64"}, "services": {"eselect": {"pinentry": "pinentry-qt6"}}},
+            ):
+                self.assertTrue(
+                    any(s == "ERROR" and "unknown key" in msg for s, msg in grimoire.lint_unified_manifest(leaked_manifest)),
+                    f"Expected protocol purity ERROR for leaked Portage key: {leaked_manifest!r}",
+                )
+                with self.assertRaises(ValueError):
+                    grimoire.compile_host_manifest(ctx, "uni", leaked_manifest)
+
+            # 5. [portage.overlays] "local" rejects reserved repos (gentoo, DEFAULT, locezos, and split garden repo name)
             for res_repo in ("gentoo", "DEFAULT", "locezos"):
                 bm = {"host": {"arch": "amd64"}, "portage": {"overlays": {res_repo: "local"}}}
                 self.assertTrue(any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest(bm)))

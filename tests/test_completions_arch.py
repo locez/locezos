@@ -428,10 +428,11 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             (hdir / "files" / "custom.conf").write_text("mode = public\n", encoding="utf-8")
             (hdir / "host.toml").write_text(
                 '[host]\narch = "amd64"\nmixins = ["binpkg", "base", "tools"]\n\n'
-                '[hardware]\ncpu_flags = ["aes", "avx2"]\nmake_jobs = 8\nemerge_jobs = 4\nv3 = true\nbinhost = "ustc"\n\n'
-                '[portage]\npackages = ["app-editors/neovim"]\nexclude = ["net-misc/telnet-bsd"]\n'
-                '[portage.use]\n"media-video/mpv" = ["vaapi", "-dvd"]\n\n'
-                '[services]\nenable = ["sshd"]\n[services.eselect]\npinentry = "pinentry-qt6"\n\n'
+                '[hardware]\ncpu_flags = ["aes", "avx2"]\nmake_jobs = 8\n\n'
+                '[portage]\nemerge_jobs = 4\nv3 = true\nbinhost = "ustc"\npackages = ["app-editors/neovim"]\nexclude = ["net-misc/telnet-bsd"]\n'
+                '[portage.use]\n"media-video/mpv" = ["vaapi", "-dvd"]\n'
+                '[portage.eselect]\npinentry = "pinentry-qt6"\n\n'
+                '[services]\nenable = ["sshd"]\n\n'
                 '[system]\nhostname = "starlight"\ntimezone = "UTC"\n\n'
                 '[users.alice]\ngroups = ["wheel"]\nshell = "/usr/bin/fish"\nsudo = "wheel"\n\n'
                 '[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n\n'

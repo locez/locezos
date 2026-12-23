@@ -76,21 +76,14 @@ def build_unified_manifest(
     selected = list(dict.fromkeys(mixins))
     use_binpkg = "binpkg" in selected
     base_profile = "gentoo:default/linux/amd64/23.0/desktop/plasma/systemd" if (arch == "amd64" and "desktop-plasma" in selected) else config.BASE_PROFILE[arch]
-    host_sec: dict[str, object] = {"arch": arch, "base_profile": base_profile, "mixins": selected}
+    host_sec: dict[str, object] = {"arch": arch, "mixins": selected}
     jobs, emerge_jobs = hardware.recommend_portage_jobs(hw.cpu_threads, hw.ram_gib) if hw else (2, 2)
     hw_sec: dict[str, object] = {}
     if hw and (cf := _parse_cpu_flags_line(hw.cpu_flags_line)):
         hw_sec["cpu_flags"] = cf
     if hw and hw.video_cards:
         hw_sec["video_cards"] = list(hw.video_cards)
-    hw_sec["make_jobs"], hw_sec["emerge_jobs"] = jobs, emerge_jobs
-    if arch == "amd64":
-        hw_sec["v3"] = bool(use_v3)
-    hw_sec["binhost"] = binhost if use_binpkg else "none"
-    common_uri = _common_gentoo_sync_uri(ctx) if ctx is not None else None
-    git_sync_uri = config.BINHOST_MIRRORS[binhost][2]
-    if (common_uri is not None and git_sync_uri != common_uri) or (common_uri is None and binhost != "official"):
-        hw_sec["gentoo_mirror"] = binhost
+    hw_sec["make_jobs"] = jobs
 
     pkgs = sorted(set(extra_packages) | set(hw_tuning.packages if hw_tuning else ()))
     excl = sorted(set(exclude_packages) - set(pkgs))
@@ -103,7 +96,14 @@ def build_unified_manifest(
     kws: dict[str, str | list[str]] = dict(extra_keywords or {})
     for ov in (o for o in required_ovs if o in config.DISTRO_OVERLAYS):
         kws[f"*/*::{ov}"] = f"~{arch}"
-    pt_sec: dict[str, object] = {}
+    pt_sec: dict[str, object] = {"base_profile": base_profile, "binhost": binhost if use_binpkg else "none"}
+    common_uri = _common_gentoo_sync_uri(ctx) if ctx is not None else None
+    git_sync_uri = config.BINHOST_MIRRORS[binhost][2]
+    if (common_uri is not None and git_sync_uri != common_uri) or (common_uri is None and binhost != "official"):
+        pt_sec["mirror"] = binhost
+    pt_sec["emerge_jobs"] = emerge_jobs
+    if arch == "amd64":
+        pt_sec["v3"] = bool(use_v3)
     if pkgs:
         pt_sec["packages"] = pkgs
     if excl:
@@ -120,6 +120,8 @@ def build_unified_manifest(
         pt_sec["make_conf"] = dict(sorted(extra_make_conf.items()))
     if extra_make_defaults:
         pt_sec["make_defaults"] = dict(sorted(extra_make_defaults.items()))
+    if eselect:
+        pt_sec["eselect"] = dict(sorted(eselect.items()))
 
     sys_svc = dict(services or {})
     for raw_u in (hw_tuning.services if hw_tuning else ()):
@@ -135,8 +137,6 @@ def build_unified_manifest(
     ):
         if vals:
             svc_sec[key] = vals
-    if eselect:
-        svc_sec["eselect"] = dict(sorted(eselect.items()))
 
     net_sec: dict[str, object] = dict(network_cfg or {})
     net_sec["ssh_port"] = ssh_port if (ssh_port != 22 or "ssh_port" not in net_sec) else int(net_sec["ssh_port"])
@@ -155,7 +155,7 @@ def _extract_clone_state(ctx: Context, src_spec: HostSpec, target_name: str) -> 
     src_pt = (src_cfg.get("portage") or {}) if src_uni else {}
     src_kw = dict(src_pt.get("keywords") or {}) if src_uni else {p[0]: (p[1] if len(p) == 2 else p[1:]) for ln in config.read_entries(src_spec.host_dir / "package.accept_keywords/00-overlays") if len(p := ln.split()) >= 2}
     src_mask = list(src_pt.get("mask") or ()) if src_uni else config.read_entries(src_spec.prof_dir / "package.mask")
-    src_es = dict((src_cfg.get("services") or {}).get("eselect") or {}) if src_uni else {p[0]: p[1] for e in config.read_entries(src_spec.host_dir / "eselect") if len(p := e.split(None, 1)) == 2}
+    src_es = dict(src_pt.get("eselect") or {}) if src_uni else {p[0]: p[1] for e in config.read_entries(src_spec.host_dir / "eselect") if len(p := e.split(None, 1)) == 2}
     sys_cfg = dict(src_cfg["system"]) if isinstance(src_cfg.get("system"), dict) else None
     if sys_cfg is not None and "hostname" in sys_cfg:
         sys_cfg["hostname"] = target_name

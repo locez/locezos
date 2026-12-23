@@ -55,20 +55,20 @@ mixins = ["binpkg", "boot-uki", "hardening", "zram", "base", "tools", "dev", "de
 cpu_flags = ["aes", "avx2", "fma3", "sse4_2"]
 video_cards = ["amdgpu", "radeonsi"]
 make_jobs = 16
+
+[portage]
 emerge_jobs = 4
 v3 = true
 binhost = "official"  # official | ustc | tuna | none
-
-[portage]
 packages = ["app-misc/fastfetch", "media-video/mpv"]
 exclude = ["net-misc/telnet-bsd"]
 overlays = { guru = "auto", crossdev = "local" }
 use = { "media-video/mpv" = ["vaapi", "-dvd"] }
 keywords = { "gui-wm/niri::guru" = "~amd64" }
+eselect = { pinentry = "pinentry-qt6" }
 
 [services]
 enable = ["docker.service"]
-eselect = { pinentry = "pinentry-qt6" }
 
 [users.alice]
 groups = ["wheel", "video", "docker"]

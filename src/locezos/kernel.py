@@ -271,11 +271,7 @@ def resolve_ledger_path(ctx: Context | None = None, ledger_path: Path | str | No
         return Path(ledger_path).expanduser()
     if env_dir := os.environ.get("LOCEZOS_STATE_DIR", "").strip():
         return Path(env_dir).expanduser() / "effects.json"
-    if ctx is not None and ctx.etc_manifest_path != Path("/var/lib/locezos/managed-etc.json"):
-        return ctx.etc_manifest_path.parent / "effects.json"
-    if ctx is not None and ctx.portage_dst != config.PORTAGE_DST:
-        return ctx.portage_dst.parent / ".effects.json"
-    return DEFAULT_EFFECTS_LEDGER
+    return ctx.state_file("effects.json") if ctx is not None else DEFAULT_EFFECTS_LEDGER
 
 
 def load_ledger(path: Path) -> dict[str, dict[str, Any]]:

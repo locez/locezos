@@ -35,13 +35,13 @@ def merge_use_flags(existing: list[str], incoming: list[str], *, replace: bool =
 
 def _clean_unified_data(data: dict) -> dict:
     if isinstance(pt := data.get("portage"), dict):
-        for k in ("packages", "exclude", "mask", "overlays", "use", "keywords", "make_conf", "make_defaults", "crossdev"):
+        for k in ("packages", "exclude", "mask", "overlays", "use", "keywords", "make_conf", "make_defaults", "crossdev", "eselect"):
             if k in pt and not pt[k]:
                 del pt[k]
         if not pt:
             del data["portage"]
     if isinstance(sv := data.get("services"), dict):
-        for k in ("enable", "disable", "user_enable", "user_disable", "eselect"):
+        for k in ("enable", "disable", "user_enable", "user_disable"):
             if k in sv and not sv[k]:
                 del sv[k]
         if not sv:

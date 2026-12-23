@@ -58,18 +58,18 @@ def _make_pure_unified_ctx(
     if toml_text is None:
         toml_text = (
             '[host]\narch = "amd64"\nmixins = ["binpkg", "base", "tools", "hardening"]\n\n'
-            '[hardware]\ncpu_flags = ["aes", "avx2"]\nvideo_cards = ["amdgpu", "radeonsi"]\n'
-            'make_jobs = 8\nemerge_jobs = 4\nv3 = true\nbinhost = "ustc"\ngentoo_mirror = "ustc"\n\n'
-            '[portage]\npackages = ["app-editors/neovim", "gui-wm/niri::guru"]\n'
+            '[hardware]\ncpu_flags = ["aes", "avx2"]\nvideo_cards = ["amdgpu", "radeonsi"]\nmake_jobs = 8\n\n'
+            '[portage]\nemerge_jobs = 4\nv3 = true\nbinhost = "ustc"\nmirror = "ustc"\n'
+            'packages = ["app-editors/neovim", "gui-wm/niri::guru"]\n'
             'exclude = ["net-misc/telnet-bsd"]\nmask = ["app-misc/broken"]\n'
             '[portage.overlays]\nguru = "https://github.com/gentoo-mirror/guru.git"\n'
             '[portage.use]\n"media-video/mpv" = ["vaapi", "-dvd"]\n'
             '[portage.keywords]\n"*/*::locez" = "~amd64"\n'
             '[portage.make_conf]\nFEATURES = "candy parallel-fetch"\n'
-            '[portage.make_defaults]\nGRUB_PLATFORMS = "efi-64"\n\n'
+            '[portage.make_defaults]\nGRUB_PLATFORMS = "efi-64"\n'
+            '[portage.eselect]\npinentry = "pinentry-qt6"\n\n'
             '[services]\nenable = ["sshd", "tailscaled.service"]\ndisable = ["fail2ban"]\n'
-            'user_enable = ["pipewire"]\nuser_disable = ["tracker-miner-fs-3"]\n'
-            '[services.eselect]\npinentry = "pinentry-qt6"\n\n'
+            'user_enable = ["pipewire"]\nuser_disable = ["tracker-miner-fs-3"]\n\n'
             '[network]\nssh_port = 2222\nopen_tcp_ports = [443]\n\n'
             '[etc."sysctl.d/99-custom.conf"]\ncontent = "vm.swappiness = 10\\n"\nmode = "0644"\n'
         )
@@ -147,17 +147,18 @@ class TestUnifiedDetectionAndLint(unittest.TestCase):
 
             # Security & schema rejections across every table
             bad = {
-                "host": {"arch": "arm64", "mixins": ["base", "../evil", "base", "ghost"], "base_profile": "../../etc/passwd", "extra": 1},
+                "host": {"arch": "arm64", "mixins": ["base", "../evil", "base", "ghost"], "extra": 1},
                 "hardware": {
                     "cpu_flags": ["aes;rm"],
                     "video_cards": ["amd$gpu"],
                     "make_jobs": True,
+                },
+                "portage": {
+                    "base_profile": "../../etc/passwd",
                     "emerge_jobs": 0,
                     "v3": True,
                     "binhost": "invalid",
-                    "gentoo_mirror": "https://evil.test/x\n[injected]",
-                },
-                "portage": {
+                    "mirror": "https://evil.test/x\n[injected]",
                     "packages": ["-cat/pkg", "*/*"],
                     "exclude": ["-app-misc/mc", "cat/pkg::guru"],
                     "mask": ["*/*"],
@@ -166,13 +167,13 @@ class TestUnifiedDetectionAndLint(unittest.TestCase):
                     "keywords": {"-bad/atom": "~amd64", "app-misc/mc": "bad kw\n"},
                     "make_conf": {"lowercase": "1", "OK_KEY": 'x"; rm -rf / #', "CMD": "$(whoami)", "BT": "`id`", "NL": "a\nb"},
                     "make_defaults": {"BAD_VAL": "foo\x00bar"},
+                    "eselect": {"-bad": "ok", "pinentry": "bad target"},
                 },
                 "services": {
                     "enable": ["-sshd", "foo/bar", "nginx"],
                     "disable": ["nginx.service"],
                     "user_enable": ["pipewire"],
                     "user_disable": ["pipewire.service"],
-                    "eselect": {"-bad": "ok", "pinentry": "bad target"},
                 },
                 "etc": {
                     "/abs.conf": "nope",
@@ -195,16 +196,16 @@ class TestUnifiedDetectionAndLint(unittest.TestCase):
             for needle in (
                 "unknown top-level section [rogue_section]",
                 "[host] unknown key 'extra'",
-                "[host] invalid base_profile",
+                "[portage] invalid base_profile",
                 "[host] invalid mixin name '../evil'",
                 "[host] unknown mixin 'ghost'",
                 "WARN:[host] duplicate mixin 'base'",
                 "[hardware] invalid cpu_flags",
                 "[hardware] invalid make_jobs True",
-                "[hardware] invalid emerge_jobs 0",
-                "[hardware] v3 = true is invalid on arm64",
-                "[hardware] invalid binhost",
-                "[hardware] invalid gentoo_mirror",
+                "[portage] invalid emerge_jobs 0",
+                "[portage] v3 = true is invalid on arm64",
+                "[portage] invalid binhost",
+                "[portage] invalid mirror",
                 "[portage] invalid package atom '-cat/pkg'",
                 "[portage] invalid exclude atom",
                 "[portage.overlays] invalid or reserved overlay name 'gentoo'",
@@ -221,8 +222,8 @@ class TestUnifiedDetectionAndLint(unittest.TestCase):
                 "[services.enable] invalid systemd unit '-sshd'",
                 "[services] unit 'nginx.service' listed in both enable and disable",
                 "[services] unit 'pipewire.service' listed in both user_enable and user_disable",
-                "[services.eselect] invalid module '-bad'",
-                "[services.eselect.pinentry] invalid target",
+                "[portage.eselect] invalid module '-bad'",
+                "[portage.eselect.pinentry] invalid target",
                 "[etc.'/abs.conf'] invalid relative /etc path",
                 "[etc.'../escape.conf'] invalid relative /etc path",
                 "[etc.'dup.conf.tmpl'] duplicate target /etc/dup.conf",
@@ -236,8 +237,8 @@ class TestUnifiedDetectionAndLint(unittest.TestCase):
                 self.assertIn(needle, joined, f"Expected lint message containing {needle!r}")
 
             # emerge_jobs > make_jobs rejected
-            ej_issues = grimoire.lint_unified_manifest({"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4, "emerge_jobs": 8}})
-            self.assertTrue(any("emerge_jobs (8) must be <= make_jobs (4)" in m for _, m in ej_issues))
+            ej_issues = grimoire.lint_unified_manifest({"host": {"arch": "amd64"}, "hardware": {"make_jobs": 4}, "portage": {"emerge_jobs": 8}})
+            self.assertTrue(any("emerge_jobs (8) must be <= [hardware].make_jobs (4)" in m for _, m in ej_issues))
 
     def test_etc_source_symlink_escape_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -339,14 +340,17 @@ class TestCompilationAndSerialization(unittest.TestCase):
     def test_dump_host_toml_lossless_roundtrip_edge_cases(self) -> None:
         sample = {
             "host": {"arch": "amd64", "mixins": ["base", "hardening"]},
-            "hardware": {"cpu_flags": ["aes", "avx2"], "make_jobs": 8, "emerge_jobs": 4, "v3": True},
+            "hardware": {"cpu_flags": ["aes", "avx2"], "make_jobs": 8},
             "portage": {
+                "emerge_jobs": 4,
+                "v3": True,
                 "packages": ["app-editors/neovim"],
                 "use": {"media-video/mpv": ["vaapi", "-dvd"]},
                 "keywords": {"gui-wm/niri::guru": "~amd64", "app-misc/foo": ["~amd64", "**"]},
                 "make_conf": {"FEATURES": "candy"},
+                "eselect": {"pinentry": "pinentry-qt6"},
             },
-            "services": {"enable": ["sshd.service"], "eselect": {"pinentry": "pinentry-qt6"}},
+            "services": {"enable": ["sshd.service"]},
             "system": {"hostname": "starlight", "timezone": "Asia/Tokyo"},
             "users": {"alice": {"groups": ["wheel"], "sudo": "wheel"}},
             "network": {"ssh_port": 2222, "open_tcp_ports": [80, 443]},
@@ -580,7 +584,7 @@ class TestSystemAndPortageUnifiedWiring(unittest.TestCase):
 
             # Now disable binhost & clear keywords/overlay packages -> binrepos.conf & 00-overlays pruned, zz-autounmask preserved!
             data = grimoire.load_host_toml(hdir)
-            data["hardware"]["binhost"] = "none"
+            data["portage"]["binhost"] = "none"
             data["portage"]["packages"] = ["app-editors/neovim"]
             data["portage"].pop("keywords", None)
             (hdir / "host.toml").write_text(grimoire.dump_host_toml(data), encoding="utf-8")
@@ -685,13 +689,13 @@ class TestDistillLegacyHostAndPrune(unittest.TestCase):
             # Distill & verify smart thresholding
             distilled = grimoire.distill_legacy_host(ctx, "legacybox")
             self.assertEqual(grimoire.lint_unified_manifest(distilled, host_dir=hdir), [])
-            self.assertEqual(distilled["host"]["base_profile"], "gentoo:default/linux/amd64/23.0/desktop/plasma/systemd")
+            self.assertEqual(distilled["portage"]["base_profile"], "gentoo:default/linux/amd64/23.0/desktop/plasma/systemd")
             self.assertEqual(distilled["hardware"]["cpu_flags"], ["aes", "avx2"])
             self.assertEqual(distilled["hardware"]["video_cards"], ["amdgpu"])
-            self.assertEqual(distilled["hardware"]["binhost"], "ustc")
-            self.assertTrue(distilled["hardware"]["v3"])
+            self.assertEqual(distilled["portage"]["binhost"], "ustc")
+            self.assertTrue(distilled["portage"]["v3"])
             self.assertEqual(distilled["hardware"]["make_jobs"], 8)
-            self.assertEqual(distilled["hardware"]["emerge_jobs"], 4)
+            self.assertEqual(distilled["portage"]["emerge_jobs"], 4)
             self.assertEqual(distilled["portage"]["make_conf"], {"FEATURES": "candy"})
             self.assertEqual(distilled["system"]["hostname"], "legacybox")
             self.assertEqual(distilled["network"]["ssh_port"], 2222)

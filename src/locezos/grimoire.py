@@ -21,10 +21,10 @@ from .context import Context
 DISTILL_INLINE_MAX_LINES, DISTILL_INLINE_MAX_BYTES = 16, 1024
 _TOP_SECTIONS = ("host", "hardware", "portage", "services", "system", "users", "network", "storage", "etc", "files")
 _KEYS = {k: frozenset(v.split()) for k, v in (
-    ("top", " ".join(_TOP_SECTIONS)), ("host", "arch base_profile mixins"),
-    ("hw", "cpu_flags video_cards input_devices l10n make_jobs emerge_jobs v3 binhost gentoo_mirror"),
-    ("portage", "packages exclude overlays use keywords mask make_conf make_defaults crossdev"),
-    ("svc", "enable disable user_enable user_disable eselect"), ("etc", "content source mode"),
+    ("top", " ".join(_TOP_SECTIONS)), ("host", "arch mixins"),
+    ("hw", "cpu_flags video_cards input_devices make_jobs"),
+    ("portage", "base_profile binhost mirror emerge_jobs v3 l10n packages exclude overlays use keywords mask make_conf make_defaults crossdev eselect"),
+    ("svc", "enable disable user_enable user_disable"), ("etc", "content source mode"),
 )}
 _VALID_BINHOSTS, _VALID_MIRRORS = frozenset({"official", "ustc", "tuna", "none"}), frozenset({"official", "ustc", "tuna"})
 _HW_TOK_RE, _PROF_REF_RE = re.compile(r"^[A-Za-z0-9_+-]+\Z"), re.compile(r"^[A-Za-z0-9_./:-]+\Z")
@@ -82,10 +82,10 @@ def unified_binhost_enabled(host_dir: Path) -> bool:
         return False
     if not is_unified_data(data):
         return False
-    hw = data.get("hardware") if isinstance(data.get("hardware"), dict) else {}
+    pt = data.get("portage") if isinstance(data.get("portage"), dict) else {}
     raw_m = data["host"].get("mixins", ())
     mixins = [str(m) for m in raw_m] if isinstance(raw_m, list) else []
-    binhost = str(hw["binhost"]) if "binhost" in hw else ("official" if "binpkg" in mixins else "none")
+    binhost = str(pt["binhost"]) if "binhost" in pt else ("official" if "binpkg" in mixins else "none")
     return binhost != "none"
 
 def _is_safe_uri(v: object) -> bool:
@@ -134,12 +134,11 @@ def is_allowed_fhs_path(raw: object) -> tuple[str, str] | None:
 
 def _compiled_portage_paths(data: dict[str, Any]) -> set[str]:
     htbl = data.get("host") if isinstance(data.get("host"), dict) else {}
-    hw = data.get("hardware") if isinstance(data.get("hardware"), dict) else {}
     pt = data.get("portage") if isinstance(data.get("portage"), dict) else {}
     raw_m = htbl.get("mixins", ())
     mixins = [str(m) for m in raw_m] if isinstance(raw_m, list) else []
-    binhost = str(hw["binhost"]) if "binhost" in hw else ("official" if "binpkg" in mixins else "none")
-    gm = hw.get("gentoo_mirror")
+    binhost = str(pt["binhost"]) if "binhost" in pt else ("official" if "binpkg" in mixins else "none")
+    gm = pt.get("mirror")
     sync_uri = config.BINHOST_MIRRORS[gm][2] if isinstance(gm, str) and gm in config.BINHOST_MIRRORS else (gm if isinstance(gm, str) and gm else None)
     paths = {"make.conf"}
     if binhost != "none":
@@ -195,10 +194,10 @@ def _check_strlist(val: object, label: str, issues: list[tuple[str, str]]) -> li
         return None
     return val
 
-def _compute_make_conf_defaults(arch: str, hw: dict[str, Any], mixins: list[str]) -> tuple[dict[str, str], str, bool, str | None]:
-    use_v3 = bool(hw.get("v3", False))
-    binhost = str(hw["binhost"]) if "binhost" in hw else ("official" if "binpkg" in mixins else "none")
-    jobs, ejobs, gm = int(hw.get("make_jobs", 2)), int(hw.get("emerge_jobs", min(2, int(hw.get("make_jobs", 2))))), hw.get("gentoo_mirror")
+def _compute_make_conf_defaults(arch: str, hw: dict[str, Any], pt: dict[str, Any], mixins: list[str]) -> tuple[dict[str, str], str, bool, str | None]:
+    use_v3 = bool(pt.get("v3", False))
+    binhost = str(pt["binhost"]) if "binhost" in pt else ("official" if "binpkg" in mixins else "none")
+    jobs, ejobs, gm = int(hw.get("make_jobs", 2)), int(pt.get("emerge_jobs", min(2, int(hw.get("make_jobs", 2))))), pt.get("mirror")
     mirrors, sync_uri = (config.BINHOST_MIRRORS[gm][1], config.BINHOST_MIRRORS[gm][2]) if gm in config.BINHOST_MIRRORS else (config.BINHOST_MIRRORS.get(binhost, config.BINHOST_MIRRORS["official"])[1], str(gm) if gm else None)
     cf = ("-march=x86-64-v3 -O2 -pipe" if (arch == "amd64" and use_v3) else "-O2 -pipe") if binhost != "none" else ("-march=native -O2 -pipe" if arch == "amd64" else "-mcpu=native -O2 -pipe")
     mc = {"COMMON_FLAGS": cf, "CFLAGS": "${COMMON_FLAGS}", "CXXFLAGS": "${COMMON_FLAGS}", "FCFLAGS": "${COMMON_FLAGS}", "FFLAGS": "${COMMON_FLAGS}", "MAKEOPTS": f"-j{jobs} -l{jobs}", "EMERGE_DEFAULT_OPTS": f"--jobs {ejobs} --load-average={jobs} --ask --verbose", "ACCEPT_LICENSE": "*", "GENTOO_MIRRORS": mirrors, "LC_MESSAGES": "C.utf8"}
@@ -222,8 +221,6 @@ def lint_unified_manifest(
             add(("ERROR", f"[host] invalid arch {htbl['arch']!r} (expected {', '.join(config.VALID_ARCHES)})"))
         else:
             arch = htbl["arch"]
-        if "base_profile" in htbl and (not isinstance(bp := htbl["base_profile"], str) or not bp or ".." in bp or not _PROF_REF_RE.match(bp)):
-            add(("ERROR", f"[host] invalid base_profile {htbl['base_profile']!r}"))
         if "mixins" in htbl and (mx := _check_strlist(htbl["mixins"], "[host] mixins", issues)) is not None:
             seen_m: set[str] = set()
             for m in mx:
@@ -235,27 +232,36 @@ def lint_unified_manifest(
                     if m in seen_m:
                         add(("WARN", f"[host] duplicate mixin {m!r}"))
                     seen_m.add(m)
+    eff_mj: int | None = 2
     if "hardware" in data and (hw := _check_tbl(data["hardware"], _KEYS["hw"], "[hardware]", issues)) is not None:
-        for lk in ("cpu_flags", "video_cards", "input_devices", "l10n"):
+        for lk in ("cpu_flags", "video_cards", "input_devices"):
             if lk in hw and (not isinstance(lv := hw[lk], list) or any(not isinstance(x, str) or not _HW_TOK_RE.match(x) for x in lv)):
                 add(("ERROR", f"[hardware] invalid {lk} {hw[lk]!r}"))
-        mj, ej = hw.get("make_jobs"), hw.get("emerge_jobs")
+        mj = hw.get("make_jobs")
         mj_ok = "make_jobs" in hw and not isinstance(mj, bool) and isinstance(mj, int) and mj >= 1
         if "make_jobs" in hw and not mj_ok:
             add(("ERROR", f"[hardware] invalid make_jobs {mj!r} (expected integer >= 1)"))
-        if "emerge_jobs" in hw:
-            if isinstance(ej, bool) or not isinstance(ej, int) or ej < 1:
-                add(("ERROR", f"[hardware] invalid emerge_jobs {ej!r} (expected integer >= 1)"))
-            elif (eff_mj := mj if mj_ok else (2 if "make_jobs" not in hw else None)) is not None and ej > eff_mj:
-                add(("ERROR", f"[hardware] emerge_jobs ({ej}) must be <= make_jobs ({eff_mj})"))
-        if "v3" in hw and (not isinstance(hw["v3"], bool) or (hw["v3"] and arch == "arm64")):
-            add(("ERROR", "[hardware] v3 = true is invalid on arm64" if isinstance(hw["v3"], bool) else f"[hardware] invalid v3 {hw['v3']!r} (expected boolean)"))
-        if "binhost" in hw and (not isinstance(hw["binhost"], str) or hw["binhost"] not in _VALID_BINHOSTS):
-            add(("ERROR", f"[hardware] invalid binhost {hw['binhost']!r}"))
-        if "gentoo_mirror" in hw and (not isinstance(gm := hw["gentoo_mirror"], str) or (gm not in _VALID_MIRRORS and not _is_safe_uri(gm))):
-            add(("ERROR", f"[hardware] invalid gentoo_mirror {hw['gentoo_mirror']!r}"))
+            eff_mj = None
+        elif mj_ok:
+            eff_mj = mj
     if "portage" in data and (pt := _check_tbl(data["portage"], _KEYS["portage"], "[portage]", issues)) is not None:
         reserved = reserved_repos if reserved_repos is not None else frozenset({"DEFAULT", "gentoo", "locezos"})
+        if "base_profile" in pt and (not isinstance(bp := pt["base_profile"], str) or not bp or ".." in bp or not _PROF_REF_RE.match(bp)):
+            add(("ERROR", f"[portage] invalid base_profile {pt['base_profile']!r}"))
+        if "binhost" in pt and (not isinstance(pt["binhost"], str) or pt["binhost"] not in _VALID_BINHOSTS):
+            add(("ERROR", f"[portage] invalid binhost {pt['binhost']!r}"))
+        if "mirror" in pt and (not isinstance(gm := pt["mirror"], str) or (gm not in _VALID_MIRRORS and not _is_safe_uri(gm))):
+            add(("ERROR", f"[portage] invalid mirror {pt['mirror']!r}"))
+        if "emerge_jobs" in pt:
+            ej = pt["emerge_jobs"]
+            if isinstance(ej, bool) or not isinstance(ej, int) or ej < 1:
+                add(("ERROR", f"[portage] invalid emerge_jobs {ej!r} (expected integer >= 1)"))
+            elif eff_mj is not None and ej > eff_mj:
+                add(("ERROR", f"[portage] emerge_jobs ({ej}) must be <= [hardware].make_jobs ({eff_mj})"))
+        if "v3" in pt and (not isinstance(pt["v3"], bool) or (pt["v3"] and arch == "arm64")):
+            add(("ERROR", "[portage] v3 = true is invalid on arm64" if isinstance(pt["v3"], bool) else f"[portage] invalid v3 {pt['v3']!r} (expected boolean)"))
+        if "l10n" in pt and (not isinstance(lv := pt["l10n"], list) or any(not isinstance(x, str) or not _HW_TOK_RE.match(x) for x in lv)):
+            add(("ERROR", f"[portage] invalid l10n {pt['l10n']!r}"))
         if "packages" in pt and (pv := _check_strlist(pt["packages"], "[portage] packages", issues)) is not None:
             issues.extend(("ERROR", f"[portage] invalid package atom {it!r}") for it in pv for _, sep, ov in [it.partition("::")] if it.startswith("-") or "*" in it or not config.ATOM_RE.match(it) or (sep and not config.REPO_NAME_RE.match(ov)))
         for lk in ("exclude", "mask"):
@@ -269,6 +275,12 @@ def lint_unified_manifest(
                     add(("ERROR", f"[portage.overlays.{nm}] invalid URI {uri!r}"))
         if "crossdev" in pt and (cd := _check_strlist(pt["crossdev"], "[portage] crossdev", issues)) is not None:
             issues.extend(("ERROR", f"[portage] invalid crossdev entry {c!r}") for c in cd if not is_safe_crossdev_arg(c))
+        if "eselect" in pt and (es := _check_tbl(pt["eselect"], None, "[portage.eselect]", issues)) is not None:
+            for mod, tgt in es.items():
+                if not isinstance(mod, str) or not _ES_MOD_RE.match(mod):
+                    add(("ERROR", f"[portage.eselect] invalid module {mod!r}"))
+                if not isinstance(tgt, str) or not _ES_TGT_RE.match(tgt):
+                    add(("ERROR", f"[portage.eselect.{mod}] invalid target {tgt!r}"))
         if "use" in pt and (ut := _check_tbl(pt["use"], None, "[portage.use]", issues)) is not None:
             for a, fls in ut.items():
                 if not isinstance(a, str) or a.startswith("-") or "*" in a or ":" in a or not config.ATOM_RE.match(a):
@@ -289,17 +301,19 @@ def lint_unified_manifest(
                         add(("ERROR", f"[portage.{mk}] invalid variable name {k!r}"))
                     if not _is_safe_make_val(v):
                         add(("ERROR", f"[portage.{mk}.{k}] unsafe or non-string value {v!r}"))
-        if isinstance(hw_tbl := data.get("hardware"), dict) and isinstance(md_tbl := pt.get("make_defaults"), dict):
-            for hk, mkeys in (
-                ("cpu_flags", ("CPU_FLAGS_X86", "CPU_FLAGS_ARM")),
-                ("video_cards", ("VIDEO_CARDS",)),
-                ("input_devices", ("INPUT_DEVICES",)),
-                ("l10n", ("L10N",)),
-            ):
-                if hw_tbl.get(hk):
-                    for mkey in mkeys:
-                        if mkey in md_tbl:
-                            add(("WARN", f"[portage.make_defaults.{mkey}] duplicates [hardware].{hk} — declare hardware flags only in [hardware]"))
+        if isinstance(md_tbl := pt.get("make_defaults"), dict):
+            if isinstance(hw_tbl := data.get("hardware"), dict):
+                for hk, mkeys in (
+                    ("cpu_flags", ("CPU_FLAGS_X86", "CPU_FLAGS_ARM")),
+                    ("video_cards", ("VIDEO_CARDS",)),
+                    ("input_devices", ("INPUT_DEVICES",)),
+                ):
+                    if hw_tbl.get(hk):
+                        for mkey in mkeys:
+                            if mkey in md_tbl:
+                                add(("WARN", f"[portage.make_defaults.{mkey}] duplicates [hardware].{hk} — declare hardware flags only in [hardware]"))
+            if pt.get("l10n") and "L10N" in md_tbl:
+                add(("WARN", "[portage.make_defaults.L10N] duplicates [portage].l10n — declare L10N only in [portage].l10n"))
     if "services" in data and (sv := _check_tbl(data["services"], _KEYS["svc"], "[services]", issues)) is not None:
         sets: dict[str, set[str]] = {}
         for sk in ("enable", "disable", "user_enable", "user_disable"):
@@ -312,12 +326,6 @@ def lint_unified_manifest(
                         sets[sk].add(nu) if (nu := _norm_unit(ru)) is not None else add(("ERROR", f"[services.{sk}] invalid systemd unit {ru!r}"))
         for ek, dk in (("enable", "disable"), ("user_enable", "user_disable")):
             issues.extend(("ERROR", f"[services] unit {u!r} listed in both {ek} and {dk}") for u in sorted(sets.get(ek, set()) & sets.get(dk, set())))
-        if "eselect" in sv and (es := _check_tbl(sv["eselect"], None, "[services.eselect]", issues)) is not None:
-            for mod, tgt in es.items():
-                if not isinstance(mod, str) or not _ES_MOD_RE.match(mod):
-                    add(("ERROR", f"[services.eselect] invalid module {mod!r}"))
-                if not isinstance(tgt, str) or not _ES_TGT_RE.match(tgt):
-                    add(("ERROR", f"[services.eselect.{mod}] invalid target {tgt!r}"))
     compiled_portage = _compiled_portage_paths(data)
     seen_fhs: dict[str, str] = {}
 
@@ -484,7 +492,7 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
     arch, hw, pt = str(htbl["arch"]), data.get("hardware") or {}, data.get("portage") or {}
     mixins = list(dict.fromkeys(str(m) for m in htbl.get("mixins", ())))
     mrefs = [(f"{ctx.garden_repo_name}:mixins/{m}" if (ctx.garden_root / "profiles/mixins" / m).is_dir() else f"{ctx.repo_dst.name}:mixins/{m}") if ctx.is_split_garden else f"../../mixins/{m}" for m in mixins]
-    pfiles: dict[str, bytes] = {"parent": ("\n".join([hdr, str(htbl.get("base_profile") or config.BASE_PROFILE[arch]), *mrefs]) + "\n").encode("utf-8")}
+    pfiles: dict[str, bytes] = {"parent": ("\n".join([hdr, str(pt.get("base_profile") or config.BASE_PROFILE[arch]), *mrefs]) + "\n").encode("utf-8")}
     atoms, imp_kw = [f"-{ex}" for ex in (pt.get("exclude") or ())], []
     for it in pt.get("packages") or ():
         atom, _, ov = it.partition("::")
@@ -492,14 +500,19 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
         if ov and ov != "gentoo":
             imp_kw.append((atom, ov))
     pfiles["packages"] = ("\n".join([hdr, *sorted(set(atoms))]) + "\n").encode("utf-8")
-    md = {**({"CPU_FLAGS_X86" if arch == "amd64" else "CPU_FLAGS_ARM": "-* " + " ".join(hw["cpu_flags"])} if hw.get("cpu_flags") else {}), **{mk: "-* " + " ".join(hw[hk]) for hk, mk in (("video_cards", "VIDEO_CARDS"), ("input_devices", "INPUT_DEVICES"), ("l10n", "L10N")) if hw.get(hk)}, **dict(sorted((pt.get("make_defaults") or {}).items()))}
+    md = {
+        **({"CPU_FLAGS_X86" if arch == "amd64" else "CPU_FLAGS_ARM": "-* " + " ".join(hw["cpu_flags"])} if hw.get("cpu_flags") else {}),
+        **{mk: "-* " + " ".join(hw[hk]) for hk, mk in (("video_cards", "VIDEO_CARDS"), ("input_devices", "INPUT_DEVICES")) if hw.get(hk)},
+        **({"L10N": "-* " + " ".join(pt["l10n"])} if pt.get("l10n") else {}),
+        **dict(sorted((pt.get("make_defaults") or {}).items())),
+    }
     pfiles["make.defaults"] = ("\n".join([hdr, *(f'{k}="{v}"' for k, v in md.items())]) + "\n").encode("utf-8")
     if use_m := pt.get("use"):
         pfiles["package.use"] = ("\n".join([hdr, *(f"{a} {' '.join(_dedup_use(f))}" for a, f in sorted(use_m.items()))]) + "\n").encode("utf-8")
     if mask_l := pt.get("mask"):
         pfiles["package.mask"] = ("\n".join([hdr, *sorted(set(mask_l))]) + "\n").encode("utf-8")
 
-    mc, binhost, use_v3, sync_uri = _compute_make_conf_defaults(arch, hw, mixins)
+    mc, binhost, use_v3, sync_uri = _compute_make_conf_defaults(arch, hw, pt, mixins)
     extra_mc = pt.get("make_conf") or {}
     mc = {**{k: extra_mc.get(k, v) for k, v in mc.items()}, **{k: v for k, v in sorted(extra_mc.items()) if k not in mc}}
     port_f: dict[str, bytes] = {"make.conf": ("\n".join([hdr, f"# Compiler & Parallelism ({host_name} · {'x86_64' if arch == 'amd64' else 'aarch64'})", *(f'{k}="{v}"' for k, v in mc.items())]) + "\n").encode("utf-8")}
@@ -548,7 +561,7 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
         port_f,
         extract_service_entries(data, user=False),
         extract_service_entries(data, user=True),
-        dict(sorted(((data.get("services") or {}).get("eselect") or {}).items())),
+        dict(sorted(((data.get("portage") or {}).get("eselect") or {}).items())),
         inline_etc,
         f"{arch:<7} hosts/{host_name:<15} exp",
         frozenset(etc_tmpls),
@@ -719,8 +732,10 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
     base_prof = next((ln for ln in plines if "mixins/" not in ln), "")
     mixins = list(dict.fromkeys(ln.split("mixins/", 1)[1] for ln in plines if "mixins/" in ln))
     arch = next((p[0] for ln in config.read_entries(ctx.garden_root / "profiles/profiles.desc") if len(p := ln.split()) >= 2 and p[1] == f"hosts/{host_name}" and p[0] in config.VALID_ARCHES), None) or next((a for a in config.VALID_ARCHES if f"/{a}/" in base_prof), "amd64")
-    host_sec: dict[str, Any] = {"arch": arch, **({"base_profile": base_prof} if base_prof and base_prof != config.BASE_PROFILE[arch] else {}), "mixins": mixins}
-    hw_sec, pt_sec, extra_md = {}, {}, {}
+    host_sec: dict[str, Any] = {"arch": arch, "mixins": mixins}
+    hw_sec: dict[str, Any] = {}
+    pt_sec: dict[str, Any] = {"base_profile": base_prof} if base_prof and base_prof != config.BASE_PROFILE[arch] else {}
+    extra_md: dict[str, str] = {}
     for k, v in _parse_shell_vars(pdir / "make.defaults").items():
         parts = v.split()
         if k in ("CPU_FLAGS_X86", "CPU_FLAGS_ARM"):
@@ -728,8 +743,11 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
             if toks and all(_HW_TOK_RE.match(x) for x in toks):
                 hw_sec["cpu_flags"] = toks
                 continue
-        elif k in ("VIDEO_CARDS", "INPUT_DEVICES", "L10N") and parts[:1] == ["-*"] and (t := parts[1:]) and all(_HW_TOK_RE.match(x) for x in t):
+        elif k in ("VIDEO_CARDS", "INPUT_DEVICES") and parts[:1] == ["-*"] and (t := parts[1:]) and all(_HW_TOK_RE.match(x) for x in t):
             hw_sec[k.lower()] = t
+            continue
+        elif k == "L10N" and parts[:1] == ["-*"] and (t := parts[1:]) and all(_HW_TOK_RE.match(x) for x in t):
+            pt_sec["l10n"] = t
             continue
         if _is_safe_make_val(v):
             extra_md[k] = v
@@ -752,17 +770,17 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
             for kv in _parse_ini_sections(cf).values():
                 if u := kv.get("sync-uri", ""):
                     if m := next((nm for nm, (bu, _, _) in config.BINHOST_MIRRORS.items() if u.startswith(bu)), None):
-                        hw_sec["binhost"] = m
+                        pt_sec["binhost"] = m
                     if "/x86-64-v3" in u and arch == "amd64":
-                        hw_sec["v3"] = True
+                        pt_sec["v3"] = True
     elif "binpkg" in mixins:
-        hw_sec["binhost"] = "none"
+        pt_sec["binhost"] = "none"
     ovs: dict[str, str] = {}
     for cf in (sorted((hdir / "repos.conf").glob("*.conf")) if (hdir / "repos.conf").is_dir() else ()):
         for sec, kv in _parse_ini_sections(cf).items():
             if u := kv.get("sync-uri", ""):
                 if sec == "gentoo":
-                    hw_sec["gentoo_mirror"] = next((m for m, (_, _, gu) in config.BINHOST_MIRRORS.items() if gu == u), u)
+                    pt_sec["mirror"] = next((m for m, (_, _, gu) in config.BINHOST_MIRRORS.items() if gu == u), u)
                 elif sec not in ctx.reserved_repos and config.REPO_NAME_RE.match(sec) and _is_safe_uri(u):
                     ovs[sec] = u
             elif (
@@ -780,10 +798,10 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
     if (m := re.search(r"(?:-j\s*|--jobs[= ])(\d+)", mc_vars.get("MAKEOPTS", ""))) and (j := int(m.group(1))) >= 1:
         hw_sec["make_jobs"] = j
     if (m := re.search(r"--jobs[= ](\d+)", mc_vars.get("EMERGE_DEFAULT_OPTS", ""))) and (ej := int(m.group(1))) >= 1 and ej <= hw_sec.get("make_jobs", 2):
-        hw_sec["emerge_jobs"] = ej
+        pt_sec["emerge_jobs"] = ej
     if "-march=x86-64-v3" in mc_vars.get("COMMON_FLAGS", "") and arch == "amd64":
-        hw_sec["v3"] = True
-    std_mc, _, _, _ = _compute_make_conf_defaults(arch, hw_sec, mixins)
+        pt_sec["v3"] = True
+    std_mc, _, _, _ = _compute_make_conf_defaults(arch, hw_sec, pt_sec, mixins)
     if extra_mc := {k: v for k, v in sorted(mc_vars.items()) if std_mc.get(k) != v and _is_safe_make_val(v)}:
         pt_sec["make_conf"] = extra_mc
     kw_files = [p for p in sorted((hdir / "package.accept_keywords").rglob("*")) if p.is_file() and p.name != "zz-autounmask"] if (hdir / "package.accept_keywords").is_dir() else []
@@ -792,14 +810,14 @@ def distill_legacy_host(ctx: Context, host_name: str) -> dict[str, Any]:
     kw_m = {p[0]: (p[1] if len(p) == 2 else p[1:]) for kf in kw_files for ln in config.read_entries(kf) if len(p := ln.split()) >= 2}
     if kw_m:
         pt_sec["keywords"] = dict(sorted(kw_m.items()))
+    if es := {p[0]: p[1] for e in config.read_entries(hdir / "eselect") if len(p := e.split(None, 1)) == 2}:
+        pt_sec["eselect"] = dict(sorted(es.items()))
     svc_sec: dict[str, Any] = {}
     for fn, ek, dk in (("services", "enable", "disable"), ("user-services", "user_enable", "user_disable")):
         smap = {nu: raw.startswith("-") for raw in config.read_entries(hdir / fn) if (nu := _norm_unit(raw[1:] if raw.startswith("-") else raw))}
         for k, vals in ((ek, [u for u, d in smap.items() if not d]), (dk, [u for u, d in smap.items() if d])):
             if vals:
                 svc_sec[k] = vals
-    if es := {p[0]: p[1] for e in config.read_entries(hdir / "eselect") if len(p := e.split(None, 1)) == 2}:
-        svc_sec["eselect"] = dict(sorted(es.items()))
     etc_sec: dict[str, Any] = {}
     if (ed := hdir / "etc").is_dir():
         for fp in sorted(p for p in ed.rglob("*") if p.is_file() and not p.is_symlink()):
