@@ -20,7 +20,7 @@
 
 - **Pure Gentoo, Single File** — Define a whole host in `hosts/<host>/host.toml`; compiled on demand into native Portage profiles with zero generated clutter and zero lock-in.
 - **Reversible Convergence** — Git is the sole source of truth (`git revert && locezos bloom`). A Cordis-inspired microkernel (`kernel.py`) converges additions **and** deletions across `/etc`, `/etc/portage`, `/boot/loader`, `/usr/local`, systemd, and `veil` secrets while protecting hand edits, vendor presets, and active remote sessions.
-- **Composable & Fast** — 24 mixins + 6 presets (signed `binpkg`, UKI boot, Niri / Hyprland / Plasma, hardening, Tailscale, ZRAM, Flatpak, Distrobox), zero dependencies, `~12ms` shell completion.
+- **Composable & Fast** — 23 mixins + 6 presets (signed `binpkg`, UKI boot, Niri / Hyprland / Plasma, hardening, Tailscale, ZRAM, Flatpak, Distrobox), zero dependencies, `~12ms` shell completion.
 - **AI-Native & Shareable** — Built-in Agent Skills (`skills/`), `status context --json`, `doctor verify`, `age`-encrypted `veil` secrets, SSH `garden deploy`, and sanitized `garden export`.
 
 ---
@@ -125,7 +125,7 @@ locezos garden [status|doctor|bloom|update|clone|link|deploy|export|migrate]
 - **Presets** (`profiles/presets.toml`): `server` · `desktop` · `desktop-niri` · `desktop-hyprland` · `workstation` · `minimal`
 - **Core mixins**: `binpkg` · `boot-uki` · `hardening` · `zram` · `base` · `tools` · `gentoo-dev` · `dev` · `containers` · `distrobox` · `tailscale` · `embedded`
 - **Desktop mixins**: `desktop-plasma` · `cjk` · `media` · `flatpak`
-- **Overlay mixins**: `desktop-niri` (`+guru`) · `desktop-hyprland` (`+hyproverlay`) · `ai` · `input` · `im` · `streaming` · `gaming` (`+steam-overlay`) · `tsshd`
+- **Overlay mixins**: `desktop-niri` (`+guru`) · `desktop-hyprland` (`+hyproverlay`) · `ai` · `input` · `im` · `streaming` · `gaming` (`+steam-overlay`)
 
 Run `locezos mix list` to inspect all mixins and personal garden overrides (reference garden: [`locez/locezos-blooms`](https://github.com/locez/locezos-blooms)).
 

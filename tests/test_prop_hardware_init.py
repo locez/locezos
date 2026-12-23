@@ -323,8 +323,8 @@ class TestPropHardwareAndInit(unittest.TestCase):
             self.assertEqual((hdir / "binrepos.conf").is_dir(), not no_binpkg)
             # repos.conf/gentoo.conf override present iff mirror sync URI differs from common USTC URI (B31, B71)
             self.assertEqual((hdir / "repos.conf" / "gentoo.conf").is_file(), binhost != "ustc")
-            # 00-overlays written iff preset includes a distro overlay mixin (server has tsshd->locez; minimal/desktop pure) (B47)
-            self.assertEqual((hdir / "package.accept_keywords" / "00-overlays").is_file(), preset == "server")
+            # 00-overlays is omitted for pure ::gentoo core presets (server/minimal/desktop) (B47)
+            self.assertFalse((hdir / "package.accept_keywords" / "00-overlays").exists())
             # host.toml written iff ssh_port != 22
             self.assertEqual((hdir / "host.toml").is_file(), ssh_port != 22)
 

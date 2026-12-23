@@ -1673,13 +1673,13 @@ class TestModernOSInvariants(unittest.TestCase):
         self.assertIn("--single-file", export_opts)
         self.assertNotIn("--no-lock", export_opts)
 
-        # 3. Exactly 24 upstream mixins & 6 presets passing strict lint + tailscale UDP 41641 auto-open
+        # 3. Exactly 23 upstream mixins & 6 presets passing strict lint + tailscale UDP 41641 auto-open
         real_ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
         up_mixins = mixins.discover_mixins(real_ctx)
-        self.assertEqual(len(up_mixins), 24)
+        self.assertEqual(len(up_mixins), 23)
         self.assertEqual(sum(m.tier == "core" and not m.overlays for m in up_mixins.values()), 12)
         self.assertEqual(sum(m.tier == "desktop" and not m.overlays for m in up_mixins.values()), 4)
-        self.assertEqual(sum(m.tier == "extra" and bool(m.overlays) for m in up_mixins.values()), 8)
+        self.assertEqual(sum(m.tier == "extra" and bool(m.overlays) for m in up_mixins.values()), 7)
         self.assertEqual(mixins.lint_repo(real_ctx, config.REPO_ROOT, is_upstream=True), [])
 
         presets, _ = config.load_presets(config.REPO_ROOT, config.REPO_ROOT)

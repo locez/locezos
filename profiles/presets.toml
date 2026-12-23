@@ -2,8 +2,8 @@
 # Personal gardens may add or override presets in `<garden>/profiles/presets.toml`.
 
 [server]
-mixins = ["binpkg", "base", "tools", "hardening", "tsshd"]
-summary = "VPS & headless servers: signed binpkg, modern CLI, hardening, tsshd & BBR"
+mixins = ["binpkg", "base", "tools", "hardening"]
+summary = "VPS & headless servers: signed binpkg, modern CLI, hardening & BBR"
 
 [desktop]
 mixins = ["binpkg", "base", "tools", "dev", "desktop-plasma", "media"]
