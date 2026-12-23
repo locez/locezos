@@ -24,8 +24,4 @@ if [ -z "${LOCEZOS_NO_SHELL_INIT:-}" ]; then
         export FZF_DEFAULT_COMMAND="fd --type f --hidden --exclude .git"
         [ -z "${FZF_CTRL_T_COMMAND:-}" ] && export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
     fi
-
-    if [ -z "${STARSHIP_CONFIG:-}" ] && [ ! -f "$HOME/.config/starship.toml" ] && [ -f /etc/locezos/starship.toml ]; then
-        export STARSHIP_CONFIG=/etc/locezos/starship.toml
-    fi
 fi

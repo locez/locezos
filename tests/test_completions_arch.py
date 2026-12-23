@@ -369,7 +369,6 @@ class TestCliSchemaLintAndArchitecture(unittest.TestCase):
             self.assertTrue(txt.startswith("---\n"), f"Skill {skill_name} missing YAML frontmatter")
             self.assertIn(f"name: {skill_name}\n", txt)
             self.assertIn("description:", txt)
-        tomllib.loads((config.REPO_ROOT / "hosts" / "common" / "etc" / "locezos" / "starship.toml").read_text(encoding="utf-8"))
         json.loads((config.REPO_ROOT / "hosts" / "common" / "etc" / "locezos" / "fastfetch.jsonc").read_text(encoding="utf-8"))
         ET.fromstring((config.REPO_ROOT / "profiles" / "mixins" / "desktop-plasma" / "etc" / "fonts" / "local.conf").read_text(encoding="utf-8"))
         if shutil.which("fish"):

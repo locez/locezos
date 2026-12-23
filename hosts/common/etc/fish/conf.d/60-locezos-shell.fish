@@ -42,11 +42,7 @@ if status is-interactive; and not set -q LOCEZOS_NO_SHELL_INIT
         fzf --fish 2>/dev/null | source
     end
 
-    # Sakura Starship theme only if user hasn't provided their own starship.toml
     if type -q starship
-        if not set -q STARSHIP_CONFIG; and not test -f "$HOME/.config/starship.toml"; and test -f /etc/locezos/starship.toml
-            set -gx STARSHIP_CONFIG /etc/locezos/starship.toml
-        end
         starship init fish | source
     end
 
