@@ -395,10 +395,8 @@ class TestCompilationAndSerialization(unittest.TestCase):
         # Long semantic lists format one item per line with trailing commas
         self.assertIn('packages = [\n  "app-admin/eclean-kernel",\n  "sys-apps/zram-generator",\n', dumped)
         self.assertIn('mixins = [\n  "base",\n  "tsshd",\n', dumped)
-        # Long cpu_flags wraps into readable <=80-col rows
-        cpu_blk = dumped.split("cpu_flags = [\n", 1)[1].split("\n]", 1)[0]
-        self.assertGreaterEqual(len(cpu_blk.splitlines()), 2)
-        self.assertTrue(all(len(ln) <= 80 for ln in cpu_blk.splitlines()))
+        # Long cpu_flags formats uniformly one item per line like every other long array
+        self.assertIn('cpu_flags = [\n  "aes",\n  "avx",\n  "avx2",\n', dumped)
 
 
 class TestSystemAndPortageUnifiedWiring(unittest.TestCase):
