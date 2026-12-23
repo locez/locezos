@@ -558,11 +558,24 @@ def compile_host_manifest(ctx: Context, host_name: str, data: dict[str, Any], *,
     )
 
 
+@dataclass(frozen=True, slots=True)
+class TomlStyle:
+    """Field-agnostic canonical TOML formatting specification."""
+
+    indent: int = 2
+    max_width: int = 80
+    trailing_comma: bool = True
+
+
+DEFAULT_TOML_STYLE = TomlStyle()
+
 def _toml_bstr(s: str) -> str:
     return '"' + "".join(_TOML_ESC.get(c, f"\\u{ord(c):04x}" if ord(c) < 0x20 or ord(c) == 0x7F else c) for c in s) + '"'
 
 def _toml_str(s: str) -> str:
     if "\n" in s and "\r" not in s and not any((ord(c) < 0x20 and c not in ("\n", "\t")) or ord(c) == 0x7F for c in s):
+        if "\\" in s and "'''" not in s and not s.endswith("'"):
+            return f"'''\n{s}'''"
         esc = re.sub(r'"{3,}|"+\Z', lambda m: '\\"' * len(m.group(0)), s.replace("\\", "\\\\"))
         return f'"""\n{esc}"""'
     return _toml_bstr(s)
@@ -570,42 +583,42 @@ def _toml_str(s: str) -> str:
 def _toml_key(k: object) -> str:
     return sk if _TOML_KEY_RE.match(sk := str(k)) else _toml_bstr(sk)
 
-_TOML_LINE_WIDTH = 80
-
-def _toml_list(items: list[Any], *, key_prefix: int = 0) -> str:
-    if not items:
-        return "[]"
-    rendered = [_toml_val(x) for x in items]
-    inline = "[" + ", ".join(rendered) + "]"
-    if len(inline) + key_prefix <= _TOML_LINE_WIDTH and all("\n" not in r for r in rendered):
-        return inline
-    return "[\n" + "\n".join(f"  {r}," for r in rendered) + "\n]"
-
-def _toml_val(v: object) -> str:
+def _toml_val(v: object, *, style: TomlStyle = DEFAULT_TOML_STYLE, depth: int = 0, col: int = 0) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
         return str(v)
     if isinstance(v, list):
-        return "[" + ", ".join(_toml_val(x) for x in v) + "]"
-    return ("{ " + ", ".join(f"{_toml_key(k)} = {_toml_val(x)}" for k, x in v.items()) + " }") if isinstance(v, dict) else (v.isoformat() if hasattr(v, "isoformat") else _toml_str(str(v)))
+        if not v:
+            return "[]"
+        if all(not isinstance(x, (list, dict)) for x in v):
+            flat = [_toml_val(x, style=style, depth=depth + 1) for x in v]
+            inline = "[" + ", ".join(flat) + "]"
+            if col + len(inline) <= style.max_width and all("\n" not in r for r in flat):
+                return inline
+        pad, end_pad = " " * (style.indent * (depth + 1)), " " * (style.indent * depth)
+        rendered = [_toml_val(x, style=style, depth=depth + 1, col=len(pad)) for x in v]
+        rows = [f"{pad}{r}{',' if (style.trailing_comma or i < len(rendered) - 1) else ''}" for i, r in enumerate(rendered)]
+        return f"[\n" + "\n".join(rows) + f"\n{end_pad}]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_val(x, style=style, depth=depth)}" for k, x in v.items()) + " }"
+    return v.isoformat() if hasattr(v, "isoformat") else _toml_str(str(v))
 
-def _emit_table(lines: list[str], prefix: str, tbl: dict[str, Any], *, order: tuple[str, ...] = ()) -> None:
+def _emit_table(lines: list[str], prefix: str, tbl: dict[str, Any], *, order: tuple[str, ...] = (), style: TomlStyle = DEFAULT_TOML_STYLE) -> None:
     keys = [*(k for k in order if k in tbl), *(k for k in tbl if k not in order)]
     scalars, subs = [(k, tbl[k]) for k in keys if not isinstance(tbl[k], dict)], [(k, tbl[k]) for k in keys if isinstance(tbl[k], dict)]
     if prefix and (scalars or not subs):
         lines.extend([*([""] if lines and lines[-1] else []), f"[{prefix}]"])
     for k, v in scalars:
         tk = _toml_key(k)
-        val_s = _toml_list(v, key_prefix=len(tk) + 3) if isinstance(v, list) else _toml_val(v)
-        lines.append(f"{tk} = {val_s}")
+        lines.append(f"{tk} = {_toml_val(v, style=style, depth=0, col=len(tk) + 3)}")
     for k, v in subs:
-        _emit_table(lines, f"{prefix}.{_toml_key(k)}" if prefix else _toml_key(k), v)
+        _emit_table(lines, f"{prefix}.{_toml_key(k)}" if prefix else _toml_key(k), v, style=style)
 
-def dump_host_toml(data: dict[str, Any]) -> str:
-    """Losslessly and deterministically serialize a unified host.toml dict to readable TOML."""
+def dump_host_toml(data: dict[str, Any], *, style: TomlStyle = DEFAULT_TOML_STYLE) -> str:
+    """Losslessly and deterministically serialize a unified host.toml dict using canonical TomlStyle."""
     lines: list[str] = []
-    _emit_table(lines, "", data, order=_TOP_SECTIONS)
+    _emit_table(lines, "", data, order=_TOP_SECTIONS, style=style)
     text = "\n".join(lines).rstrip("\n") + "\n"
     if tomllib.loads(text) != data:
         raise ValueError("TOML serialization round-trip verification failed")

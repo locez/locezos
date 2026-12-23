@@ -363,7 +363,13 @@ class TestCompilationAndSerialization(unittest.TestCase):
         self.assertEqual(tomllib.loads(dumped), sample)
         self.assertEqual(grimoire.dump_host_toml(tomllib.loads(dumped)), dumped)
 
-    def test_dump_host_toml_formats_long_arrays_multiline(self) -> None:
+    def test_dump_host_toml_canonical_style_field_agnostic_and_recursive(self) -> None:
+        items = [f"item-{i:02d}-value" for i in range(8)]
+        # Field-agnostic: identical array under any two equal-length keys formats identically
+        a = grimoire.dump_host_toml({"host": {"alpha_key": items}})
+        b = grimoire.dump_host_toml({"host": {"omega_key": items}})
+        self.assertEqual(a.replace("alpha_key", "X"), b.replace("omega_key", "X"))
+
         sample = {
             "host": {
                 "arch": "amd64",
@@ -373,7 +379,6 @@ class TestCompilationAndSerialization(unittest.TestCase):
                 "cpu_flags": [
                     "aes", "avx", "avx2", "avx512_bf16", "avx512_bitalg", "avx512_vbmi2",
                     "avx512_vnni", "avx512bw", "avx512cd", "avx512dq", "avx512f", "bmi1",
-                    "bmi2", "f16c", "fma3", "mmx", "mmxext", "pclmul", "popcnt", "sse4_2",
                 ],
                 "video_cards": ["amdgpu", "nvidia"],
             },
@@ -385,18 +390,31 @@ class TestCompilationAndSerialization(unittest.TestCase):
                     "sys-kernel/xanmod-sources",
                     "x11-drivers/nvidia-drivers",
                 ],
+                "nested": [["a", "b"], ["c", "d"]],
+            },
+            "etc": {
+                "regex.conf": {"content": "pattern = ^foo\\d+\\s+bar$\nnext = ok\n"},
             },
         }
         dumped = grimoire.dump_host_toml(sample)
         self.assertEqual(tomllib.loads(dumped), sample)
         self.assertEqual(grimoire.dump_host_toml(tomllib.loads(dumped)), dumped)
-        # Short arrays stay compact on a single line
+        # Short scalar arrays stay single-line; >80-col arrays expand uniformly with 2-space indent + trailing comma
         self.assertIn('video_cards = ["amdgpu", "nvidia"]', dumped)
-        # Long semantic lists format one item per line with trailing commas
         self.assertIn('packages = [\n  "app-admin/eclean-kernel",\n  "sys-apps/zram-generator",\n', dumped)
         self.assertIn('mixins = [\n  "base",\n  "tsshd",\n', dumped)
-        # Long cpu_flags formats uniformly one item per line like every other long array
         self.assertIn('cpu_flags = [\n  "aes",\n  "avx",\n  "avx2",\n', dumped)
+        # Nested arrays expand recursively rather than jamming onto one line
+        self.assertIn('nested = [\n  ["a", "b"],\n  ["c", "d"],\n]', dumped)
+        # Multiline strings containing backslashes use clean literal ''' quotes (no double-escaping)
+        self.assertIn("content = '''\npattern = ^foo\\d+\\s+bar$\nnext = ok\n'''", dumped)
+        # Custom TomlStyle controls width, indent, and trailing comma cleanly
+        narrow = grimoire.dump_host_toml(
+            {"hardware": {"video_cards": ["amdgpu", "nvidia"]}},
+            style=grimoire.TomlStyle(indent=4, max_width=20, trailing_comma=False),
+        )
+        self.assertEqual(narrow, '[hardware]\nvideo_cards = [\n    "amdgpu",\n    "nvidia"\n]\n')
+        self.assertEqual(tomllib.loads(narrow), {"hardware": {"video_cards": ["amdgpu", "nvidia"]}})
 
 
 class TestSystemAndPortageUnifiedWiring(unittest.TestCase):
