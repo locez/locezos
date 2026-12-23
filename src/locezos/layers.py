@@ -13,7 +13,7 @@ import subprocess
 import tomllib
 from typing import Callable
 
-from . import config, grimoire, kernel, portage, realm, system, ui, veil
+from . import config, grimoire, kernel, pacman, portage, realm, system, ui, veil
 from .context import Context, EselectStatus, EtcChange, HostSpec, KernelStatus, ServiceStatus
 
 DEFAULT_SERVICES_MANIFEST = Path("/var/lib/locezos/managed-services.json")
@@ -298,6 +298,10 @@ def _popen(cmd: list[str]) -> subprocess.Popen | None:
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except OSError:
         return None
+def pkg_provider(spec: HostSpec) -> kernel.PackageSeam:
+    """Resolve the Cordis PackageSeam provider for the given host."""
+    return pacman.PacmanProvider() if spec.provider == "pacman" else portage.PortageProvider()
+
 def _spawn_host_probes(spec: HostSpec, *, ctx: Context | None = None, manifest_path: Path | str | None = None):
     tracked = load_services_manifest(resolve_services_manifest_path(ctx, manifest_path))
     svcs = []
@@ -309,7 +313,8 @@ def _spawn_host_probes(spec: HostSpec, *, ctx: Context | None = None, manifest_p
             if any(not u or u.startswith("-") for u in units):
                 ui.die(f"invalid systemd unit in query: {units!r}")
             svcs.append((entries, orphs, is_u, units, _popen(["systemctl", *(["--user"] if is_u else []), "show", "--no-pager", "--property=LoadState,UnitFileState,ActiveState,UnitFilePreset", "--", *units])))
-    return svcs, [(m, t, _popen(["eselect", "--brief", m, "show"])) for m, t in _eselect_entries(spec)]
+    es = [] if spec.provider != "portage" else [(m, t, _popen(["eselect", "--brief", m, "show"])) for m, t in _eselect_entries(spec)]
+    return svcs, es
 def _drain_host_probes(svcs, es) -> tuple[list[ServiceStatus], list[EselectStatus]]:
     srows = [r for entries, orphs, is_u, units, p in svcs for out, rc in [(p.communicate()[0], p.returncode) if p else ("", 1)] for r in _svc_rows(entries, is_u, _parse_systemctl_show(out, units) if rc == 0 and out.strip() else {u: ("not-found", False, False) for u in units}, orphs)]
     erows = [EselectStatus(m, cur := ("".join(p.communicate()[0].split()) or "unset") if p else "unset", t, cur == t) for m, t, p in es]
@@ -322,19 +327,21 @@ def _abort_probes(probes) -> None:
 def inspect_host_state(ctx: Context, spec: HostSpec, *, _probes=None) -> dict[str, object]:
     probes = _spawn_host_probes(spec, ctx=ctx) if _probes is None else _probes
     try:
-        ec, pdiff, kern = plan_etc(ctx, spec), portage.plan_portage(ctx, spec), inspect_kernel(ctx, spec)
+        ec = plan_etc(ctx, spec)
+        pdiff = pkg_provider(spec).plan(ctx, spec)
+        kern = inspect_kernel(ctx, spec) if spec.provider == "portage" else KernelStatus("NONE", None, None, None)
     except BaseException:
         if _probes is None:
             _abort_probes(probes)
         raise
     svcs, es = _drain_host_probes(*probes)
-    return {"portage": pdiff, "etc": ec, "etc_hooks": plan_etc_hooks(etc_changed_rels(ec)), "services": svcs, "eselect": es, "kernel": kern}
+    return {"provider": spec.provider, "package": pdiff, "portage": pdiff if spec.provider == "portage" else [], "pacman": pdiff if spec.provider == "pacman" else [], "etc": ec, "etc_hooks": plan_etc_hooks(etc_changed_rels(ec)), "services": svcs, "eselect": es, "kernel": kern}
 
 def _card_extras(ctx: Context, spec: HostSpec, active_mixins: list[str]) -> tuple[list[str], dict[str, str] | None]:
     aset, vdir = set(active_mixins), spec.host_dir / "secrets"
-    binpkg_on = grimoire.unified_binhost_enabled(spec.host_dir) if grimoire.is_unified_host(spec.host_dir) else ((spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file() or "binpkg" in aset)
+    binpkg_on = (grimoire.unified_binhost_enabled(spec.host_dir) if grimoire.is_unified_host(spec.host_dir) else ((spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file() or "binpkg" in aset)) if spec.provider == "portage" else False
     veil_on = (spec.host_dir / "veil.pub").is_file() or (vdir.is_dir() and not vdir.is_symlink() and any(vdir.glob("*.age")))
-    badges = [b for b, on in (("binpkg", binpkg_on), ("hardening", "hardening" in aset), ("boot-uki", "boot-uki" in aset), ("veil", veil_on)) if on]
+    badges = [b for b, on in (("pacman", spec.provider == "pacman"), ("binpkg", binpkg_on), ("hardening", "hardening" in aset), ("boot-uki", "boot-uki" in aset), ("veil", veil_on)) if on]
     share_info: dict[str, str] | None = None
     if ctx.is_split_garden and (git_p := ctx.garden_root / ".git").exists():
         cfg_p = git_p / "config"
@@ -349,26 +356,34 @@ def collect_card_data(ctx: Context, host: str) -> dict:
     spec = system.resolve_host(ctx, host)
     probes = _spawn_host_probes(spec, ctx=ctx)
     try:
-        prof, world, missing = portage.load_profile_and_world(ctx)
+        if spec.provider == "pacman":
+            prof, world, missing, _ = pacman.load_declared_and_installed(spec)
+        else:
+            prof, world, missing = portage.load_profile_and_world(ctx)
         st = inspect_host_state(ctx, spec, _probes=probes)
     except BaseException:
         _abort_probes(probes)
         raise
     svcs, es, ks = st["services"], st["eselect"], st["kernel"]  # type: ignore[assignment]
-    pd, ed, sd, esd, kseed = len(st["portage"]), sum(1 for c in st["etc"] if c.action in ("NEW", "UPDATE", "PRUNE")), sum(1 for r in svcs if not r.is_ok), sum(1 for r in es if not r.is_ok), int(ks.state == "SEED")  # type: ignore[arg-type]
-    tot, cur_p = (pd + ed + sd + esd + kseed), (os.readlink(pl) if (pl := ctx.portage_dst / "make.profile").is_symlink() else "unset")
-    plbl, prepo = (cur_p.split("profiles/", 1)[-1] if "profiles/" in cur_p else cur_p), (cur_p.split("/repos/", 1)[1].split("/profiles/", 1)[0] if "/repos/" in cur_p and "/profiles/" in cur_p else ctx.garden_repo_dst.name)
+    pd, ed, sd, esd, kseed = len(st["package"]), sum(1 for c in st["etc"] if c.action in ("NEW", "UPDATE", "PRUNE")), sum(1 for r in svcs if not r.is_ok), sum(1 for r in es if not r.is_ok), int(ks.state == "SEED")  # type: ignore[arg-type]
+    if spec.provider == "pacman":
+        profile_str = f"pacman:{spec.host}"
+    else:
+        cur_p = os.readlink(pl) if (pl := ctx.portage_dst / "make.profile").is_symlink() else "unset"
+        plbl, prepo = (cur_p.split("profiles/", 1)[-1] if "profiles/" in cur_p else cur_p), (cur_p.split("/repos/", 1)[1].split("/profiles/", 1)[0] if "/repos/" in cur_p and "/profiles/" in cur_p else ctx.garden_repo_dst.name)
+        profile_str = f"{prepo}:{plbl}"
+    tot = pd + ed + sd + esd + kseed
     sok, sfail, u = sum(1 for r in svcs if r.is_ok and not r.is_failed), sum(1 for r in svcs if r.is_failed), os.uname()
     code = "drift" if tot else ("service_failed" if sfail else ("weave_pending" if missing else ("kernel_diff" if ks.state == "DIFF" else "in_full_bloom")))
     active_mixins = system.active_mixin_names(spec)
     badges, share_info = _card_extras(ctx, spec, active_mixins)
     return {
-        "host": spec.host, "brand": ctx.brand, "arch": u.machine, "kernel": u.release, "kernel_state": ks.state,
-        "profile": f"{prepo}:{plbl}", "profile_count": len(prof) if prof is not None else None, "world_count": len(world),
+        "host": spec.host, "brand": ctx.brand, "provider": spec.provider, "arch": u.machine, "kernel": u.release, "kernel_state": ks.state,
+        "profile": profile_str, "profile_count": len(prof) if prof is not None else None, "world_count": len(world),
         "missing_packages": len(missing), "services_ok": sok, "services_total": len(svcs), "services_failed": sfail,
         "eselect": {r.module: r.current for r in es}, "mixins": active_mixins, "badges": badges,
         **({"share": share_info} if share_info is not None else {}),
-        "drift": {"portage": pd, "etc": ed, "services": sd, "eselect": esd, "kernel_seed": kseed}, "drift_total": tot, "status": code,
+        "drift": {"portage": pd if spec.provider == "portage" else 0, "package": pd, "etc": ed, "services": sd, "eselect": esd, "kernel_seed": kseed}, "drift_total": tot, "status": code,
     }
 
 def _declared_etc_hashes(ctx: Context, spec: HostSpec, *, skip: set[str] | frozenset[str] = frozenset()) -> dict[str, str]:
@@ -752,14 +767,16 @@ def build_host_fibers(
         for rel, src in sorted(common_etc.items()):
             scope.emit(prov.put_file(etc_root / rel, system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), fiber_id="provider:fhs"))
 
-    def _setup_portage(scope: kernel.FiberScope) -> None:
-        prov = portage.PortageProvider()
+    def _setup_pkg(scope: kernel.FiberScope) -> None:
+        prov = pkg_provider(spec)
+        fid = f"provider:{prov.name}"
         scope.provide("package", prov)
-        for eff in prov.compile_effects(ctx, spec):
+        effs = prov.compile_effects(ctx, spec, etc_root=etc_root) if isinstance(prov, pacman.PacmanProvider) else prov.compile_effects(ctx, spec)
+        for eff in effs:
             scope.emit(eff)
         if (fhs := scope.service("fhs")) is not None:
             for rel, src in sorted(provider_etc.items()):
-                scope.emit(fhs.put_file(etc_root / rel, system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), fiber_id="provider:portage"))
+                scope.emit(fhs.put_file(etc_root / rel, system.read_etc_content(ctx, spec, src, tvars), system.desired_mode(src), fiber_id=fid))
 
     def _setup_systemd(scope: kernel.FiberScope) -> None:
         prov = _SystemdProvider()
@@ -831,7 +848,7 @@ def build_host_fibers(
                 scope.emit(fhs.put_file(aroot / rstr, payload, mode, fiber_id="host:files"))
 
     fctx.register(kernel.FiberSpec("provider:fhs", provides=("fhs",), setup=_setup_fhs))
-    fctx.register(kernel.FiberSpec("provider:portage", provides=("package",), inject=("fhs",), setup=_setup_portage))
+    fctx.register(kernel.FiberSpec(f"provider:{spec.provider}", provides=("package",), inject=("fhs",), setup=_setup_pkg))
     fctx.register(kernel.FiberSpec("provider:systemd", provides=("init",), setup=_setup_systemd))
     if has_firewall:
         fctx.register(kernel.FiberSpec("provider:firewall", provides=("firewall",), setup=_setup_firewall))
@@ -853,8 +870,21 @@ class Layer:
     def reconcile(self, ctx: Context, spec: HostSpec, *, dry_run: bool, explicit: bool = False) -> bool:
         return self.fn(ctx, spec, dry_run=dry_run, explicit=explicit)
 
-LAYERS: tuple[Layer, ...] = (Layer("portage", lambda ctx, spec, *, dry_run, explicit=False: portage.apply_portage(ctx, spec, dry_run=dry_run)), Layer("etc", _reconcile_etc), Layer("services", _reconcile_services), Layer("eselect", _reconcile_eselect), Layer("kernel", _reconcile_kernel), Layer("realm", _reconcile_realm), Layer("veil", _reconcile_veil))
+LAYERS: tuple[Layer, ...] = (
+    Layer("portage", lambda ctx, spec, *, dry_run, explicit=False: portage.apply_portage(ctx, spec, dry_run=dry_run)),
+    Layer("pacman", lambda ctx, spec, *, dry_run, explicit=False: pacman.apply_pacman(ctx, spec, dry_run=dry_run)),
+    Layer("etc", _reconcile_etc),
+    Layer("services", _reconcile_services),
+    Layer("eselect", _reconcile_eselect),
+    Layer("kernel", _reconcile_kernel),
+    Layer("realm", _reconcile_realm),
+    Layer("veil", _reconcile_veil),
+)
 LAYER_MAP: dict[str, Layer] = {l.name: l for l in LAYERS}
+
+def layers_for_host(spec: HostSpec) -> tuple[Layer, ...]:
+    names = ("pacman", "etc", "services", "realm", "veil") if spec.provider == "pacman" else ("portage", "etc", "services", "eselect", "kernel", "realm", "veil")
+    return tuple(LAYER_MAP[n] for n in names)
 
 def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
     d = collect_card_data(ctx, args.host)
@@ -882,7 +912,20 @@ def cmd_card(ctx: Context, args: argparse.Namespace) -> None:
     print("\n" + "\n".join(f"{ui.paint('petal', art[i]) if i < len(art) else ' ' * len(art[0])}  {lines[i] if i < len(lines) else ''}" for i in range(max(len(art), len(lines)))) + "\n")
 
 def _show_diff_scope(ctx: Context, spec: HostSpec, scope: str) -> None:
-    if scope in ("all", "portage"):
+    if scope in ("all", "pacman") and spec.provider == "pacman":
+        if grimoire.is_unified_host(spec.host_dir):
+            data = grimoire.load_host_toml(spec.host_dir)
+            ht_lbl = ctx.rel_display(spec.host_dir / "host.toml")
+            for rel, (payload, _mode) in sorted(pacman.compile_pacman_files(spec.host, data).items()):
+                dst = Path("/etc") / rel
+                live = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
+                want = payload.decode("utf-8", errors="replace")
+                if live != want:
+                    ui.print_unified_diff(live.splitlines(keepends=True), want.splitlines(keepends=True), str(dst) if dst.is_file() else f"{dst} (missing)", f"{ht_lbl} ({rel})")
+        for ch in pacman.plan_pacman(ctx, spec):
+            if ch.startswith(("[PRUNE]", "[KEEP_MODIFIED]")):
+                ui.warn(ch)
+    if scope in ("all", "portage") and spec.provider == "portage":
         covered: set[str] = set()
         if grimoire.is_unified_host(spec.host_dir):
             data = grimoire.load_host_toml(spec.host_dir)
@@ -912,7 +955,7 @@ def _show_diff_scope(ctx: Context, spec: HostSpec, scope: str) -> None:
                     ui.show_unified_diff(ctx, ch.src, ch.dst)
             elif ch.action in ("PRUNE", "KEEP_MODIFIED", "CONFLICT_DIR"):
                 (ui.fail if ch.action == "CONFLICT_DIR" else ui.warn)(f"[{'PRUNE' if ch.action == 'PRUNE' else ('KEEP' if ch.action == 'KEEP_MODIFIED' else 'CONFLICT')}] {ch.dst}")
-    if scope in ("all", "kernel"):
+    if scope in ("all", "kernel") and spec.provider == "portage":
         rcfg, ks = kernel_config_path(spec), inspect_kernel(ctx, spec)
         if ks.state == "DIFF" and ks.live_src and ks.live_text is not None and ks.repo_text is not None:
             ui.print_unified_diff(ks.live_text.splitlines(keepends=True), ks.repo_text.splitlines(keepends=True), ks.live_src, ctx.rel_display(rcfg))
@@ -924,19 +967,25 @@ cmd_diff = lambda ctx, args: _show_diff_scope(ctx, system.resolve_host(ctx, args
 def cmd_status(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
     if getattr(args, "json", False):
-        prof, world, missing = portage.load_profile_and_world(ctx)
-        _, overlap, adhoc = portage.world_breakdown(prof, world)
+        if spec.provider == "pacman":
+            prof, world, missing, adhoc = pacman.load_declared_and_installed(spec)
+            overlap: list[str] = []
+        else:
+            prof, world, missing = portage.load_profile_and_world(ctx)
+            _, overlap, adhoc = portage.world_breakdown(prof, world)
         st = inspect_host_state(ctx, spec)
-        print(json.dumps({"host": spec.host, "portage_changes": st["portage"], "etc_changes": etc_change_dicts(ctx, st["etc"], include_mode=True), "services": [asdict(r) for r in st["services"]], "eselect": [asdict(r) for r in st["eselect"]], "kernel": {"state": st["kernel"].state}, "packages": {"profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing": missing, "overlap": overlap, "adhoc": adhoc}}, indent=2, ensure_ascii=False))  # type: ignore[arg-type,union-attr]
+        print(json.dumps({"host": spec.host, "provider": spec.provider, "package_changes": st["package"], "portage_changes": st["portage"], "etc_changes": etc_change_dicts(ctx, st["etc"], include_mode=True), "services": [asdict(r) for r in st["services"]], "eselect": [asdict(r) for r in st["eselect"]], "kernel": {"state": st["kernel"].state}, "packages": {"profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing": missing, "overlap": overlap, "adhoc": adhoc}}, indent=2, ensure_ascii=False))  # type: ignore[arg-type,union-attr]
         return
     ui.banner(f"✿ {ctx.brand} · Status ✦ host: {spec.host}")
-    for layer in LAYERS:
+    for layer in layers_for_host(spec):
         layer.reconcile(ctx, spec, dry_run=True, explicit=False)
-    portage.check_world_drift(ctx)
+    if spec.provider == "portage":
+        portage.check_world_drift(ctx)
 
 def bloom_layers(ctx: Context, spec: HostSpec, target: str = "all", *, dry_run: bool = False, show_diff: bool = False) -> bool:
     ui.banner(f"✿ {ctx.brand} · Bloom ✦ host: {spec.host} [{'preview:' + target if dry_run else target}]")
-    changed = any([l.reconcile(ctx, spec, dry_run=dry_run, explicit=(target == l.name)) for l in (LAYERS if target == "all" else (LAYER_MAP[target],))])
+    active_layers = layers_for_host(spec) if target == "all" else (LAYER_MAP[target],)
+    changed = any([l.reconcile(ctx, spec, dry_run=dry_run, explicit=(target == l.name)) for l in active_layers])
     if not dry_run:
         if target in ("all", "veil"):
             sdir = spec.host_dir / "secrets"
@@ -956,7 +1005,7 @@ def bloom_layers(ctx: Context, spec: HostSpec, target: str = "all", *, dry_run: 
             }
             if blk_entries or any(k.startswith("block:") for k in kernel.load_ledger(kernel.resolve_ledger_path(ctx))):
                 _sync_ledger_scope(ctx, lambda k: k.startswith("block:"), blk_entries, dry_run=False, sudo=None)
-    if dry_run and show_diff and changed and target in ("all", "portage", "etc", "kernel"):
+    if dry_run and show_diff and changed and target in ("all", "portage", "pacman", "etc", "kernel"):
         ui.heading("Inline unified diff")
         _show_diff_scope(ctx, spec, target)
     print("\n" + ((ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} bloom' to transform! ✧") if changed else ui.paint("mint", "✧ Already in full bloom! Nothing to change. ✧")) if dry_run else (ui.paint("sakura", f"🌸 ✦ Transformation complete! {spec.host} has bloomed beautifully. ✦") if changed else ui.paint("mint", f"✧ {spec.host} is already in full bloom! ✧"))))

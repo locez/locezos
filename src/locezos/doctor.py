@@ -10,7 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from . import config, grimoire, mixins as mixin_lib, portage, system, ui
+from . import config, grimoire, mixins as mixin_lib, pacman, portage, system, ui
 from .context import Context, HostSpec
 
 DoctorCheck = make_dataclass("DoctorCheck", [("name", str), ("status", str), ("summary", str), ("fix", str | None, None)], frozen=True)
@@ -61,20 +61,23 @@ def _unread_news_count(portage_dst: Path) -> int | None:
 
 def run_doctor_checks(ctx: Context, spec: HostSpec, *, etc_root: Path = Path("/etc"), git_outputs: dict[Path, str | None] | None = None, failed_units: list[str] | None = None) -> list[DoctorCheck]:
     gprocs, fproc = spawn_probes(ctx, want_git=git_outputs is None, want_failed=failed_units is None)
-    cfgs = [f"/etc/{r.as_posix()}" for r in system.scan_cfg_protect(etc_root, limit=20)]
-    checks = [DoctorCheck("config-protect", "warn", f"{len(cfgs)} pending config merge(s): {', '.join(cfgs[:4])}{f' (+{len(cfgs) - 4} more)' if len(cfgs) > 4 else ''}", "sudo dispatch-conf") if cfgs else DoctorCheck("config-protect", "ok", "No pending ._cfg0000_* merges in /etc")]
-    if shutil.which("eselect"):
-        if (cnt := _unread_news_count(ctx.portage_dst)) is None:
-            cp = system.run(["eselect", "news", "count", "new"], check=False, capture=True)
-            cnt = int(cp.stdout.strip()) if cp.returncode == 0 and cp.stdout.strip().isdigit() else None
-        if cnt is not None:
-            checks.append(DoctorCheck("eselect-news", "warn", f"{cnt} unread Gentoo news item(s)", "eselect news read") if cnt > 0 else DoctorCheck("eselect-news", "ok", "No unread Gentoo news"))
-    pr = portage.preserved_rebuild_atoms()
-    checks.append(DoctorCheck("preserved-rebuild", "warn", f"{len(pr)} package(s) need rebuild: {', '.join(pr[:5])}{' ...' if len(pr) > 5 else ''}", "sudo emerge -av @preserved-rebuild") if pr else DoctorCheck("preserved-rebuild", "ok", "@preserved-rebuild is clean"))
-    if (spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file() or grimoire.unified_binhost_enabled(spec.host_dir):
-        checks.append(DoctorCheck("binpkg-gpg", "ok", "Signed binpkg keyring (/etc/portage/gnupg) present") if (ctx.portage_dst / "gnupg").is_dir() else DoctorCheck("binpkg-gpg", "fail", "binrepos.conf enabled but /etc/portage/gnupg is missing", "sudo getuto"))
-    dr = portage.autounmask_drift(ctx, spec)
-    checks.append(DoctorCheck("autounmask", "warn", f"Unfolded zz-autounmask updates: {', '.join(dr)}", f"{ctx.prog} gather portage") if dr else DoctorCheck("autounmask", "ok", "zz-autounmask fragments are in sync"))
+    if spec.provider == "pacman":
+        checks = [DoctorCheck(*row) for row in pacman.doctor_checks(ctx, spec, etc_root=etc_root)]
+    else:
+        cfgs = [f"/etc/{r.as_posix()}" for r in system.scan_cfg_protect(etc_root, limit=20)]
+        checks = [DoctorCheck("config-protect", "warn", f"{len(cfgs)} pending config merge(s): {', '.join(cfgs[:4])}{f' (+{len(cfgs) - 4} more)' if len(cfgs) > 4 else ''}", "sudo dispatch-conf") if cfgs else DoctorCheck("config-protect", "ok", "No pending ._cfg0000_* merges in /etc")]
+        if shutil.which("eselect"):
+            if (cnt := _unread_news_count(ctx.portage_dst)) is None:
+                cp = system.run(["eselect", "news", "count", "new"], check=False, capture=True)
+                cnt = int(cp.stdout.strip()) if cp.returncode == 0 and cp.stdout.strip().isdigit() else None
+            if cnt is not None:
+                checks.append(DoctorCheck("eselect-news", "warn", f"{cnt} unread Gentoo news item(s)", "eselect news read") if cnt > 0 else DoctorCheck("eselect-news", "ok", "No unread Gentoo news"))
+        pr = portage.preserved_rebuild_atoms()
+        checks.append(DoctorCheck("preserved-rebuild", "warn", f"{len(pr)} package(s) need rebuild: {', '.join(pr[:5])}{' ...' if len(pr) > 5 else ''}", "sudo emerge -av @preserved-rebuild") if pr else DoctorCheck("preserved-rebuild", "ok", "@preserved-rebuild is clean"))
+        if (spec.host_dir / "binrepos.conf").is_dir() or (spec.host_dir / "binrepos.conf").is_file() or grimoire.unified_binhost_enabled(spec.host_dir):
+            checks.append(DoctorCheck("binpkg-gpg", "ok", "Signed binpkg keyring (/etc/portage/gnupg) present") if (ctx.portage_dst / "gnupg").is_dir() else DoctorCheck("binpkg-gpg", "fail", "binrepos.conf enabled but /etc/portage/gnupg is missing", "sudo getuto"))
+        dr = portage.autounmask_drift(ctx, spec)
+        checks.append(DoctorCheck("autounmask", "warn", f"Unfolded zz-autounmask updates: {', '.join(dr)}", f"{ctx.prog} gather portage") if dr else DoctorCheck("autounmask", "ok", "zz-autounmask fragments are in sync"))
     gmap, failed = drain_probes(gprocs, fproc)
     if (fu := failed_units if failed_units is not None else failed) is not None:
         checks.append(DoctorCheck("systemd-failed", "fail", f"{len(fu)} failed unit(s): {', '.join(fu[:5])}", f"systemctl status {fu[0]}") if fu else DoctorCheck("systemd-failed", "ok", "Zero failed systemd units"))

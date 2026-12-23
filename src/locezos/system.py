@@ -136,6 +136,16 @@ def scan_cfg_protect(root: Path, *, limit: int | None = None) -> list[Path]:
                 break
     return sorted(found)
 
+def scan_pacnew(root: Path, *, limit: int | None = None) -> list[Path]:
+    found: list[Path] = []
+    if root.is_dir():
+        for e in _walk_files(root):
+            if e.name.endswith(config.PACNEW_SUFFIXES):
+                found.append(Path(e.path).relative_to(root))
+                if limit is not None and len(found) >= limit:
+                    break
+    return sorted(found)
+
 def active_mixin_names(spec: HostSpec) -> list[str]:
     if grimoire.is_unified_host(spec.host_dir):
         raw = (grimoire.load_host_toml(spec.host_dir).get("host") or {}).get("mixins", ())
@@ -220,7 +230,8 @@ def resolve_host(ctx: Context, host: str) -> HostSpec:
         ui.die(f"unknown host '{host}' ({f'available: {", ".join(avail)}' if avail else f'no hosts in {ctx.garden_root} — pass --garden <repo> or run {ctx.prog!r} seed host'})")
     if not prof_dir.is_dir() and not grimoire.is_unified_host(host_dir):
         ui.die(f"missing profile directory: {prof_dir}")
-    return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir, host_dir=host_dir), ctx.provider_common_dirs("portage"))
+    provider = grimoire.detect_host_provider(grimoire.load_host_toml(host_dir)) if grimoire.is_unified_host(host_dir) else "portage"
+    return HostSpec(host, host_dir, prof_dir, ctx.common_dirs, resolve_mixin_chain(ctx, prof_dir, host_dir=host_dir), ctx.provider_common_dirs(provider), provider)
 
 def _to_virtual_etc_path(host_dir: Path, raw_bytes: bytes | None, mode: int, is_tmpl: bool, src_path: Path | None) -> VirtualEtcPath:
     if src_path is not None:

@@ -40,6 +40,12 @@ def _clean_unified_data(data: dict) -> dict:
                 del pt[k]
         if not pt:
             del data["portage"]
+    if isinstance(pm := data.get("pacman"), dict):
+        for k in ("packages", "exclude", "aur", "makepkg_conf"):
+            if k in pm and not pm[k]:
+                del pm[k]
+        if not pm:
+            del data["pacman"]
     if isinstance(sv := data.get("services"), dict):
         for k in ("enable", "disable", "user_enable", "user_disable"):
             if k in sv and not sv[k]:
@@ -68,7 +74,13 @@ def read_host_mixins(spec: HostSpec) -> list[str]:
     return system.active_mixin_names(spec)
 def read_host_packages(spec: HostSpec) -> tuple[set[str], set[str]]:
     if grimoire.is_unified_host(spec.host_dir):
-        pt = grimoire.load_host_toml(spec.host_dir).get("portage") or {}
+        data = grimoire.load_host_toml(spec.host_dir)
+        if spec.provider == "pacman":
+            pm = data.get("pacman") or {}
+            added = {str(p) for p in (*(pm.get("packages") or ()), *(pm.get("aur") or ())) if isinstance(p, str) and p}
+            excl = {str(e) for e in (pm.get("exclude") or ()) if isinstance(e, str) and e}
+            return added, excl
+        pt = data.get("portage") or {}
         added = {str(p).partition("::")[0] for p in (pt.get("packages") or ()) if isinstance(p, str) and p}
         excl = {str(e) for e in (pt.get("exclude") or ()) if isinstance(e, str) and e}
         return added, excl
@@ -107,14 +119,14 @@ def declared_overlays(spec: HostSpec) -> dict[str, tuple[str, str, Path]]:
                 elif name != "DEFAULT":
                     found.setdefault(name, ("local", "local", conf))
     return found
-def _stack_pkgs(dirs: list[Path] | tuple[Path, ...]) -> dict[str, str]:
+def _stack_pkgs(dirs: list[Path] | tuple[Path, ...], *, filename: str = "packages") -> dict[str, str]:
     pkgs: dict[str, str] = {}
     for d in dirs:
-        for ln in config.read_entries(d / "packages"):
+        for ln in config.read_entries(d / filename):
             pkgs.pop(ln[1:], None) if ln.startswith("-") else pkgs.__setitem__(ln, d.name)
     return pkgs
 def inherited_mixin_packages(spec: HostSpec) -> dict[str, str]:
-    return _stack_pkgs(spec.active_mixins)
+    return _stack_pkgs(spec.active_mixins, filename="pacman.packages" if spec.provider == "pacman" else "packages")
 def collect_mixin_chain_dirs(ctx: Context, mdir: Path) -> list[Path]:
     return [*(c := system.resolve_mixin_chain(ctx, mdir)), *(() if mdir in c or mdir.resolve() in c else (mdir,))]
 def mixin_packages(ctx: Context, info: mixin_lib.MixinInfo) -> list[str]:
@@ -247,6 +259,8 @@ def add_mixin(ctx: Context, spec: HostSpec, host_arch: str, name: str, *, with_o
     info = _require_mixin(ctx, name)
     if host_arch not in info.arches:
         ui.die(f"mixin '{name}' does not support host '{spec.host}' arch '{host_arch}' (supported: {', '.join(info.arches)})")
+    if spec.provider not in info.providers:
+        ui.die(f"mixin '{name}' does not support host '{spec.host}' provider '{spec.provider}' (supported: {', '.join(info.providers)})")
     if grimoire.is_unified_host(spec.host_dir):
         data = grimoire.load_host_toml(spec.host_dir)
         cur = [str(m) for m in (data["host"].get("mixins") or ())]
@@ -262,7 +276,7 @@ def add_mixin(ctx: Context, spec: HostSpec, host_arch: str, name: str, *, with_o
         else:
             _write_lines(p, [*"\n".join(_read_lines(p)).rstrip().splitlines(), info.parent_ref])
             ui.ok(f"Added mixin '{name}' ({info.parent_ref}) -> {ctx.rel_display(p)}")
-    return ensure_overlays(ctx, spec, info.overlays, auto_add=with_overlays, source_label=f"Mixin '{name}'")
+    return [] if spec.provider != "portage" else ensure_overlays(ctx, spec, info.overlays, auto_add=with_overlays, source_label=f"Mixin '{name}'")
 def rm_mixin(ctx: Context, spec: HostSpec, name: str) -> None:
     if grimoire.is_unified_host(spec.host_dir):
         data = grimoire.load_host_toml(spec.host_dir)
@@ -311,6 +325,27 @@ def unlock_overlay_keyword(ctx: Context, spec: HostSpec, host_arch: str, atom: s
     ui.info("Tip: if extra ~arch dependencies are needed, 'weave' will write them to zz-autounmask -> run 'gather portage'")
 
 def add_package(ctx: Context, spec: HostSpec, host_arch: str, raw_target: str) -> None:
+    if spec.provider == "pacman":
+        pkg = raw_target.strip()
+        if not config.PACMAN_PKG_RE.match(pkg):
+            ui.die(f"invalid pacman package name '{raw_target}'")
+        inh = inherited_mixin_packages(spec)
+        data = grimoire.load_host_toml(spec.host_dir)
+        pm = data.setdefault("pacman", {})
+        pkgs, excl = list(pm.get("packages") or ()), list(pm.get("exclude") or ())
+        restored, new_excl = pkg in excl, [e for e in excl if e != pkg]
+        if (restored and pkg in inh) or (pkg not in pkgs and pkg not in inh):
+            pm["exclude"] = sorted(set(new_excl))
+            if not (restored and pkg in inh):
+                pm["packages"] = sorted(set([*pkgs, pkg]))
+            cfg = _save_unified_toml(spec, data)
+            ui.ok(f"Restored inherited package '{pkg}' -> {ctx.rel_display(cfg)}" if (restored and pkg in inh) else f"Added package '{pkg}' -> {ctx.rel_display(cfg)}")
+        else:
+            if restored:
+                pm["exclude"] = sorted(set(new_excl))
+                _save_unified_toml(spec, data)
+            ui.ok(f"Package '{pkg}' is already {'in ' + ctx.rel_display(spec.host_dir / 'host.toml') if pkg in pkgs else 'inherited from mixin ' + repr(inh[pkg])}")
+        return
     atom, _, overlay = raw_target.strip().partition("::")
     if atom.startswith("-") or not config.ATOM_RE.match(atom):
         ui.die(f"invalid package atom '{raw_target}' (expected 'cat/pkg' or 'cat/pkg::overlay')")
@@ -345,6 +380,27 @@ def add_package(ctx: Context, spec: HostSpec, host_arch: str, raw_target: str) -
     if overlay and overlay != "gentoo":
         unlock_overlay_keyword(ctx, spec, host_arch, atom, overlay)
 def rm_package(ctx: Context, spec: HostSpec, raw_target: str) -> None:
+    if spec.provider == "pacman":
+        pkg = raw_target.strip().lstrip("-")
+        if not config.PACMAN_PKG_RE.match(pkg):
+            ui.die(f"invalid pacman package name '{raw_target}'")
+        inh = inherited_mixin_packages(spec)
+        data = grimoire.load_host_toml(spec.host_dir)
+        pm = data.setdefault("pacman", {})
+        pkgs, aur, excl, cfg_p = list(pm.get("packages") or ()), list(pm.get("aur") or ()), list(pm.get("exclude") or ()), spec.host_dir / "host.toml"
+        new_pkgs, new_aur = [p for p in pkgs if p != pkg], [p for p in aur if p != pkg]
+        changed = (len(new_pkgs) != len(pkgs)) or (len(new_aur) != len(aur))
+        if changed:
+            pm["packages"], pm["aur"] = sorted(set(new_pkgs)), sorted(set(new_aur))
+            ui.ok(f"Removed host package '{pkg}' from {ctx.rel_display(cfg_p)}")
+        if pkg in inh and pkg not in excl:
+            pm["exclude"], changed = sorted(set([*excl, pkg])), True
+            ui.ok(f"Excluded inherited package '-{pkg}' (from mixin '{inh[pkg]}') -> {ctx.rel_display(cfg_p)}")
+        elif pkg in inh or not changed:
+            ui.ok(f"Inherited package '{pkg}' (from mixin '{inh[pkg]}') is already excluded") if pkg in inh else ui.warn(f"Package '{pkg}' is not in host packages or any active mixin on {spec.host}")
+        if changed:
+            _save_unified_toml(spec, data)
+        return
     if not config.ATOM_RE.match(atom := raw_target.split("::", 1)[0].strip().lstrip("-")):
         ui.die(f"invalid package atom '{raw_target}' (expected 'cat/pkg')")
     inh = inherited_mixin_packages(spec)

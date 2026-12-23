@@ -24,9 +24,10 @@ _SENSITIVE_DIRS = frozenset({"secrets"})
 _SENSITIVE_GLOBS = ("*.key", "*.pem", "*.age", "id_ed25519*", "id_rsa*", "id_ecdsa*", "id_dsa*", "shadow*", "*.secret", "*.p12", "*.pfx")
 _SAFE_HOST_TOML = {"network": frozenset({"ssh_port", "open_tcp_ports", "open_udp_ports", "forward_policy"}), "system": frozenset({"hostname", "timezone", "locale", "keymap", "kernel"}), "storage": frozenset({"trim"})}
 _SAFE_UNIFIED_SECTIONS = {
-    "host": frozenset({"arch", "mixins"}),
+    "host": frozenset({"arch", "provider", "mixins"}),
     "hardware": frozenset({"cpu_flags", "video_cards", "input_devices", "make_jobs"}),
     "portage": frozenset({"base_profile", "binhost", "mirror", "emerge_jobs", "v3", "l10n", "packages", "exclude", "overlays", "use", "keywords", "mask", "make_conf", "make_defaults", "crossdev", "eselect"}),
+    "pacman": frozenset({"packages", "exclude", "aur", "aur_helper", "parallel_downloads", "color", "makepkg_conf"}),
     "services": frozenset({"enable", "disable", "user_enable", "user_disable"}),
 }
 _SAFE_USER_KEYS = frozenset({"groups", "shell", "sudo"})
@@ -77,6 +78,8 @@ def _unified_etc_sources(host_dir: Path, data: dict) -> list[tuple[str, Path]]:
     return sorted(found.items())
 def _detect_host_binhost(spec: HostSpec, hcfg: dict, active_set: set[str]) -> str:
     if grimoire.is_unified_data(hcfg):
+        if grimoire.detect_host_provider(hcfg) != "portage":
+            return "none"
         pt = hcfg.get("portage") if isinstance(hcfg.get("portage"), dict) else {}
         return str(pt["binhost"]) if "binhost" in pt else ("official" if "binpkg" in active_set else "none")
     if (bdir := spec.host_dir / "binrepos.conf").is_dir():

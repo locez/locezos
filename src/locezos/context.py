@@ -84,6 +84,7 @@ class HostSpec:
     common_dirs: tuple[Path, ...]
     active_mixins: tuple[Path, ...] = ()
     provider_dirs: tuple[Path, ...] = ()
+    provider: str = "portage"
 @dataclass(frozen=True, slots=True)
 class EtcChange:
     action: str

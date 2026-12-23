@@ -19,14 +19,16 @@ from . import config, ui
 from .context import Context
 
 DISTILL_INLINE_MAX_LINES, DISTILL_INLINE_MAX_BYTES = 16, 1024
-_TOP_SECTIONS = ("host", "hardware", "portage", "services", "system", "users", "network", "storage", "etc", "files")
+_TOP_SECTIONS = ("host", "hardware", "portage", "pacman", "services", "system", "users", "network", "storage", "etc", "files")
 _KEYS = {k: frozenset(v.split()) for k, v in (
-    ("top", " ".join(_TOP_SECTIONS)), ("host", "arch mixins"),
+    ("top", " ".join(_TOP_SECTIONS)), ("host", "arch provider mixins"),
     ("hw", "cpu_flags video_cards input_devices make_jobs"),
     ("portage", "base_profile binhost mirror emerge_jobs v3 l10n packages exclude overlays use keywords mask make_conf make_defaults crossdev eselect"),
+    ("pacman", "packages exclude aur aur_helper parallel_downloads color makepkg_conf"),
     ("svc", "enable disable user_enable user_disable"), ("etc", "content source mode"),
 )}
 _VALID_BINHOSTS, _VALID_MIRRORS = frozenset({"official", "ustc", "tuna", "none"}), frozenset({"official", "ustc", "tuna"})
+_VALID_AUR_HELPERS = frozenset({"auto", "paru", "yay", "none"})
 _HW_TOK_RE, _PROF_REF_RE = re.compile(r"^[A-Za-z0-9_+-]+\Z"), re.compile(r"^[A-Za-z0-9_./:-]+\Z")
 _MAKE_KEY_RE, _KW_TOK_RE = re.compile(r"^[A-Z][A-Z0-9_]*\Z"), re.compile(r"^-?(?:~?[A-Za-z0-9_-]+|\*\*|\*)\Z")
 _MODE_RE, _TOML_KEY_RE = re.compile(r"^[0-7]{3,4}\Z"), re.compile(r"^[A-Za-z0-9_-]+\Z")
@@ -57,6 +59,16 @@ class CompiledHost:
 def is_unified_data(data: object) -> bool:
     return isinstance(data, dict) and isinstance(data.get("host"), dict)
 
+def detect_host_provider(data: object) -> str:
+    """Resolve the package provider ('portage' | 'pacman') for a host manifest."""
+    if not is_unified_data(data):
+        return "portage"
+    assert isinstance(data, dict)
+    htbl = data["host"]
+    if isinstance(exp := htbl.get("provider"), str) and exp in config.VALID_PROVIDERS:
+        return exp
+    return "pacman" if "pacman" in data else "portage"
+
 def load_host_toml(host_dir: Path) -> dict[str, Any]:
     if not (ht := host_dir / "host.toml").is_file():
         return {}
@@ -80,7 +92,7 @@ def unified_binhost_enabled(host_dir: Path) -> bool:
         data = load_host_toml(host_dir)
     except (OSError, ValueError):
         return False
-    if not is_unified_data(data):
+    if not is_unified_data(data) or detect_host_provider(data) != "portage":
         return False
     pt = data.get("portage") if isinstance(data.get("portage"), dict) else {}
     raw_m = data["host"].get("mixins", ())
@@ -154,6 +166,18 @@ def _compiled_portage_paths(data: dict[str, Any]) -> set[str]:
         paths.add("package.accept_keywords/00-overlays")
     return paths
 
+def _compiled_pacman_paths(data: dict) -> frozenset[str]:
+    if detect_host_provider(data) != "pacman":
+        return frozenset()
+    hw = data.get("hardware") if isinstance(data.get("hardware"), dict) else {}
+    pm = data.get("pacman") if isinstance(data.get("pacman"), dict) else {}
+    paths: set[str] = set()
+    if "make_jobs" in hw or (isinstance(pm.get("makepkg_conf"), dict) and pm["makepkg_conf"]):
+        paths.add("makepkg.conf.d/90-locezos.conf")
+    if "parallel_downloads" in pm or "color" in pm:
+        paths.add("pacman.d/locezos-options.conf")
+    return frozenset(paths)
+
 def _norm_unit(raw: object) -> str | None:
     if not isinstance(raw, str) or not (u := raw.strip()) or u.startswith("-") or "/" in u or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u):
         return None
@@ -213,7 +237,7 @@ def lint_unified_manifest(
     if "host" not in data:
         return []
     issues: list[tuple[str, str]] = [("ERROR", f"unknown top-level section [{k}] (allowed: {', '.join(_TOP_SECTIONS)})") for k in sorted(set(data) - _KEYS["top"])]
-    add, arch = issues.append, None
+    add, arch, exp_provider = issues.append, None, None
     if (htbl := _check_tbl(data["host"], _KEYS["host"], "[host]", issues)) is not None:
         if "arch" not in htbl:
             add(("ERROR", "[host] missing required key 'arch'"))
@@ -221,6 +245,11 @@ def lint_unified_manifest(
             add(("ERROR", f"[host] invalid arch {htbl['arch']!r} (expected {', '.join(config.VALID_ARCHES)})"))
         else:
             arch = htbl["arch"]
+        if "provider" in htbl:
+            if not isinstance(htbl["provider"], str) or htbl["provider"] not in config.VALID_PROVIDERS:
+                add(("ERROR", f"[host] invalid provider {htbl['provider']!r} (expected {', '.join(config.VALID_PROVIDERS)})"))
+            else:
+                exp_provider = htbl["provider"]
         if "mixins" in htbl and (mx := _check_strlist(htbl["mixins"], "[host] mixins", issues)) is not None:
             seen_m: set[str] = set()
             for m in mx:
@@ -232,6 +261,12 @@ def lint_unified_manifest(
                     if m in seen_m:
                         add(("WARN", f"[host] duplicate mixin {m!r}"))
                     seen_m.add(m)
+    if "portage" in data and "pacman" in data:
+        add(("ERROR", "cannot declare both [portage] and [pacman] in the same host.toml"))
+    if exp_provider == "pacman" and "portage" in data:
+        add(("ERROR", "[host] provider = 'pacman' conflicts with [portage] section"))
+    if exp_provider == "portage" and "pacman" in data:
+        add(("ERROR", "[host] provider = 'portage' conflicts with [pacman] section"))
     eff_mj: int | None = 2
     if "hardware" in data and (hw := _check_tbl(data["hardware"], _KEYS["hw"], "[hardware]", issues)) is not None:
         for lk in ("cpu_flags", "video_cards", "input_devices"):
@@ -314,6 +349,24 @@ def lint_unified_manifest(
                                 add(("WARN", f"[portage.make_defaults.{mkey}] duplicates [hardware].{hk} — declare hardware flags only in [hardware]"))
             if pt.get("l10n") and "L10N" in md_tbl:
                 add(("WARN", "[portage.make_defaults.L10N] duplicates [portage].l10n — declare L10N only in [portage].l10n"))
+    if "pacman" in data and (pm := _check_tbl(data["pacman"], _KEYS["pacman"], "[pacman]", issues)) is not None:
+        for lk in ("packages", "exclude", "aur"):
+            if lk in pm and (lv := _check_strlist(pm[lk], f"[pacman] {lk}", issues)) is not None:
+                issues.extend(("ERROR", f"[pacman] invalid {lk} package {p!r}") for p in lv if not config.PACMAN_PKG_RE.match(p))
+        if "aur_helper" in pm and (not isinstance(pm["aur_helper"], str) or pm["aur_helper"] not in _VALID_AUR_HELPERS):
+            add(("ERROR", f"[pacman] invalid aur_helper {pm['aur_helper']!r} (expected {', '.join(sorted(_VALID_AUR_HELPERS))})"))
+        if "parallel_downloads" in pm:
+            pd = pm["parallel_downloads"]
+            if isinstance(pd, bool) or not isinstance(pd, int) or not (1 <= pd <= 32):
+                add(("ERROR", f"[pacman] invalid parallel_downloads {pd!r} (expected integer 1-32)"))
+        if "color" in pm and not isinstance(pm["color"], bool):
+            add(("ERROR", f"[pacman] invalid color {pm['color']!r} (expected boolean)"))
+        if "makepkg_conf" in pm and (mt := _check_tbl(pm["makepkg_conf"], None, "[pacman.makepkg_conf]", issues)) is not None:
+            for k, v in mt.items():
+                if not isinstance(k, str) or not _MAKE_KEY_RE.match(k):
+                    add(("ERROR", f"[pacman.makepkg_conf] invalid variable name {k!r}"))
+                if not _is_safe_make_val(v):
+                    add(("ERROR", f"[pacman.makepkg_conf.{k}] unsafe or non-string value {v!r}"))
     if "services" in data and (sv := _check_tbl(data["services"], _KEYS["svc"], "[services]", issues)) is not None:
         sets: dict[str, set[str]] = {}
         for sk in ("enable", "disable", "user_enable", "user_disable"):
@@ -327,6 +380,7 @@ def lint_unified_manifest(
         for ek, dk in (("enable", "disable"), ("user_enable", "user_disable")):
             issues.extend(("ERROR", f"[services] unit {u!r} listed in both {ek} and {dk}") for u in sorted(sets.get(ek, set()) & sets.get(dk, set())))
     compiled_portage = _compiled_portage_paths(data)
+    compiled_pacman = _compiled_pacman_paths(data)
     seen_fhs: dict[str, str] = {}
 
     def _lint_fhs_entry(section: str, raw_key: object, ent: object, root: str, trel: str) -> None:
@@ -348,6 +402,8 @@ def lint_unified_manifest(
                 add(("ERROR", f"{label} {reason}"))
             elif subrel in compiled_portage:
                 add(("ERROR", f"{label} collision on /etc/portage/{subrel}: already compiled by [portage] — edit [portage] instead"))
+        elif root == "/etc" and trel in compiled_pacman:
+            add(("ERROR", f"{label} collision on /etc/{trel}: already compiled by [pacman] — edit [pacman] or [hardware] instead"))
         if isinstance(ent, str) or (etbl := _check_tbl(ent, _KEYS["etc"], label, issues)) is None:
             return
         hc, hs = ("content" in etbl), ("source" in etbl)
@@ -417,6 +473,7 @@ def resolve_fhs_entries(data: dict, host_dir: Path) -> dict[str, list[tuple[str,
     """Resolve [etc] & [files] entries grouped by root: /etc (non-portage), /etc/portage, /boot/loader, /usr/local."""
     roots = ("/etc", "/etc/portage", *(r for r in config.ALLOWED_FHS_ROOTS if r != "/etc"))
     grouped: dict[str, list[tuple[str, bytes | None, int, bool, Path | None]]] = {r: [] for r in roots}
+    compiled_pacman = _compiled_pacman_paths(data)
     seen: set[str] = set()
 
     def _add(root: str, item: tuple[str, bytes | None, int, bool, Path | None], label: str) -> None:
@@ -432,6 +489,8 @@ def resolve_fhs_entries(data: dict, host_dir: Path) -> dict[str, list[tuple[str,
             if (reason := _reserved_portage_reason(subrel)) is not None:
                 raise ValueError(f"{label} {reason}")
             grouped["/etc/portage"].append((subrel, raw_b, mode, is_t, src_p))
+        elif root == "/etc" and trel in compiled_pacman:
+            raise ValueError(f"{label} collision on /etc/{trel}: already compiled by [pacman]")
         else:
             grouped[root].append((trel, raw_b, mode, is_t, src_p))
 

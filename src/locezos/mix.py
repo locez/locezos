@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from . import config, grimoire, mix_ops, mixins as mixin_lib, portage, system, ui
+from . import config, grimoire, mix_ops, mixins as mixin_lib, pacman, portage, system, ui
 from .context import Context, HostSpec
 
 def _fzf_pick(lines: list[str], prompt: str, header: str) -> list[str] | None:
@@ -64,6 +64,25 @@ def _cmd_search(ctx: Context, spec: HostSpec, query: str, *, pick: bool = False,
     print()
     apply_after_mix(ctx, spec, "add", new_overlays=[], yes=yes) if apply else ui.info(f"Next: run '{ctx.prog} bloom portage && {ctx.prog} weave' (or pass --apply)")
 def _cmd_adopt(ctx: Context, spec: HostSpec, requested: list[str], *, adopt_all: bool = False, apply: bool = False) -> None:
+    if spec.provider == "pacman":
+        _, world, _, adhoc = pacman.load_declared_and_installed(spec)
+        if requested:
+            if (bad := next((p for p in requested if not config.PACMAN_PKG_RE.match(p)), None)) is not None:
+                ui.die(f"invalid pacman package '{bad}'")
+            chosen = list(requested)
+        elif not adhoc:
+            return ui.ok("No ad-hoc explicit pacman packages — everything is already declarative!")
+        elif adopt_all:
+            chosen = adhoc
+        else:
+            _print_sec(f"Ad-hoc explicit pacman packages ({len(adhoc)})", [f"  {ui.paint('gold', '+')} {a}" for a in adhoc])
+            return ui.info(f"\nRun '{ctx.prog} mix adopt <pkg> ...' or '{ctx.prog} mix adopt --all'")
+        arch = mix_ops.detect_host_arch(ctx, spec)
+        for p in chosen:
+            mix_ops.add_package(ctx, spec, arch, p)
+        if apply:
+            pacman.apply_pacman(ctx, spec, dry_run=False)
+        return
     prof, world, _ = portage.load_profile_and_world(ctx)
     if prof is None:
         ui.die("Portage API unavailable — cannot inspect @world vs @profile")
@@ -97,8 +116,8 @@ def apply_after_mix(ctx: Context, spec: HostSpec, action: str, *, new_overlays: 
     if action == "rm":
         packages_mod.run_prune(ctx, spec, dry_run=False)
     else:
-        portage.apply_portage(ctx, spec, dry_run=False)
-        if new_overlays:
+        layers_mod.pkg_provider(spec).apply(ctx, spec, dry_run=False)
+        if new_overlays and spec.provider == "portage":
             mix_ops.sync_overlays(new_overlays)
         if action != "overlay":
             packages_mod.run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
@@ -117,12 +136,16 @@ def cmd_mix(ctx: Context, args) -> None:
     if action == "adopt":
         return _cmd_adopt(ctx, spec, args.packages, adopt_all=args.all, apply=args.apply)
     if action in ("add", "rm"):
+        known_mixins = set(mixin_lib.discover_mixins(ctx)) if spec.provider == "pacman" else set()
         for tgt in args.targets:
-            if "/" in tgt:
+            is_pkg = ("/" in tgt) if spec.provider == "portage" else (tgt not in known_mixins)
+            if is_pkg:
                 mix_ops.add_package(ctx, spec, arch, tgt) if action == "add" else mix_ops.rm_package(ctx, spec, tgt)
             else:
                 new_ov.extend(mix_ops.add_mixin(ctx, spec, arch, tgt, with_overlays=getattr(args, "with_overlays", False))) if action == "add" else mix_ops.rm_mixin(ctx, spec, tgt)
                 spec, chg_m = system.resolve_host(ctx, spec.host), True
+    elif action in ("pick", "use", "overlay") and spec.provider != "portage":
+        ui.die(f"'mix {action}' is only supported on portage hosts")
     elif action == "pick":
         new_ov.extend(mix_ops.pick_from_mixin(ctx, spec, args.mixin, args.packages, with_overlays=getattr(args, "with_overlays", False)))
     elif action == "use":
@@ -135,4 +158,5 @@ def cmd_mix(ctx: Context, args) -> None:
     if getattr(args, "apply", False):
         apply_after_mix(ctx, spec, action, new_overlays=new_ov, yes=getattr(args, "yes", False), changed_mixins=chg_m)
     else:
-        ui.info(f"Next: run '{ctx.prog} {'bloom services' if action == 'service' else (f'bloom portage && {ctx.prog} prune' if action == 'rm' else f'bloom portage && {ctx.prog} weave')}' (or pass --apply)")
+        pkg_layer = spec.provider
+        ui.info(f"Next: run '{ctx.prog} {'bloom services' if action == 'service' else (f'bloom {pkg_layer} && {ctx.prog} prune' if action == 'rm' else f'bloom {pkg_layer} && {ctx.prog} weave')}' (or pass --apply)")

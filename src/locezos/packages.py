@@ -7,7 +7,7 @@ import shlex
 import shutil
 import subprocess
 
-from . import grimoire, layers, portage, system, ui
+from . import grimoire, layers, pacman, portage, system, ui
 from .context import Context
 
 def _portage_prep(ctx: Context, spec, *, dry_run: bool) -> None:
@@ -17,6 +17,9 @@ def _warn_autounmask(ctx: Context, spec) -> None:
     if dr := portage.autounmask_drift(ctx, spec):
         ui.warn(f"Autounmask updated: {', '.join(dr)} — run '{ctx.prog} gather portage'")
 def run_weave(ctx: Context, spec, *, scope: str = "profile", sync: bool = False, yes: bool = False, dry_run: bool = False) -> None:
+    if spec.provider == "pacman":
+        pacman.PacmanProvider().weave(ctx, spec, scope=scope, sync=sync, dry_run=dry_run, yes=yes)
+        return
     ui.banner(f"✿ {ctx.brand} · Weave ✦ host: {spec.host} [{'preview:' + scope if dry_run else scope}]")
     _portage_prep(ctx, spec, dry_run=dry_run)
     if sync:
@@ -43,6 +46,9 @@ def run_weave(ctx: Context, spec, *, scope: str = "profile", sync: bool = False,
     print("\n" + ui.paint("sakura", f"✦ Weaving complete! {spec.host}'s packages are woven cleanly. ✦"))
 
 def run_prune(ctx: Context, spec, *, dry_run: bool = False) -> None:
+    if spec.provider == "pacman":
+        pacman.PacmanProvider().prune(ctx, spec, dry_run=dry_run)
+        return
     ui.banner(f"✿ {ctx.brand} · Prune ✦ host: {spec.host} [{'preview' if dry_run else 'apply'}]")
     _portage_prep(ctx, spec, dry_run=dry_run)
     ui.heading("Pruning redundant /var/lib/portage/world entries")
@@ -76,16 +82,22 @@ def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
             ui.info(f"[WEAVE] Would run '{ctx.prog} weave'")
         else:
             run_weave(ctx, spec, scope="profile", sync=False, yes=yes, dry_run=False)
-    elif target in ("all", "portage") and (missing := portage.load_profile_and_world(ctx)[2]):
+    elif spec.provider == "pacman" and target in ("all", "pacman"):
+        if missing := pacman.load_declared_and_installed(spec)[2]:
+            print(ui.paint("gold", f"✧ {len(missing)} declared pacman package(s) not yet installed — run '{ctx.prog} weave' to install! ✧"))
+    elif spec.provider == "portage" and target in ("all", "portage") and (missing := portage.load_profile_and_world(ctx)[2]):
         print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))
 
 def cmd_weave(ctx: Context, args: argparse.Namespace) -> None:
+    spec = system.resolve_host(ctx, args.host)
     if getattr(args, "bloom", False):
-        layers.bloom_layers(ctx, system.resolve_host(ctx, args.host), "all", dry_run=args.dry_run, show_diff=False)
+        layers.bloom_layers(ctx, spec, "all", dry_run=args.dry_run, show_diff=False)
     if args.scope == "crossdev":
+        if spec.provider != "portage":
+            ui.die("crossdev is only supported on portage hosts")
         cmd_crossdev(ctx, args)
         return
-    run_weave(ctx, system.resolve_host(ctx, args.host), scope=args.scope, sync=args.sync, yes=args.yes, dry_run=args.dry_run)
+    run_weave(ctx, spec, scope=args.scope, sync=args.sync, yes=args.yes, dry_run=args.dry_run)
 
 cmd_prune = lambda ctx, args: run_prune(ctx, system.resolve_host(ctx, args.host), dry_run=args.dry_run)
 
@@ -94,11 +106,15 @@ def cmd_gather(ctx: Context, args: argparse.Namespace) -> None:
     if args.running and args.scope == "portage":
         ui.die("--running only applies when gathering kernel config")
     if args.scope in ("all", "portage"):
-        ui.heading(f"Gathering autounmask fragments -> {ctx.rel_display(spec.host_dir)}")
-        for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
-            if (src := ctx.portage_dst / rel).is_file():
-                (dst := spec.host_dir / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dst)
+        if spec.provider != "portage":
+            if args.scope == "portage":
+                ui.info(f"Skipped Portage autounmask gather on {spec.provider} host")
+        else:
+            ui.heading(f"Gathering autounmask fragments -> {ctx.rel_display(spec.host_dir)}")
+            for rel in ("package.use/zz-autounmask", "package.accept_keywords/zz-autounmask"):
+                if (src := ctx.portage_dst / rel).is_file():
+                    (dst := spec.host_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dst)
     rcfg = layers.kernel_config_path(spec)
     if args.scope == "kernel" or args.running or (args.scope == "all" and rcfg.is_file()):
         rel, (ltxt, lsrc) = ctx.rel_display(rcfg), layers.read_live_kernel_config(ctx, prefer_running=args.running)

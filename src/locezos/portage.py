@@ -26,7 +26,7 @@ class _UnifiedStage:
 
 DEFAULT_PORTAGE_MANIFEST = Path("/var/lib/locezos/managed-portage.json")
 _PORTAGE_NEVER_PRUNE = frozenset({"zz-autounmask"})
-PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "mixins.toml", "hardware.toml", "presets.toml", "README.md")
+PROFILE_REPO_EXCLUDES = ("etc/", "services", "user-services", "*.packages", "mixins.toml", "hardware.toml", "presets.toml", "README.md")
 _sha256_bytes = kernel.sha256_bytes
 _USE_DESC_CACHE: dict[str, str] | None = None
 _USE_EXPAND_CACHE: tuple[str, ...] | None = None

@@ -12,6 +12,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = PACKAGE_ROOT.parent.parent
 TEMPLATES_DIR, SCRIPTS_DIR = PACKAGE_ROOT / "templates", PACKAGE_ROOT / "scripts"
 VALID_TIERS, VALID_ARCHES = ("core", "desktop", "extra", "garden"), ("amd64", "arm64")
+VALID_PROVIDERS: tuple[str, ...] = ("portage", "pacman")
 BASE_PROFILE: dict[str, str] = {"amd64": "gentoo:default/linux/amd64/23.0/systemd", "arm64": "gentoo:default/linux/arm64/23.0/systemd"}
 REPO_DST, PORTAGE_DST = Path("/var/db/repos/locezos"), Path("/etc/portage")
 ALLOWED_FHS_ROOTS: tuple[str, ...] = ("/etc", "/boot/loader", "/usr/local")
@@ -25,8 +26,10 @@ HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 CMD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 ATOM_RE = re.compile(r"^-?(?:[<>=~]+)?[A-Za-z0-9_+-]+/[A-Za-z0-9_+][A-Za-z0-9_+.-]*(?::[A-Za-z0-9_.+-]+)?(?:::[A-Za-z0-9_-]+)?\Z")
+PACMAN_PKG_RE = re.compile(r"^[a-z0-9@._+][a-z0-9@._+-]{0,127}\Z")
 USE_FLAG_RE = re.compile(r"^-?[A-Za-z0-9][A-Za-z0-9_@+.-]*\Z")
 CFG_PROTECT_RE = re.compile(r"^\._cfg\d{4}_")
+PACNEW_SUFFIXES: tuple[str, ...] = (".pacnew", ".pacsave")
 
 def brand_for(prog: str) -> str:
     return "LocezOS" if prog == "locezos" else prog

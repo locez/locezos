@@ -120,7 +120,7 @@ CLI_SCHEMA: dict = {
             }),
         }),
         "bloom": _c("✦ Reconcile declared layers onto the live host", "packages:cmd_bloom", [
-            _o("target", "Layer to reconcile (default: all)", nargs="?", choices=("all", "portage", "etc", "services", "eselect", "kernel", "realm", "veil"), default="all"),
+            _o("target", "Layer to reconcile (default: all)", nargs="?", choices=("all", "portage", "pacman", "etc", "services", "eselect", "kernel", "realm", "veil"), default="all"),
             _DRY,
             _f("--diff", "Show inline diffs during --dry-run", default=False),
             _f("--weave", "Also weave @profile packages after blooming", default=False),

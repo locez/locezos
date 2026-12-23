@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import shutil
 
-from . import config, doctor, grimoire, hardware, kernel, layers, mix_ops, mixins as mixin_lib, portage, system, ui
+from . import config, doctor, grimoire, hardware, kernel, layers, mix_ops, mixins as mixin_lib, pacman, portage, system, ui
 from .context import Context, HostSpec
 
 PLACEMENT_CONSTRAINTS: dict[str, str] = {
@@ -43,15 +43,24 @@ def collect_context_snapshot(ctx: Context, spec: HostSpec, *, include_doctor: bo
         hw = hardware.probe_hardware(host_arch)
         mj, ej = hardware.recommend_portage_jobs(hw.cpu_threads, hw.ram_gib)
         hw_data = {**asdict(hw), "form_factor": hw.form_factor, "recommended_make_jobs": mj, "recommended_emerge_jobs": ej}
-    if is_uni:
+    if spec.provider == "pacman":
+        pm = hcfg.get("pacman") if isinstance(hcfg.get("pacman"), dict) else {}
+        host_added = {str(p) for p in (pm.get("packages") or ()) if isinstance(p, str)} | {str(p) for p in (pm.get("aur") or ()) if isinstance(p, str)}
+        host_excluded = {str(e) for e in (pm.get("exclude") or ()) if isinstance(e, str)}
+        use_rules: dict[str, list[str]] = {}
+        prof, world, missing, adhoc = pacman.load_declared_and_installed(spec)
+    elif is_uni:
         pt = hcfg.get("portage") if isinstance(hcfg.get("portage"), dict) else {}
         host_added = {p.partition("::")[0] for p in (pt.get("packages") or ()) if isinstance(p, str)}
         host_excluded = {e for e in (pt.get("exclude") or ()) if isinstance(e, str)}
         use_rules = {str(a): [str(f) for f in fs] for a, fs in sorted((pt.get("use") or {}).items()) if isinstance(fs, list)}
+        prof, world, missing = portage.load_profile_and_world(ctx)
+        adhoc = portage.world_breakdown(prof, world)[2]
     else:
         host_added, host_excluded = mix_ops.host_package_state(spec)
         use_rules = system.read_use_rules(spec.prof_dir / "package.use")
-    prof, world, missing = portage.load_profile_and_world(ctx)
+        prof, world, missing = portage.load_profile_and_world(ctx)
+        adhoc = portage.world_breakdown(prof, world)[2]
     etc_vars, st = system.build_etc_template_vars(ctx, spec), layers.inspect_host_state(ctx, spec)
     git_v2, failed = doctor.drain_probes(gprocs, fproc)
     doc_checks = [asdict(c) for c in doctor.run_doctor_checks(ctx, spec, git_outputs=git_v2, failed_units=failed)] if include_doctor else []
@@ -73,12 +82,12 @@ def collect_context_snapshot(ctx: Context, spec: HostSpec, *, include_doctor: bo
     except ValueError:
         pass
     return {
-        "schema_version": 1, "locezos_version": config.locezos_version(ctx.framework_root), "host": spec.host, "arch": host_arch, "is_local_host": is_local, "is_split_garden": ctx.is_split_garden,
+        "schema_version": 1, "locezos_version": config.locezos_version(ctx.framework_root), "host": spec.host, "arch": host_arch, "provider": spec.provider, "is_local_host": is_local, "is_split_garden": ctx.is_split_garden,
         "paths": {"framework_root": str(ctx.framework_root), "garden_root": str(ctx.garden_root), "host_dir": str(spec.host_dir), "profile_dir": str(spec.prof_dir), "host_toml": str(spec.host_dir / "host.toml"), "etc_manifest": str(ctx.etc_manifest_path)},
         "hardware": hw_data, "active_mixins": system.active_mixin_names(spec), "active_fibers": active_fibers,
         **({"fiber_collision": fiber_collision} if fiber_collision is not None else {}),
-        "available_mixins": {n: {"tier": i.tier, "source": i.source, "arches": list(i.arches), "overlays": list(i.overlays), "binpkg_friendly": i.binpkg_friendly, "overrides_upstream": i.overrides_upstream, "summary": i.summary} for n, i in sorted(mixin_lib.discover_mixins(ctx).items())},
-        "packages": {"host_added": sorted(host_added), "host_excluded": sorted(host_excluded), "inherited_count": len(mix_ops.inherited_mixin_packages(spec)), "profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing": missing, "adhoc_world": portage.world_breakdown(prof, world)[2]},
+        "available_mixins": {n: {"tier": i.tier, "source": i.source, "arches": list(i.arches), "providers": list(i.providers), "overlays": list(i.overlays), "binpkg_friendly": i.binpkg_friendly, "overrides_upstream": i.overrides_upstream, "summary": i.summary} for n, i in sorted(mixin_lib.discover_mixins(ctx).items())},
+        "packages": {"host_added": sorted(host_added), "host_excluded": sorted(host_excluded), "inherited_count": len(mix_ops.inherited_mixin_packages(spec)), "profile_count": len(prof) if prof is not None else None, "world_count": len(world), "missing": missing, "adhoc_world": adhoc},
         "crossdev": crossdev, "extra_files": extra_files,
         "host_use_rules": use_rules,
         "services": {k: [{"unit": u, "disabled": d} for u, d in system.collect_service_entries(spec, fn)] for k, fn in (("system", "services"), ("user", "user-services"))},
@@ -93,7 +102,13 @@ def run_verify(ctx: Context, spec: HostSpec, *, check_weave: bool = False, stric
     le, lw = sum(1 for i in issues if i["severity"] == "ERROR"), sum(1 for i in issues if i["severity"] == "WARN")
     lint_ok, st, weave_res, weave_ok = (le == 0 and (not strict_lint or lw == 0)), layers.inspect_host_state(ctx, spec), None, True
     if check_weave:
-        if not shutil.which("emerge"):
+        if spec.provider == "pacman":
+            if not shutil.which("pacman"):
+                weave_res, weave_ok = {"ran": False, "ok": False, "error": "pacman not found on PATH"}, False
+            else:
+                _, _, miss_p, _ = pacman.load_declared_and_installed(spec)
+                weave_res, weave_ok = {"ran": True, "ok": True, "returncode": 0, "command": "pacman -Qq", "missing": miss_p}, True
+        elif not shutil.which("emerge"):
             weave_res, weave_ok = {"ran": False, "ok": False, "error": "emerge not found on PATH"}, False
         else:
             cmd = ["emerge", "-pv", "--ask=n", "--changed-use", "--noreplace", "@profile"]

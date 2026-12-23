@@ -5,7 +5,7 @@ description: Architect, curate, and maintain a LocezOS personal garden repositor
 
 # LocezOS Garden — Declarative Fleet Architect & Steward Skill
 
-Use this skill when **designing, refactoring, or auditing** a LocezOS garden repository (e.g. `~/locezos-blooms` or any user's `<name>-blooms`), or deciding the exact boundary between upstream `locezos` (**29 acyclic modules**, powered by L2.5 `kernel.py` Cordis Spatiotemporal Microkernel [`arXiv:2608.25512`]: Revertible Effects [`FileEffect`/`BlockEffect`/`UnitEffect`/`SecretEffect`/`TreeSyncEffect`], Reactive Coeffects [`FiberContext` with `provides`/`inject`/`optional` + `EffectCollisionError`], Three-Role Seams [`fhs`/`pkg`/`init`/`firewall`/`realm`/`secrets`], and unified reversible `/var/lib/locezos/effects.json` ledger), personal garden mixins, and single-host configs.
+Use this skill when **designing, refactoring, or auditing** a LocezOS garden repository (e.g. `~/locezos-blooms` or any user's `<name>-blooms`), or deciding the exact boundary between upstream `locezos` (**30 acyclic modules**, powered by L2.5 `kernel.py` Cordis Spatiotemporal Microkernel [`arXiv:2608.25512`] with dual `PackageSeam` providers `PortageProvider` + Arch `PacmanProvider`: Revertible Effects [`FileEffect`/`BlockEffect`/`UnitEffect`/`SecretEffect`/`TreeSyncEffect`], Reactive Coeffects [`FiberContext` with `provides`/`inject`/`optional` + `EffectCollisionError`], Three-Role Seams [`fhs`/`pkg`/`init`/`firewall`/`realm`/`secrets`], and unified reversible `/var/lib/locezos/effects.json` ledger), personal garden mixins, and single-host configs.
 
 ## 0. The 3-Rule AI Declarative Contract (Zero-Mistake Garden Editing)
 

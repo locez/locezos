@@ -1,18 +1,18 @@
 """Executable formal-verification & bounded-model-checking suite for LocezOS invariants.
 
-Encodes all 77 formal invariants specified in `docs/INVARIANTS.md`:
+Encodes all 78 formal invariants specified in `docs/INVARIANTS.md`:
   - 16 baseline-proved invariants (`TestProvedInvariants`)
   - 33 regression & counterexample invariants (`TestCounterexampleInvariants`, covering
     `CE-01`..`CE-23` and Wave-2 regressions `NEW-CE-01`..`NEW-CE-06`)
   - 10 Phase-4 Modern OS invariants (`TestModernOSInvariants`,
     `INV-M4`..`INV-M8`, `INV-M11`..`INV-M15`, covering resolved `CE-M1`, `CE-M2`, `CE-M4`, `CE-M6`
-    & 29-module/12-cmd poetic CLI closure)
+    & 30-module/12-cmd poetic CLI closure)
   - 6 Phase-5 ("Grimoire" unified single-file `host.toml`) invariants
     (`TestGrimoireInvariants`, `INV-G1`..`INV-G6`)
   - 6 Wave-7 Path-Independence & Deletion Convergence invariants
     (`TestDeletionConvergenceInvariants`, `INV-DEL1`..`INV-DEL6`)
-  - 6 Wave-8 Cordis Spatiotemporal Microkernel invariants
-    (`TestCordisInvariants`, `INV-CRD1`..`INV-CRD6`).
+  - 7 Wave-8 Cordis Spatiotemporal Microkernel & Multi-Provider Seam invariants
+    (`TestCordisInvariants`, `INV-CRD1`..`INV-CRD7`).
 
 Completely hermetic: runs in temporary directories with zero mutations to `/etc` or the repo.
 """
@@ -61,6 +61,7 @@ from locezos import (
     mix_tui,
     mixins,
     packages,
+    pacman,
     portage,
     plugins,
     realm,
@@ -414,10 +415,11 @@ class TestProvedInvariants(unittest.TestCase):
 
     def test_inv_c1_full_import_dag_acyclic(self) -> None:
         graph, _, _, _ = self._scan_pkg_ast()
-        self.assertEqual(len(graph), 29, f"Expected 29 modules, got {len(graph)}: {sorted(graph)}")
+        self.assertEqual(len(graph), 30, f"Expected 30 modules, got {len(graph)}: {sorted(graph)}")
         self.assertIn("kernel", graph)
+        self.assertIn("pacman", graph)
         self.assertNotIn("chrono", graph)
-        l3_plus = {"portage", "layers", "realm", "veil", "mixins"}
+        l3_plus = {"portage", "pacman", "layers", "realm", "veil", "mixins"}
         self.assertTrue(
             graph["kernel"].isdisjoint(l3_plus),
             f"L2.5 kernel.py must never import L3+ modules: {sorted(graph['kernel'] & l3_plus)}",
@@ -425,6 +427,10 @@ class TestProvedInvariants(unittest.TestCase):
         self.assertTrue(
             graph["kernel"] <= {"config", "context", "system", "ui"},
             f"L2.5 kernel.py may only import L0-L2 modules, got: {sorted(graph['kernel'])}",
+        )
+        self.assertTrue(
+            graph["pacman"] <= {"config", "context", "grimoire", "kernel", "system", "ui"},
+            f"L3 pacman.py must stay strictly isolated from portage/layers/mixins, got: {sorted(graph['pacman'])}",
         )
         self.assertNotIn("realm", graph.get("system", set()), "L2 system.py must never import L3 realm.py")
         self.assertNotIn("kernel", graph.get("system", set()), "L2 system.py must never import L2.5 kernel.py")
@@ -1608,16 +1614,17 @@ class TestModernOSInvariants(unittest.TestCase):
         self.assertNotIn("weave --bloom", cp_nw.stdout)
 
     def test_inv_m15_closure_29_modules_12_cmds_24_mixins_6_presets(self) -> None:
-        # 1. Exactly 29 Python modules (incl. L2.5 kernel + grimoire, zero chrono) with acyclic DAG and zero encapsulation violations
+        # 1. Exactly 30 Python modules (incl. L2.5 kernel + grimoire + L3 pacman, zero chrono) with acyclic DAG and zero encapsulation violations
         py_mods = sorted(p.stem for p in config.PACKAGE_ROOT.glob("*.py"))
-        self.assertEqual(len(py_mods), 29, f"Expected 29 modules, got {len(py_mods)}: {py_mods}")
+        self.assertEqual(len(py_mods), 30, f"Expected 30 modules, got {len(py_mods)}: {py_mods}")
         self.assertIn("grimoire", py_mods)
         self.assertIn("kernel", py_mods)
+        self.assertIn("pacman", py_mods)
         self.assertNotIn("chrono", py_mods)
         t_proved = TestProvedInvariants()
         graph, func_local, priv_from, priv_attr = t_proved._scan_pkg_ast()
-        self.assertEqual(len(graph), 29)
-        l3_plus = {"portage", "layers", "realm", "veil", "mixins"}
+        self.assertEqual(len(graph), 30)
+        l3_plus = {"portage", "pacman", "layers", "realm", "veil", "mixins"}
         self.assertTrue(
             graph["kernel"].isdisjoint(l3_plus),
             f"L2.5 kernel.py must never import L3+ modules: {sorted(graph['kernel'] & l3_plus)}",
@@ -3661,11 +3668,11 @@ class TestCordisInvariants(unittest.TestCase):
             inc_ok = {"host": {"arch": "amd64"}, "portage": {"make_defaults": {"INPUT_DEVICES": "wacom"}}}
             self.assertEqual(grimoire.lint_unified_manifest(inc_ok), [])
 
-            # 4. Protocol purity: kernel.py has zero Portage/Gentoo references & distro-agnostic sections reject Portage keys
+            # 4. Protocol purity: kernel.py has zero distro/pkg-manager references & distro-agnostic sections reject Portage keys
             kernel_src = (config.PACKAGE_ROOT / "kernel.py").read_text(encoding="utf-8")
             self.assertIsNone(
-                re.search(r"portage|gentoo", kernel_src, re.IGNORECASE),
-                "L2.5 kernel.py must stay 100% distro/package-manager-agnostic (zero portage/gentoo references)",
+                re.search(r"portage|gentoo|pacman|archlinux", kernel_src, re.IGNORECASE),
+                "L2.5 kernel.py must stay 100% distro/package-manager-agnostic (zero portage/gentoo/pacman/archlinux references)",
             )
             for leaked_manifest in (
                 {"host": {"arch": "amd64", "base_profile": config.BASE_PROFILE["amd64"]}},
@@ -3750,6 +3757,202 @@ class TestCordisInvariants(unittest.TestCase):
                     [],
                     f"CE-CRD6c: packages.cmd_crossdev executed unvalidated classic crossdev.targets injection: {ran_cls}",
                 )
+
+    def test_inv_crd7_pacman_provider_seam_protocol_and_convergence(self) -> None:
+        """INV-CRD7: Arch Linux PacmanProvider implements PackageSeam end-to-end with zero Gentoo leakage."""
+        self.assertIsInstance(pacman.PacmanProvider(), kernel.PackageSeam)
+        self.assertEqual(pacman.PacmanProvider().name, "pacman")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            garden = base / "arch-blooms"
+            (garden / "profiles").mkdir(parents=True)
+            (garden / "profiles/repo_name").write_text("arch-blooms\n", encoding="utf-8")
+            hdir = garden / "hosts/archbox"
+            hdir.mkdir(parents=True)
+
+            # 1. Protocol validation: mutual exclusion, shell-injection, owner collisions & provider-incompatible mixins
+            for bad in (
+                {"host": {"arch": "amd64"}, "portage": {}, "pacman": {}},
+                {"host": {"arch": "amd64", "provider": "pacman"}, "portage": {}},
+                {"host": {"arch": "amd64", "provider": "portage"}, "pacman": {}},
+                {"host": {"arch": "amd64", "provider": "dnf"}},
+                {"host": {"arch": "amd64"}, "pacman": {"packages": ["-bad", "cat/pkg"]}},
+                {"host": {"arch": "amd64"}, "pacman": {"aur_helper": "evil"}},
+                {"host": {"arch": "amd64"}, "pacman": {"parallel_downloads": 0}},
+                {"host": {"arch": "amd64"}, "pacman": {"parallel_downloads": 33}},
+                {"host": {"arch": "amd64"}, "pacman": {"parallel_downloads": True}},
+                {"host": {"arch": "amd64"}, "pacman": {"color": "yes"}},
+                {"host": {"arch": "amd64"}, "pacman": {"makepkg_conf": {"MAKEFLAGS": "$(id)"}}},
+                {"host": {"arch": "amd64"}, "pacman": {"makepkg_conf": {"MAKEFLAGS": "foo\\"}}},
+                {"host": {"arch": "amd64"}, "hardware": {"make_jobs": 8}, "pacman": {}, "etc": {"makepkg.conf.d/90-locezos.conf": {"content": "X\n"}}},
+                {"host": {"arch": "amd64"}, "pacman": {"color": True}, "files": {"/etc/pacman.d/locezos-options.conf": {"content": "X\n"}}},
+            ):
+                issues = grimoire.lint_unified_manifest(bad)
+                self.assertTrue(any(s == "ERROR" for s, _ in issues), f"Expected ERROR for invalid pacman manifest: {bad!r}")
+
+            ctx = Context(
+                config.REPO_ROOT,
+                garden,
+                etc_manifest_path=base / "state/managed-etc.json",
+            )
+            # Gentoo-only mixins (binpkg, gentoo-dev) rejected on pacman hosts by lint_repo
+            (hdir / "host.toml").write_text(
+                grimoire.dump_host_toml({"host": {"arch": "amd64", "mixins": ["base", "binpkg", "gentoo-dev"]}, "pacman": {"packages": ["neovim"]}}),
+                encoding="utf-8",
+            )
+            bad_issues = mixins.lint_repo(ctx, garden, is_upstream=False)
+            joined = "\n".join(f"{s}:{m}" for s, _, m in bad_issues)
+            self.assertIn("mixin 'binpkg' does not support provider 'pacman'", joined)
+            self.assertIn("mixin 'gentoo-dev' does not support provider 'pacman'", joined)
+
+            # 2. Valid Arch host: zero lint issues, provider:pacman fiber (NOT portage!), zero Gentoo dispatch-conf.conf, firewall coeffect works
+            c1 = {
+                "host": {"arch": "amd64", "mixins": ["base", "hardening", "tailscale", "zram"]},
+                "hardware": {"make_jobs": 12},
+                "pacman": {
+                    "packages": ["neovim", "fastfetch"],
+                    "exclude": ["vim"],
+                    "aur": ["paru-bin"],
+                    "aur_helper": "paru",
+                    "parallel_downloads": 5,
+                    "color": True,
+                    "makepkg_conf": {"PACKAGER": "LocezOS Builder"},
+                },
+                "services": {"enable": ["sshd.service"]},
+                "network": {"ssh_port": 2222},
+                "etc": {"motd": {"content": "Arch on LocezOS\n"}},
+            }
+            (hdir / "host.toml").write_text(grimoire.dump_host_toml(c1), encoding="utf-8")
+            self.assertEqual(mixins.lint_repo(ctx, garden, is_upstream=False), [])
+
+            spec = system.resolve_host(ctx, "archbox")
+            self.assertEqual(spec.provider, "pacman")
+            self.assertIsInstance(layers.pkg_provider(spec), pacman.PacmanProvider)
+            self.assertEqual([l.name for l in layers.layers_for_host(spec)], ["pacman", "etc", "services", "realm", "veil"])
+            self.assertNotIn(Path("dispatch-conf.conf"), system.collect_etc_map(spec))
+
+            # Declared packages merge mixin pacman.packages + host packages - exclude
+            off, aur, excl = pacman.collect_declared_packages(spec)
+            self.assertIn("fish", off)
+            self.assertIn("tailscale", off)
+            self.assertIn("nftables", off)
+            self.assertIn("neovim", off)
+            self.assertNotIn("vim", off)
+            self.assertEqual(aur, ["paru-bin"])
+            self.assertEqual(excl, ["vim"])
+
+            # FiberContext activates provider:pacman, firewall coeffect opens tailscale UDP 41641
+            etc_root = base / "etc_live"
+            etc_root.mkdir()
+            fctx = layers.build_host_fibers(ctx, spec, etc_root=etc_root)
+            self.assertIn("provider:pacman", fctx.active_fibers())
+            self.assertNotIn("provider:portage", fctx.active_fibers())
+            fw = fctx.service("firewall")
+            self.assertIn(("udp", "41641", "mixin:tailscale"), fw.rules)
+            self.assertIn(("tcp", "2222", "host:network"), fw.rules)
+            eff_rels = {e.rel for e in fctx.effects("file") if e.fiber_id == "provider:pacman"}
+            self.assertEqual(eff_rels, {"makepkg.conf.d/90-locezos.conf", "pacman.d/locezos-options.conf"})
+
+            # 3. Path-independence bloom(bloom(S, C1), C2) == bloom(S, C2) for pacman + /etc + effects.json
+            c2 = {
+                "host": {"arch": "amd64", "mixins": ["base"]},
+                "hardware": {"make_jobs": 4},
+                "pacman": {"packages": ["neovim"]},
+            }
+            for um in (0o022, 0o000):
+                old_um = os.umask(um)
+                try:
+                    def _run_arch(sub: str, cfgs: list[dict]):
+                        g = base / f"conv_{um:o}_{sub}"
+                        (g / "profiles").mkdir(parents=True)
+                        (g / "profiles/repo_name").write_text("arch-blooms\n", encoding="utf-8")
+                        hd = g / "hosts/archbox"
+                        hd.mkdir(parents=True)
+                        er = base / f"etc_{um:o}_{sub}"
+                        er.mkdir()
+                        (er / "unmanaged.conf").write_text("KEEP\n", encoding="utf-8")
+                        c = Context(config.REPO_ROOT, g, etc_manifest_path=base / f"st_{um:o}_{sub}/managed-etc.json")
+                        for cfg in cfgs:
+                            (hd / "host.toml").write_text(grimoire.dump_host_toml(cfg), encoding="utf-8")
+                            sp = system.resolve_host(c, "archbox")
+                            _quiet(pacman.apply_pacman, c, sp, dry_run=False, etc_root=er)
+                            _quiet(layers._reconcile_etc, c, sp, dry_run=False, etc_root=er, run_hooks=False)
+                        return er, c
+
+                    er_a, c_a = _run_arch("a", [c1, c2])
+                    er_b, c_b = _run_arch("b", [c2])
+                    self.assertEqual(_snapshot_tree(er_a), _snapshot_tree(er_b))
+                    self.assertFalse((er_a / "pacman.d/locezos-options.conf").exists())
+                    self.assertFalse((er_a / "pacman.d").exists())
+                    self.assertIn('MAKEFLAGS="-j4"', (er_a / "makepkg.conf.d/90-locezos.conf").read_text(encoding="utf-8"))
+                    self.assertEqual((er_a / "unmanaged.conf").read_text(encoding="utf-8"), "KEEP\n")
+                    self.assertEqual(
+                        kernel.load_ledger(kernel.resolve_ledger_path(c_a)),
+                        kernel.load_ledger(kernel.resolve_ledger_path(c_b)),
+                    )
+                finally:
+                    os.umask(old_um)
+
+            # 4. Weave, Prune, Doctor, mix_ops & Export on Arch host (mocking pacman/paru binaries)
+            (hdir / "host.toml").write_text(grimoire.dump_host_toml(c1), encoding="utf-8")
+            spec = system.resolve_host(ctx, "archbox")
+            ran_cmds: list[list[str]] = []
+
+            def _fake_pac(cmd: list[str], *, sudo: bool = False, check: bool = True, capture: bool = False, stdin_text: str | None = None):
+                ran_cmds.append(list(cmd))
+                if cmd == ["pacman", "-Qq"]:
+                    return subprocess.CompletedProcess(cmd, 0, "fish\nvim\norphan-lib\nadhoc-tool\n", "")
+                if cmd == ["pacman", "-Qqe"]:
+                    return subprocess.CompletedProcess(cmd, 0, "fish\nvim\nadhoc-tool\n", "")
+                if cmd == ["pacman", "-Qtdq"]:
+                    return subprocess.CompletedProcess(cmd, 0, "orphan-lib\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(system, "run", side_effect=_fake_pac),
+                mock.patch.object(pacman.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("pacman", "paru") else None),
+                mock.patch.object(pacman, "apply_pacman", return_value=False),
+            ):
+                _quiet(packages.run_weave, ctx, spec, scope="profile", sync=True, yes=True, dry_run=False)
+                self.assertIn(["pacman", "-Sy"], ran_cmds)
+                self.assertTrue(any(c[:4] == ["pacman", "-S", "--needed", "--noconfirm"] and "neovim" in c for c in ran_cmds))
+                self.assertTrue(any(c[:4] == ["paru", "-S", "--needed", "--noconfirm"] and "paru-bin" in c for c in ran_cmds))
+
+                ran_cmds.clear()
+                _quiet(packages.run_prune, ctx, spec, dry_run=False)
+                self.assertIn(["pacman", "-Rs", "--", "vim"], ran_cmds)
+                self.assertIn(["pacman", "-Rns", "--", "orphan-lib"], ran_cmds)
+                # Ad-hoc explicit package MUST NOT be deleted by prune!
+                self.assertFalse(any("adhoc-tool" in c for c in ran_cmds))
+
+                # Doctor runs pacman checks (.pacnew, keyring, orphans) — zero Gentoo checks
+                doc_etc = base / "doc_etc"
+                (doc_etc / "pacman.d/gnupg").mkdir(parents=True)
+                (doc_etc / "foo.conf.pacnew").write_text("# new\n", encoding="utf-8")
+                dchecks = {c.name: c for c in doctor.run_doctor_checks(ctx, spec, etc_root=doc_etc, git_outputs={}, failed_units=[])}
+                self.assertEqual(dchecks["pacnew"].status, "warn")
+                self.assertEqual(dchecks["pacman-keyring"].status, "ok")
+                self.assertEqual(dchecks["pacman-orphans"].status, "warn")
+                self.assertNotIn("config-protect", dchecks)
+                self.assertNotIn("autounmask", dchecks)
+                self.assertNotIn("preserved-rebuild", dchecks)
+
+            # mix_ops add/rm on pacman host + bouquet export
+            _quiet(mix_ops.add_package, ctx, spec, "amd64", "ripgrep-all")
+            _quiet(mix_ops.rm_package, ctx, spec, "fish")
+            ht_after = grimoire.load_host_toml(hdir)
+            self.assertIn("ripgrep-all", ht_after["pacman"]["packages"])
+            self.assertIn("fish", ht_after["pacman"]["exclude"])
+            self.assertNotIn("portage", ht_after)
+            with self.assertRaises(SystemExit):
+                _quiet(mix_ops.add_mixin, ctx, system.resolve_host(ctx, "archbox"), "amd64", "binpkg")
+            exp_dir = base / "arch-export"
+            res_exp = amber.export_bouquet(ctx, system.resolve_host(ctx, "archbox"), exp_dir)
+            self.assertTrue(res_exp["single_file"])
+            exp_ht = tomllib.loads((exp_dir / "hosts/archbox/host.toml").read_text(encoding="utf-8"))
+            self.assertEqual(exp_ht["pacman"]["aur_helper"], "paru")
+            self.assertIn("ripgrep-all", exp_ht["pacman"]["packages"])
 
 
 if __name__ == "__main__":

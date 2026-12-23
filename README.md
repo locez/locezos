@@ -133,6 +133,6 @@ Run `locezos mix list` to inspect all mixins and personal garden overrides (refe
 
 ## Engineering Notes
 
-- **Architecture**: 29 acyclic stdlib modules (`kernel.py` microkernel + Three-Role Seams across `fhs`, `pkg`, `init`, `firewall`, `realm`, `veil`). Distro-agnostic defaults live in `hosts/common/`; Portage defaults stay isolated in `providers/portage/common/`.
+- **Architecture**: 30 acyclic stdlib modules (`kernel.py` microkernel + Three-Role Seams across `fhs`, `pkg` [`PortageProvider` / Arch `PacmanProvider`], `init`, `firewall`, `realm`, `veil`). Distro-agnostic defaults live in `hosts/common/`; provider defaults stay isolated in `providers/<provider>/common/`.
 - **Verification**: Property-based tests + formal invariants ([`docs/INVARIANTS.md`](docs/INVARIANTS.md)) via `make test && make lint && make bench`.
 - **AI Playbook**: See [`AGENTS.md`](AGENTS.md) and built-in skills [`skills/locezos/`](skills/locezos/SKILL.md) / [`skills/locezos-garden/`](skills/locezos-garden/SKILL.md).

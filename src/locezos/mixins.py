@@ -12,7 +12,7 @@ import tomllib
 from . import config, grimoire, realm, system, ui, veil
 from .context import Context
 
-VALID_TIERS, VALID_ARCHES, ATOM_RE = config.VALID_TIERS, config.VALID_ARCHES, config.ATOM_RE
+VALID_TIERS, VALID_ARCHES, VALID_PROVIDERS, ATOM_RE = config.VALID_TIERS, config.VALID_ARCHES, config.VALID_PROVIDERS, config.ATOM_RE
 USE_EXPAND_COLON_RE = re.compile(r"(?:^|\s)[A-Z][A-Z0-9_]+:")
 MAKE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 HARDWARE_SIMPLE_PREDS = frozenset("bare_metal vm container has_battery has_bluetooth has_wifi is_efi preset_mode".split())
@@ -24,8 +24,8 @@ PRIVACY_PATTERNS = (
     ("RFC1918 LAN IP", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
     ("UUID", re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")),
 )
-_KEYS = {k: frozenset(v.split()) for k, v in (("mixin", "tier arches overlays binpkg_friendly services open_tcp open_udp forward_policy summary"), ("hw", "when mixins packages package_use services note"), ("net", "ssh_port open_tcp_ports open_udp_ports forward_policy"), ("garden", "ssh port alias local"), ("preset", "mixins summary"))}
-MixinInfo = make_dataclass("MixinInfo", [("name", str), ("path", Path), ("source", str), ("parent_ref", str), ("tier", str), ("arches", tuple[str, ...]), ("overlays", tuple[str, ...]), ("binpkg_friendly", bool), ("services", tuple[str, ...]), ("summary", str), ("overrides_upstream", bool, False)], frozen=True)
+_KEYS = {k: frozenset(v.split()) for k, v in (("mixin", "tier arches providers overlays binpkg_friendly services open_tcp open_udp forward_policy summary"), ("hw", "when mixins packages package_use services note"), ("net", "ssh_port open_tcp_ports open_udp_ports forward_policy"), ("garden", "ssh port alias local"), ("preset", "mixins summary"))}
+MixinInfo = make_dataclass("MixinInfo", [("name", str), ("path", Path), ("source", str), ("parent_ref", str), ("tier", str), ("arches", tuple[str, ...]), ("overlays", tuple[str, ...]), ("binpkg_friendly", bool), ("services", tuple[str, ...]), ("summary", str), ("overrides_upstream", bool, False), ("providers", tuple[str, ...], VALID_PROVIDERS)], frozen=True)
 
 def load_manifest(root: Path) -> dict[str, dict]:
     return system.load_toml(root / "profiles/mixins.toml")
@@ -45,7 +45,7 @@ def _scan_mixins(root: Path, *, source: str, parent_prefix: str, default_tier: s
         base = upstream.get(p.name) if upstream else None
         tl = lambda k, d: tuple(str(x) for x in meta[k]) if isinstance(meta.get(k), list) else d
         svcs = tl("services", ()) if "services" in meta else (tuple(system.read_entries(p / "services")) or (base.services if base else ()))
-        out[p.name] = MixinInfo(p.name, p, source, f"{parent_prefix}{p.name}", str(meta.get("tier", base.tier if base else default_tier)), tl("arches", base.arches if base else VALID_ARCHES), tl("overlays", base.overlays if base else ()), bool(meta.get("binpkg_friendly", base.binpkg_friendly if base else True)), svcs, str(meta.get("summary", base.summary if base else "Custom garden mixin")), base is not None)
+        out[p.name] = MixinInfo(p.name, p, source, f"{parent_prefix}{p.name}", str(meta.get("tier", base.tier if base else default_tier)), tl("arches", base.arches if base else VALID_ARCHES), tl("overlays", base.overlays if base else ()), bool(meta.get("binpkg_friendly", base.binpkg_friendly if base else True)), svcs, str(meta.get("summary", base.summary if base else "Custom garden mixin")), base is not None, tl("providers", base.providers if base else VALID_PROVIDERS))
     return out
 
 def discover_mixins_split(ctx: Context) -> tuple[dict[str, MixinInfo], dict[str, MixinInfo]]:
@@ -171,6 +171,21 @@ def _lint_profile_dir(ctx: Context, root: Path, prof_dir: Path, issues: list[tup
                 atoms.append(ln)
         if atoms != sorted(atoms):
             add(("WARN", f"{rel_dir}/packages", "package list is not alphabetically sorted"))
+    if (ppkgs := prof_dir / "pacman.packages").is_dir():
+        add(("ERROR", f"{rel_dir}/pacman.packages", "mixin 'pacman.packages' must be a single file, not a directory"))
+    elif ppkgs.is_file():
+        patoms, pseen = [], set()
+        for idx, ln in ((i, s) for i, s in _enum_lines(ppkgs) if not s.startswith("#")):
+            raw_p = ln[1:] if ln.startswith("-") else ln
+            if not config.PACMAN_PKG_RE.match(raw_p):
+                add(("ERROR", f"{rel_dir}/pacman.packages:{idx}", f"invalid pacman package name: {ln!r}"))
+            else:
+                if ln in pseen:
+                    add(("ERROR", f"{rel_dir}/pacman.packages:{idx}", f"duplicate pacman package: {ln}"))
+                pseen.add(ln)
+                patoms.append(ln)
+        if patoms != sorted(patoms):
+            add(("WARN", f"{rel_dir}/pacman.packages", "pacman package list is not alphabetically sorted"))
     for fname in ("package.use", "package.accept_keywords", "package.mask"):
         fp0 = prof_dir / fname
         for fp in ([fp0] if fp0.is_file() else (sorted(p for p in fp0.rglob("*") if p.is_file()) if fp0.is_dir() else ())):
@@ -209,6 +224,7 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
             (name not in actual, f"declared mixin has no directory under profiles/mixins/{name}"),
             ("tier" in meta and meta["tier"] not in VALID_TIERS, f"invalid tier {meta.get('tier')!r} (expected one of {', '.join(VALID_TIERS)})"),
             ("arches" in meta and (not _str_list(meta["arches"]) or not meta["arches"] or any(a not in VALID_ARCHES for a in meta["arches"])), f"invalid arches {meta.get('arches')!r} (expected subset of {', '.join(VALID_ARCHES)})"),
+            ("providers" in meta and (not _str_list(meta["providers"]) or not meta["providers"] or any(p not in VALID_PROVIDERS for p in meta["providers"])), f"invalid providers {meta.get('providers')!r} (expected subset of {', '.join(VALID_PROVIDERS)})"),
             (is_upstream and not str(meta.get("summary", "")).strip(), "missing non-empty 'summary'"),
         ) if cond)
         issues.extend(("ERROR", loc, f"invalid {k} {meta[k]!r} (expected list of strings)") for k in ("overlays", "services") if k in meta and not _str_list(meta[k]))
@@ -248,10 +264,15 @@ def lint_repo(ctx: Context, root: Path, *, is_upstream: bool) -> list[tuple[str,
                 issues.extend((sev, f"hosts/{hdir.name}/host.toml", msg) for sev, msg in grimoire.lint_unified_manifest(hd, all_mixins=known_mixins, reserved_repos=ctx.reserved_repos, host_dir=hdir))
             if grimoire.is_unified_data(hd):
                 htbl = hd["host"]
-                if (harch := htbl.get("arch")) in VALID_ARCHES and isinstance(htbl.get("mixins"), list):
+                hprov = grimoire.detect_host_provider(hd)
+                if isinstance(htbl.get("mixins"), list):
+                    harch = htbl.get("arch")
                     for m in htbl["mixins"]:
-                        if isinstance(m, str) and (mi := all_mixin_info.get(m)) is not None and harch not in mi.arches:
-                            issues.append(("ERROR", f"hosts/{hdir.name}/host.toml", f"[host] mixin '{m}' does not support arch '{harch}' (supported: {', '.join(mi.arches)})"))
+                        if isinstance(m, str) and (mi := all_mixin_info.get(m)) is not None:
+                            if harch in VALID_ARCHES and harch not in mi.arches:
+                                issues.append(("ERROR", f"hosts/{hdir.name}/host.toml", f"[host] mixin '{m}' does not support arch '{harch}' (supported: {', '.join(mi.arches)})"))
+                            if hprov not in mi.providers:
+                                issues.append(("ERROR", f"hosts/{hdir.name}/host.toml", f"[host] mixin '{m}' does not support provider '{hprov}' (supported: {', '.join(mi.providers)})"))
         for sev, raw_msg in veil.lint_secrets_dir(hdir):
             subloc, msg = raw_msg.split(": ", 1) if ": " in raw_msg else ("secrets", raw_msg)
             issues.append((sev, f"hosts/{hdir.name}/{subloc}", msg))

@@ -4,6 +4,7 @@
 [binpkg]
 tier = "core"
 arches = ["amd64", "arm64"]
+providers = ["portage"]
 overlays = []
 binpkg_friendly = true
 services = []
@@ -12,6 +13,7 @@ summary = "Signed Gentoo binary packages (getbinpkg + getuto)"
 [boot-uki]
 tier = "core"
 arches = ["amd64", "arm64"]
+providers = ["portage"]
 overlays = []
 binpkg_friendly = true
 services = []
@@ -52,6 +54,7 @@ summary = "Interactive CLI & net tools (bat, eza, btop, fzf, atuin)"
 [gentoo-dev]
 tier = "core"
 arches = ["amd64", "arm64"]
+providers = ["portage"]
 overlays = []
 binpkg_friendly = true
 services = []
@@ -94,6 +97,7 @@ summary = "Zero-config WireGuard mesh VPN (Tailscale, UDP 41641)"
 [embedded]
 tier = "core"
 arches = ["amd64"]
+providers = ["portage"]
 overlays = []
 binpkg_friendly = true
 services = []
@@ -150,6 +154,7 @@ summary = "Dynamic-tiling Wayland desktop (Hyprland, Waybar, Wofi, Mako & Foot)"
 [ai]
 tier = "extra"
 arches = ["amd64", "arm64"]
+providers = ["portage"]
 overlays = ["locez"]
 binpkg_friendly = true
 services = []
@@ -158,6 +163,7 @@ summary = "AI CLIs & gateway (antigravity, grok, herdr, magpie)"
 [input]
 tier = "extra"
 arches = ["amd64"]
+providers = ["portage"]
 overlays = ["locez"]
 binpkg_friendly = false
 services = []
@@ -166,6 +172,7 @@ summary = "Fcitx5 + Rime (gentoo) + rime-ice (locez)"
 [im]
 tier = "extra"
 arches = ["amd64"]
+providers = ["portage"]
 overlays = ["locez"]
 binpkg_friendly = true
 services = []
@@ -174,6 +181,7 @@ summary = "Telegram (gentoo) + QQ & WeChat (locez)"
 [streaming]
 tier = "extra"
 arches = ["amd64"]
+providers = ["portage"]
 overlays = ["locez"]
 binpkg_friendly = false
 services = []
@@ -182,6 +190,7 @@ summary = "OBS & Sunshine (gentoo) + bilihud (locez)"
 [gaming]
 tier = "extra"
 arches = ["amd64"]
+providers = ["portage"]
 overlays = ["steam-overlay", "locez"]
 binpkg_friendly = false
 services = []
@@ -190,6 +199,7 @@ summary = "Steam, Lutris, Gamescope, Proton & 32-bit multilib"
 [tsshd]
 tier = "extra"
 arches = ["amd64", "arm64"]
+providers = ["portage"]
 overlays = ["locez"]
 binpkg_friendly = true
 services = []
