@@ -363,6 +363,43 @@ class TestCompilationAndSerialization(unittest.TestCase):
         self.assertEqual(tomllib.loads(dumped), sample)
         self.assertEqual(grimoire.dump_host_toml(tomllib.loads(dumped)), dumped)
 
+    def test_dump_host_toml_formats_long_arrays_multiline(self) -> None:
+        sample = {
+            "host": {
+                "arch": "amd64",
+                "mixins": ["base", "tsshd", "tools", "gentoo-dev", "dev", "ai", "containers", "embedded", "desktop-plasma"],
+            },
+            "hardware": {
+                "cpu_flags": [
+                    "aes", "avx", "avx2", "avx512_bf16", "avx512_bitalg", "avx512_vbmi2",
+                    "avx512_vnni", "avx512bw", "avx512cd", "avx512dq", "avx512f", "bmi1",
+                    "bmi2", "f16c", "fma3", "mmx", "mmxext", "pclmul", "popcnt", "sse4_2",
+                ],
+                "video_cards": ["amdgpu", "nvidia"],
+            },
+            "portage": {
+                "packages": [
+                    "app-admin/eclean-kernel",
+                    "sys-apps/zram-generator",
+                    "sys-fs/zfs",
+                    "sys-kernel/xanmod-sources",
+                    "x11-drivers/nvidia-drivers",
+                ],
+            },
+        }
+        dumped = grimoire.dump_host_toml(sample)
+        self.assertEqual(tomllib.loads(dumped), sample)
+        self.assertEqual(grimoire.dump_host_toml(tomllib.loads(dumped)), dumped)
+        # Short arrays stay compact on a single line
+        self.assertIn('video_cards = ["amdgpu", "nvidia"]', dumped)
+        # Long semantic lists format one item per line with trailing commas
+        self.assertIn('packages = [\n  "app-admin/eclean-kernel",\n  "sys-apps/zram-generator",\n', dumped)
+        self.assertIn('mixins = [\n  "base",\n  "tsshd",\n', dumped)
+        # Long cpu_flags wraps into readable <=80-col rows
+        cpu_blk = dumped.split("cpu_flags = [\n", 1)[1].split("\n]", 1)[0]
+        self.assertGreaterEqual(len(cpu_blk.splitlines()), 2)
+        self.assertTrue(all(len(ln) <= 80 for ln in cpu_blk.splitlines()))
+
 
 class TestSystemAndPortageUnifiedWiring(unittest.TestCase):
     def test_pure_unified_etc_inline_source_tmpl_modes_and_services(self) -> None:

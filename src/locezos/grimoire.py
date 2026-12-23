@@ -570,6 +570,30 @@ def _toml_str(s: str) -> str:
 def _toml_key(k: object) -> str:
     return sk if _TOML_KEY_RE.match(sk := str(k)) else _toml_bstr(sk)
 
+_TOML_LINE_WIDTH = 80
+_COMPACT_LIST_KEYS = frozenset({"cpu_flags"})
+
+def _toml_list(key: str, items: list[Any], *, key_prefix: int = 0) -> str:
+    if not items:
+        return "[]"
+    rendered = [_toml_val(x) for x in items]
+    inline = "[" + ", ".join(rendered) + "]"
+    if len(inline) + key_prefix <= _TOML_LINE_WIDTH and all("\n" not in r for r in rendered):
+        return inline
+    if key in _COMPACT_LIST_KEYS and all("\n" not in r for r in rendered):
+        rows, cur = [], ""
+        for r in rendered:
+            nxt = f"{cur}, {r}" if cur else f"  {r}"
+            if cur and len(nxt) + 1 > _TOML_LINE_WIDTH:
+                rows.append(cur + ",")
+                cur = f"  {r}"
+            else:
+                cur = nxt
+        if cur:
+            rows.append(cur + ",")
+        return "[\n" + "\n".join(rows) + "\n]"
+    return "[\n" + "\n".join(f"  {r}," for r in rendered) + "\n]"
+
 def _toml_val(v: object) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -584,7 +608,10 @@ def _emit_table(lines: list[str], prefix: str, tbl: dict[str, Any], *, order: tu
     scalars, subs = [(k, tbl[k]) for k in keys if not isinstance(tbl[k], dict)], [(k, tbl[k]) for k in keys if isinstance(tbl[k], dict)]
     if prefix and (scalars or not subs):
         lines.extend([*([""] if lines and lines[-1] else []), f"[{prefix}]"])
-    lines.extend(f"{_toml_key(k)} = {_toml_val(v)}" for k, v in scalars)
+    for k, v in scalars:
+        tk = _toml_key(k)
+        val_s = _toml_list(str(k), v, key_prefix=len(tk) + 3) if isinstance(v, list) else _toml_val(v)
+        lines.append(f"{tk} = {val_s}")
     for k, v in subs:
         _emit_table(lines, f"{prefix}.{_toml_key(k)}" if prefix else _toml_key(k), v)
 
