@@ -104,7 +104,7 @@ locezos mix [ui|list|add|rm|...] # Compose mixins, packages, USE, services & ove
 
 # Apply & Maintain
 locezos bloom [layer] [--diff]   # Reconcile all layers (<1s) with reversible GC
-locezos weave [profile|world|crossdev] [--sync] [--bloom]
+locezos weave [profile|world|sync|crossdev] [--sync] [--bloom]
 locezos prune                    # Clean redundant @world entries & depclean
 locezos gather [portage|kernel]  # Pull zz-autounmask & kernel .config back into Git
 

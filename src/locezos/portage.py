@@ -339,6 +339,21 @@ def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool, manifest_path:
     return True
 
 
+def sync_repos(repos: tuple[str, ...] = (), *, dry_run: bool = False) -> None:
+    """Sync all Portage repositories (eix-sync / emerge --sync) or specific named repos/overlays."""
+    if repos:
+        for repo in dict.fromkeys(repos):
+            if not config.REPO_NAME_RE.match(repo):
+                ui.die(f"invalid repository/overlay name '{repo}'")
+            sc = ["emaint", "sync", "-r", repo] if shutil.which("emaint") else ["emerge", "--sync", repo]
+            ui.heading(f"Syncing Portage repository '{repo}' ({' '.join(sc)})")
+            ui.warn(f"[SYNC] Would run 'sudo {' '.join(sc)}'") if dry_run else system.run(sc, sudo=True)
+        return
+    sc = ["eix-sync"] if shutil.which("eix-sync") else ["emerge", "--sync"]
+    ui.heading(f"Syncing Portage repositories ({' '.join(sc)})")
+    ui.warn(f"[SYNC] Would run 'sudo {' '.join(sc)}'") if dry_run else system.run(sc, sudo=True)
+
+
 class PortageProvider:
     """Cordis PackageSeam provider for Gentoo Portage profiles, /etc/portage & emerge."""
 
@@ -370,10 +385,14 @@ class PortageProvider:
     def apply(self, ctx: Context, spec: HostSpec, *, dry_run: bool = False) -> bool:
         return apply_portage(ctx, spec, dry_run=dry_run)
 
+    def sync(self, ctx: Context, spec: HostSpec, *, repos: tuple[str, ...] = (), dry_run: bool = False) -> None:
+        del ctx, spec
+        sync_repos(repos, dry_run=dry_run)
+
     def weave(self, ctx: Context, spec: HostSpec, scope: str = "profile", *, sync: bool = False, dry_run: bool = False) -> None:
         apply_portage(ctx, spec, dry_run=dry_run)
-        if sync and not dry_run:
-            system.run(["eix-sync"] if shutil.which("eix-sync") else ["emerge", "--sync"], sudo=True)
+        if sync:
+            self.sync(ctx, spec, dry_run=dry_run)
         fl = ["-pv", "--ask=n"] if dry_run else ["-av"]
         cmd = ["emerge", *fl, "--changed-use", "--noreplace", "@profile"] if scope == "profile" else ["emerge", f"{fl[0]}uDN", *fl[1:], "--with-bdeps=y", "@world"]
         system.run(cmd, sudo=not dry_run)

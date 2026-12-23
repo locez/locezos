@@ -652,6 +652,4 @@ def set_service(ctx: Context, spec: HostSpec, svc_action: str, units: list[str],
         ui.ok(f"{'Removed ' + unit + ' override from' if svc_action == 'rm' else f'Declared {fname}: {svc_action} ' + ('-' if svc_action == 'disable' else '') + unit + ' ->'} {ctx.rel_display(path)}")
     _write_lines(path, lines)
 def sync_overlays(overlay_names: list[str]) -> None:
-    for ov in dict.fromkeys(overlay_names):
-        ui.heading(f"Syncing newly declared overlay '{ov}'")
-        system.run(["emaint", "sync", "-r", ov] if shutil.which("emaint") else ["emerge", "--sync", ov], sudo=True)
+    portage.sync_repos(tuple(overlay_names))

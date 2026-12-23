@@ -23,9 +23,7 @@ def run_weave(ctx: Context, spec, *, scope: str = "profile", sync: bool = False,
     ui.banner(f"✿ {ctx.brand} · Weave ✦ host: {spec.host} [{'preview:' + scope if dry_run else scope}]")
     _portage_prep(ctx, spec, dry_run=dry_run)
     if sync:
-        sc = ["eix-sync"] if shutil.which("eix-sync") else ["emerge", "--sync"]
-        ui.heading(f"Syncing Portage repositories ({' '.join(sc)})")
-        ui.warn(f"[SYNC] Would run 'sudo {' '.join(sc)}'") if dry_run else system.run(sc, sudo=True)
+        portage.sync_repos(dry_run=dry_run)
     fl = ["-pv", "--ask=n"] if dry_run else (["-v", "--ask=n"] if yes else ["-av"])
     cmd = ["emerge", *fl, "--changed-use", "--noreplace", "@profile"] if scope == "profile" else ["emerge", f"{fl[0]}uDN", *fl[1:], "--with-bdeps=y", "@world"]
     ui.heading(" ".join(cmd))
@@ -88,10 +86,21 @@ def cmd_bloom(ctx: Context, args: argparse.Namespace) -> None:
     elif spec.provider == "portage" and target in ("all", "portage") and (missing := portage.load_profile_and_world(ctx)[2]):
         print(ui.paint("gold", f"✧ {len(missing)} @profile package(s) not yet installed — run '{ctx.prog} weave' to build! ✧"))
 
+def run_sync(ctx: Context, spec, *, repos: tuple[str, ...] = (), dry_run: bool = False) -> None:
+    ui.banner(f"✿ {ctx.brand} · Sync ({spec.provider}) ✦ host: {spec.host}{' [preview]' if dry_run else ''}")
+    layers.pkg_provider(spec).sync(ctx, spec, repos=repos, dry_run=dry_run)
+    print("\n" + (ui.paint("gold", f"✧ Preview ready — run '{ctx.prog} weave sync' to sync! ✧") if dry_run else ui.paint("sakura", f"✦ Sync complete! {spec.host}'s package sources are up to date. ✦")))
+
 def cmd_weave(ctx: Context, args: argparse.Namespace) -> None:
     spec = system.resolve_host(ctx, args.host)
+    repos = tuple(getattr(args, "repos", None) or ())
+    if repos and args.scope != "sync":
+        ui.die("repository/overlay names are only valid with 'weave sync [repo...]'")
     if getattr(args, "bloom", False):
         layers.bloom_layers(ctx, spec, "all", dry_run=args.dry_run, show_diff=False)
+    if args.scope == "sync":
+        run_sync(ctx, spec, repos=repos, dry_run=args.dry_run)
+        return
     if args.scope == "crossdev":
         if spec.provider != "portage":
             ui.die("crossdev is only supported on portage hosts")

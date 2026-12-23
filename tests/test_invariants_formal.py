@@ -1654,7 +1654,7 @@ class TestModernOSInvariants(unittest.TestCase):
             self.assertIn(opt, bloom_opts)
         for gone in ("--no-ring", "--note"):
             self.assertNotIn(gone, bloom_opts)
-        self.assertEqual({v for v, _ in completions.compute_completions(["weave"], "")}, {"profile", "world", "crossdev"})
+        self.assertEqual({v for v, _ in completions.compute_completions(["weave"], "")}, {"profile", "world", "sync", "crossdev"})
         self.assertIn("--bloom", [v for v, _ in completions.compute_completions(["weave"], "--")])
         self.assertIn("list", [v for v, _ in completions.compute_completions(["mix"], "")])
         self.assertEqual({v for v, _ in completions.compute_completions(["status"], "")}, {"drift", "probe", "context"})
@@ -3953,6 +3953,41 @@ class TestCordisInvariants(unittest.TestCase):
             exp_ht = tomllib.loads((exp_dir / "hosts/archbox/host.toml").read_text(encoding="utf-8"))
             self.assertEqual(exp_ht["pacman"]["aur_helper"], "paru")
             self.assertIn("ripgrep-all", exp_ht["pacman"]["packages"])
+
+            # 5. PackageSeam.sync + `weave sync [repo...]` across BOTH PortageProvider & PacmanProvider
+            p_cli = cli.build_parser()
+            sync_cmds: list[list[str]] = []
+            with (
+                mock.patch.object(system, "run", side_effect=lambda cmd, **kw: (sync_cmds.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1]),
+                mock.patch.object(pacman.shutil, "which", return_value="/usr/bin/pacman"),
+            ):
+                ns_arch_sync = cli.parse_cli_args(p_cli, ["--host", "archbox", "weave", "sync"])
+                _quiet(packages.cmd_weave, ctx, ns_arch_sync)
+                self.assertEqual(sync_cmds, [["pacman", "-Sy"]])
+                sync_cmds.clear()
+                ns_arch_dry = cli.parse_cli_args(p_cli, ["--host", "archbox", "weave", "sync", "--dry-run"])
+                _quiet(packages.cmd_weave, ctx, ns_arch_dry)
+                self.assertEqual(sync_cmds, [])
+
+            # PortageProvider.sync: targeted overlay (`emaint sync -r locez`), full sync (`eix-sync`), and bad repo rejection
+            ghdir = garden / "hosts/gentoobox"
+            ghdir.mkdir(parents=True)
+            (ghdir / "host.toml").write_text('[host]\narch = "amd64"\nmixins = ["base"]\n[portage.overlays]\nlocez = "auto"\n', encoding="utf-8")
+            with (
+                mock.patch.object(system, "run", side_effect=lambda cmd, **kw: (sync_cmds.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1]),
+                mock.patch.object(portage.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("emaint", "eix-sync") else None),
+            ):
+                _quiet(packages.cmd_weave, ctx, cli.parse_cli_args(p_cli, ["--host", "gentoobox", "weave", "sync", "locez"]))
+                self.assertEqual(sync_cmds, [["emaint", "sync", "-r", "locez"]])
+                sync_cmds.clear()
+                _quiet(packages.cmd_weave, ctx, cli.parse_cli_args(p_cli, ["--host", "gentoobox", "weave", "sync"]))
+                self.assertEqual(sync_cmds, [["eix-sync"]])
+                sync_cmds.clear()
+                with self.assertRaises(SystemExit):
+                    _quiet(packages.cmd_weave, ctx, cli.parse_cli_args(p_cli, ["--host", "gentoobox", "weave", "sync", "../evil"]))
+                self.assertEqual(sync_cmds, [])
+                with self.assertRaises(SystemExit):
+                    _quiet(packages.cmd_weave, ctx, cli.parse_cli_args(p_cli, ["--host", "gentoobox", "weave", "profile", "locez"]))
 
 
 if __name__ == "__main__":

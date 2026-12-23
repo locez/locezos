@@ -126,8 +126,9 @@ CLI_SCHEMA: dict = {
             _f("--weave", "Also weave @profile packages after blooming", default=False),
             _YES,
         ]),
-        "weave": _c("✦ Sync Portage & weave @profile, @world, or crossdev", "packages:cmd_weave", [
-            _o("scope", "Weave target (default: profile)", nargs="?", choices=("profile", "world", "crossdev"), default="profile"),
+        "weave": _c("✦ Sync package repos & weave @profile, @world, sync, or crossdev", "packages:cmd_weave", [
+            _o("scope", "Weave target (default: profile)", nargs="?", choices=("profile", "world", "sync", "crossdev"), default="profile"),
+            _o("repos", "Target repo(s)/overlay(s) for 'weave sync'", nargs="*", default=[]),
             _f(("-s", "--sync"), "Sync repos first"),
             _f("--bloom", "Run bloom before weaving"),
             _YES,
@@ -464,6 +465,13 @@ def compute_completions(prev_tokens: list[str], cur: str, *, framework_root=None
             if (u := _read_unified(g, host)) is not None and isinstance(pt := u.get("portage"), dict) and isinstance(uo := pt.get("overlays"), dict):
                 ovs.update(k for k in uo if isinstance(k, str))
             return [(o, "Host overlay") for o in sorted(ovs) if o not in skip and o.startswith(cur)]
+    if path == ["weave"] and pos and pos[0] == "sync":
+        skip, seen = {"locezos", _grepo(g)}, set(pos[1:])
+        repos = {r for r in _scan("/var/db/repos") if r not in skip}
+        if (u := _read_unified(g, host)) is not None and isinstance(pt := u.get("portage"), dict) and isinstance(uo := pt.get("overlays"), dict):
+            repos.update(k for k, v in uo.items() if isinstance(k, str) and v != "local")
+            repos.difference_update(k for k, v in uo.items() if isinstance(k, str) and v == "local")
+        return [(r, "Repository") for r in sorted(repos) if r not in seen and r.startswith(cur)]
     pargs = [kw for ns, kw in _nargs(node) if not ns[0].startswith("-")]
     return [(str(c), "") for c in pargs[len(pos)]["choices"] if str(c).startswith(cur)] if len(pos) < len(pargs) and pargs[len(pos)].get("choices") else []
 

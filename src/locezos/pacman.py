@@ -250,6 +250,14 @@ class PacmanProvider:
     def apply(self, ctx: Context, spec: HostSpec, *, dry_run: bool = False) -> bool:
         return apply_pacman(ctx, spec, dry_run=dry_run)
 
+    def sync(self, ctx: Context, spec: HostSpec, *, repos: tuple[str, ...] = (), dry_run: bool = False) -> None:
+        del ctx, spec
+        if repos:
+            ui.info("Pacman refreshes all configured sync databases together (ignoring individual repo filters)")
+        scmd = ["pacman", "-Sy"]
+        ui.heading("Syncing Pacman databases (pacman -Sy)")
+        ui.warn("[SYNC] Would run 'sudo pacman -Sy'") if dry_run else system.run(scmd, sudo=True)
+
     def weave(self, ctx: Context, spec: HostSpec, scope: str = "profile", *, sync: bool = False, dry_run: bool = False, yes: bool = False) -> None:
         ui.banner(f"✿ {ctx.brand} · Weave (pacman) ✦ host: {spec.host} [{'preview:' + scope if dry_run else scope}]")
         apply_pacman(ctx, spec, dry_run=dry_run)
@@ -270,9 +278,7 @@ class PacmanProvider:
                     ui.warn(f"AUR packages declared ({len(aur)}) but no AUR helper (paru/yay) found")
             return
         if sync:
-            scmd = ["pacman", "-Sy"]
-            ui.heading("Syncing Pacman databases (pacman -Sy)")
-            ui.warn("[SYNC] Would run 'sudo pacman -Sy'") if dry_run else system.run(scmd, sudo=True)
+            self.sync(ctx, spec, dry_run=dry_run)
         q = query_installed_packages()
         installed = q[0] if q is not None else set()
         miss_off = [p for p in off if p not in installed]
