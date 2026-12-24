@@ -195,3 +195,12 @@ overlays = ["steam-overlay", "locez"]
 binpkg_friendly = false
 services = []
 summary = "Steam, Lutris, Gamescope, Proton & 32-bit multilib"
+
+[mortis]
+tier = "extra"
+arches = ["amd64", "arm64"]
+providers = ["portage"]
+overlays = ["locez"]
+binpkg_friendly = true
+services = []
+summary = "Fast Rust Portage frontend (mortis-bin, 35x faster SAT resolve)"

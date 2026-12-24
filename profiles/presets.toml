@@ -2,25 +2,25 @@
 # Personal gardens may add or override presets in `<garden>/profiles/presets.toml`.
 
 [server]
-mixins = ["binpkg", "base", "tools", "hardening"]
-summary = "VPS & headless servers: signed binpkg, modern CLI, hardening & BBR"
+mixins = ["binpkg", "mortis", "base", "tools", "hardening"]
+summary = "VPS & headless servers: signed binpkg, mortis, modern CLI, hardening & BBR"
 
 [desktop]
-mixins = ["binpkg", "base", "tools", "dev", "desktop-plasma", "media"]
-summary = "KDE Plasma Wayland workstation: PipeWire, crisp fontconfig, dev & media"
+mixins = ["binpkg", "mortis", "base", "tools", "dev", "desktop-plasma", "media"]
+summary = "KDE Plasma Wayland workstation: mortis, PipeWire, crisp fontconfig, dev & media"
 
 [minimal]
 mixins = ["binpkg", "base"]
-summary = "Minimal Gentoo foundation: signed binpkg + core shell essentials"
+summary = "Minimal pure ::gentoo foundation: signed binpkg + core shell essentials"
 
 [desktop-niri]
-mixins = ["binpkg", "boot-uki", "base", "tools", "dev", "desktop-niri", "flatpak", "media"]
-summary = "Niri scrollable-tiling Wayland desktop: UKI boot, Flatpak, dev & media (guru)"
+mixins = ["binpkg", "mortis", "boot-uki", "base", "tools", "dev", "desktop-niri", "flatpak", "media"]
+summary = "Niri scrollable-tiling Wayland desktop: mortis, UKI boot, Flatpak, dev & media (guru)"
 
 [desktop-hyprland]
-mixins = ["binpkg", "boot-uki", "base", "tools", "dev", "desktop-hyprland", "flatpak", "media"]
-summary = "Hyprland dynamic-tiling Wayland desktop: UKI boot, Flatpak, dev & media (hyproverlay)"
+mixins = ["binpkg", "mortis", "boot-uki", "base", "tools", "dev", "desktop-hyprland", "flatpak", "media"]
+summary = "Hyprland dynamic-tiling Wayland desktop: mortis, UKI boot, Flatpak, dev & media (hyproverlay)"
 
 [workstation]
-mixins = ["binpkg", "boot-uki", "hardening", "zram", "base", "tools", "dev", "containers", "distrobox", "flatpak"]
-summary = "Modern developer workstation: UKI boot, hardening, ZRAM, Docker/Podman, Distrobox & Flatpak"
+mixins = ["binpkg", "mortis", "boot-uki", "hardening", "zram", "base", "tools", "dev", "containers", "distrobox", "flatpak"]
+summary = "Modern developer workstation: mortis, UKI boot, hardening, ZRAM, Docker/Podman, Distrobox & Flatpak"

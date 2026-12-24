@@ -60,10 +60,10 @@ class TestBouquet(unittest.TestCase):
             (prof_dir / "parent").write_text(
                 "gentoo:default/linux/amd64/23.0/systemd\n"
                 "locezos:mixins/binpkg\n"
+                "locezos:mixins/mortis\n"
                 "locezos:mixins/base\n"
                 "locezos:mixins/tools\n"
                 "locezos:mixins/hardening\n"
-                "locezos:mixins/tsshd\n"
                 "../../mixins/boot-uki\n",
                 encoding="utf-8",
             )

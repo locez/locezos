@@ -24,8 +24,8 @@ def run_weave(ctx: Context, spec, *, scope: str = "profile", sync: bool = False,
     _portage_prep(ctx, spec, dry_run=dry_run)
     if sync:
         portage.sync_repos(dry_run=dry_run)
-    fl = ["-pv", "--ask=n"] if dry_run else (["-v", "--ask=n"] if yes else ["-av"])
-    cmd = ["emerge", *fl, "--changed-use", "--noreplace", "@profile"] if scope == "profile" else ["emerge", f"{fl[0]}uDN", *fl[1:], "--with-bdeps=y", "@world"]
+    frontend = portage.resolve_frontend(spec)
+    cmd = portage.build_weave_cmd(frontend, scope=scope, dry_run=dry_run, yes=yes)
     ui.heading(" ".join(cmd))
     if (cp := system.run(cmd, sudo=not dry_run, check=False)).returncode != 0:
         if not dry_run:
@@ -40,7 +40,8 @@ def run_weave(ctx: Context, spec, *, scope: str = "profile", sync: bool = False,
         return
     _warn_autounmask(ctx, spec)
     if pr := portage.preserved_rebuild_atoms():
-        ui.warn(f"@preserved-rebuild ({len(pr)}): {', '.join(pr[:6])}{' ...' if len(pr) > 6 else ''} — run 'sudo emerge -av @preserved-rebuild'")
+        rebuild_cmd = "sudo mortis -av @preserved-rebuild" if frontend == "mortis" else "sudo emerge -av @preserved-rebuild"
+        ui.warn(f"@preserved-rebuild ({len(pr)}): {', '.join(pr[:6])}{' ...' if len(pr) > 6 else ''} — run '{rebuild_cmd}'")
     print("\n" + ui.paint("sakura", f"✦ Weaving complete! {spec.host}'s packages are woven cleanly. ✦"))
 
 def run_prune(ctx: Context, spec, *, dry_run: bool = False) -> None:

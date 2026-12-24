@@ -1,0 +1,2 @@
+# mortis-bin is a prebuilt Rust Portage frontend (~amd64 / ~arm64) in ::locez
+app-portage/mortis-bin ~amd64 ~arm64

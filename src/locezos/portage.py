@@ -339,6 +339,35 @@ def apply_portage(ctx: Context, spec: HostSpec, *, dry_run: bool, manifest_path:
     return True
 
 
+def resolve_frontend(spec: HostSpec, *, strict: bool = True) -> str:
+    """Resolve active Portage frontend ('mortis' | 'emerge') from env, [portage].frontend & PATH."""
+    env_fe = os.environ.get("LOCEZOS_PORTAGE_FRONTEND", "").strip().lower()
+    pref = env_fe if env_fe in ("auto", "mortis", "emerge") else grimoire.configured_portage_frontend(spec.host_dir)
+    if pref == "emerge":
+        return "emerge"
+    if shutil.which("mortis"):
+        return "mortis"
+    if pref == "mortis" and strict:
+        ui.die("Portage frontend 'mortis' is configured, but 'mortis' is not on PATH (install app-portage/mortis-bin or app-portage/mortis)")
+    return "emerge"
+
+
+def build_weave_cmd(frontend: str, *, scope: str = "profile", dry_run: bool = False, yes: bool = False) -> list[str]:
+    """Build exact weave invocation for mortis or native emerge."""
+    fl = ["-pv", "--ask=n"] if dry_run else (["-v", "--ask=n"] if yes else ["-av"])
+    prefix = ["mortis", "weave"] if frontend == "mortis" else ["emerge"]
+    if scope == "profile":
+        return [*prefix, *fl, "--changed-use", "--noreplace", "@profile"]
+    return [*prefix, f"{fl[0]}uDN", *fl[1:], "--with-bdeps=y", "@world"]
+
+
+def build_verify_cmd(frontend: str) -> list[str]:
+    """Build read-only @profile SAT/dependency pre-flight command for doctor verify --weave."""
+    if frontend == "mortis":
+        return ["mortis", "resolve", "--changed-use", "--noreplace", "@profile"]
+    return ["emerge", "-pv", "--ask=n", "--changed-use", "--noreplace", "@profile"]
+
+
 def sync_repos(repos: tuple[str, ...] = (), *, dry_run: bool = False) -> None:
     """Sync all Portage repositories (eix-sync / emerge --sync) or specific named repos/overlays."""
     if repos:
@@ -393,8 +422,7 @@ class PortageProvider:
         apply_portage(ctx, spec, dry_run=dry_run)
         if sync:
             self.sync(ctx, spec, dry_run=dry_run)
-        fl = ["-pv", "--ask=n"] if dry_run else ["-av"]
-        cmd = ["emerge", *fl, "--changed-use", "--noreplace", "@profile"] if scope == "profile" else ["emerge", f"{fl[0]}uDN", *fl[1:], "--with-bdeps=y", "@world"]
+        cmd = build_weave_cmd(resolve_frontend(spec), scope=scope, dry_run=dry_run)
         system.run(cmd, sudo=not dry_run)
 
     def prune(self, ctx: Context, spec: HostSpec, *, dry_run: bool = False) -> None:

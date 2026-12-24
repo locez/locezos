@@ -1673,13 +1673,13 @@ class TestModernOSInvariants(unittest.TestCase):
         self.assertIn("--single-file", export_opts)
         self.assertNotIn("--no-lock", export_opts)
 
-        # 3. Exactly 23 upstream mixins & 6 presets passing strict lint + tailscale UDP 41641 auto-open
+        # 3. Exactly 24 upstream mixins & 6 presets passing strict lint + tailscale UDP 41641 auto-open
         real_ctx = Context(config.REPO_ROOT, config.REPO_ROOT)
         up_mixins = mixins.discover_mixins(real_ctx)
-        self.assertEqual(len(up_mixins), 23)
+        self.assertEqual(len(up_mixins), 24)
         self.assertEqual(sum(m.tier == "core" and not m.overlays for m in up_mixins.values()), 12)
         self.assertEqual(sum(m.tier == "desktop" and not m.overlays for m in up_mixins.values()), 4)
-        self.assertEqual(sum(m.tier == "extra" and bool(m.overlays) for m in up_mixins.values()), 7)
+        self.assertEqual(sum(m.tier == "extra" and bool(m.overlays) for m in up_mixins.values()), 8)
         self.assertEqual(mixins.lint_repo(real_ctx, config.REPO_ROOT, is_upstream=True), [])
 
         presets, _ = config.load_presets(config.REPO_ROOT, config.REPO_ROOT)
@@ -3988,6 +3988,43 @@ class TestCordisInvariants(unittest.TestCase):
                 self.assertEqual(sync_cmds, [])
                 with self.assertRaises(SystemExit):
                     _quiet(packages.cmd_weave, ctx, cli.parse_cli_args(p_cli, ["--host", "gentoobox", "weave", "profile", "locez"]))
+
+            # 6. Portage frontend selection ([portage].frontend = auto | mortis | emerge) for weave & doctor verify --weave
+            self.assertTrue(any(s == "ERROR" for s, _ in grimoire.lint_unified_manifest({"host": {"arch": "amd64"}, "portage": {"frontend": "invalid"}})))
+            self.assertEqual(grimoire.lint_unified_manifest({"host": {"arch": "amd64"}, "portage": {"frontend": "mortis"}}), [])
+            gspec = system.resolve_host(ctx, "gentoobox")
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LOCEZOS_PORTAGE_FRONTEND", None)
+                with mock.patch.object(portage.shutil, "which", side_effect=lambda b: "/usr/bin/mortis" if b == "mortis" else "/usr/bin/emerge"):
+                    self.assertEqual(portage.resolve_frontend(gspec), "mortis")
+                with mock.patch.object(portage.shutil, "which", side_effect=lambda b: "/usr/bin/emerge" if b == "emerge" else None):
+                    self.assertEqual(portage.resolve_frontend(gspec), "emerge")
+                (ghdir / "host.toml").write_text('[host]\narch = "amd64"\nmixins = ["base"]\n[portage]\nfrontend = "emerge"\n', encoding="utf-8")
+                with mock.patch.object(portage.shutil, "which", return_value="/usr/bin/mortis"):
+                    self.assertEqual(portage.resolve_frontend(gspec), "emerge")
+                (ghdir / "host.toml").write_text('[host]\narch = "amd64"\nmixins = ["base"]\n[portage]\nfrontend = "mortis"\n', encoding="utf-8")
+                with mock.patch.object(portage.shutil, "which", return_value=None), self.assertRaises(SystemExit):
+                    _quiet(portage.resolve_frontend, gspec)
+                # End-to-end weave & doctor verify --weave dispatch to mortis when present
+                m_cmds: list[list[str]] = []
+                with (
+                    mock.patch.object(portage.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("mortis", "emerge") else None),
+                    mock.patch.object(ai.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}" if b in ("mortis", "emerge") else None),
+                    mock.patch.object(portage, "apply_portage", return_value=False),
+                    mock.patch.object(portage, "autounmask_drift", return_value=[]),
+                    mock.patch.object(portage, "preserved_rebuild_atoms", return_value=[]),
+                    mock.patch.object(system, "run", side_effect=lambda cmd, **kw: (m_cmds.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1]),
+                ):
+                    _quiet(packages.run_weave, ctx, gspec, scope="profile", sync=False, yes=True, dry_run=False)
+                    _quiet(packages.run_weave, ctx, gspec, scope="world", sync=False, yes=False, dry_run=True)
+                    self.assertEqual(m_cmds[0], ["mortis", "weave", "-v", "--ask=n", "--changed-use", "--noreplace", "@profile"])
+                    self.assertEqual(m_cmds[1], ["mortis", "weave", "-pvuDN", "--ask=n", "--with-bdeps=y", "@world"])
+                    m_cmds.clear()
+                    with mock.patch.object(layers, "inspect_host_state", return_value={"provider": "portage", "package": [], "portage": [], "pacman": [], "etc": [], "etc_hooks": [], "services": [], "eselect": [], "kernel": layers.KernelStatus("NONE", None, None, None)}):
+                        vrep = ai.run_verify(ctx, gspec, check_weave=True, strict_lint=False)
+                    self.assertTrue(vrep["weave_check"]["ok"])  # type: ignore[index]
+                    self.assertEqual(vrep["weave_check"]["frontend"], "mortis")  # type: ignore[index]
+                    self.assertEqual(m_cmds, [["mortis", "resolve", "--changed-use", "--noreplace", "@profile"]])
 
 
 if __name__ == "__main__":

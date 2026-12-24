@@ -26,7 +26,7 @@ _SAFE_HOST_TOML = {"network": frozenset({"ssh_port", "open_tcp_ports", "open_udp
 _SAFE_UNIFIED_SECTIONS = {
     "host": frozenset({"arch", "provider", "mixins"}),
     "hardware": frozenset({"cpu_flags", "video_cards", "input_devices", "make_jobs"}),
-    "portage": frozenset({"base_profile", "binhost", "mirror", "emerge_jobs", "v3", "l10n", "packages", "exclude", "overlays", "use", "keywords", "mask", "make_conf", "make_defaults", "crossdev", "eselect"}),
+    "portage": frozenset({"base_profile", "binhost", "mirror", "emerge_jobs", "v3", "l10n", "frontend", "packages", "exclude", "overlays", "use", "keywords", "mask", "make_conf", "make_defaults", "crossdev", "eselect"}),
     "pacman": frozenset({"packages", "exclude", "aur", "aur_helper", "parallel_downloads", "color", "makepkg_conf"}),
     "services": frozenset({"enable", "disable", "user_enable", "user_disable"}),
 }

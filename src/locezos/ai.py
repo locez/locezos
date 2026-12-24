@@ -82,7 +82,7 @@ def collect_context_snapshot(ctx: Context, spec: HostSpec, *, include_doctor: bo
     except ValueError:
         pass
     return {
-        "schema_version": 1, "locezos_version": config.locezos_version(ctx.framework_root), "host": spec.host, "arch": host_arch, "provider": spec.provider, "is_local_host": is_local, "is_split_garden": ctx.is_split_garden,
+        "schema_version": 1, "locezos_version": config.locezos_version(ctx.framework_root), "host": spec.host, "arch": host_arch, "provider": spec.provider, **({"portage_frontend": portage.resolve_frontend(spec, strict=False)} if spec.provider == "portage" else {}), "is_local_host": is_local, "is_split_garden": ctx.is_split_garden,
         "paths": {"framework_root": str(ctx.framework_root), "garden_root": str(ctx.garden_root), "host_dir": str(spec.host_dir), "profile_dir": str(spec.prof_dir), "host_toml": str(spec.host_dir / "host.toml"), "etc_manifest": str(ctx.etc_manifest_path)},
         "hardware": hw_data, "active_mixins": system.active_mixin_names(spec), "active_fibers": active_fibers,
         **({"fiber_collision": fiber_collision} if fiber_collision is not None else {}),
@@ -108,13 +108,20 @@ def run_verify(ctx: Context, spec: HostSpec, *, check_weave: bool = False, stric
             else:
                 _, _, miss_p, _ = pacman.load_declared_and_installed(spec)
                 weave_res, weave_ok = {"ran": True, "ok": True, "returncode": 0, "command": "pacman -Qq", "missing": miss_p}, True
-        elif not shutil.which("emerge"):
-            weave_res, weave_ok = {"ran": False, "ok": False, "error": "emerge not found on PATH"}, False
-        else:
-            cmd = ["emerge", "-pv", "--ask=n", "--changed-use", "--noreplace", "@profile"]
-            cp = system.run(cmd, check=False, capture=True)
-            weave_ok = cp.returncode == 0
-            weave_res = {"ran": True, "ok": weave_ok, "returncode": cp.returncode, "command": " ".join(cmd), "output_tail": [l for l in (cp.stdout + "\n" + cp.stderr).splitlines() if l.strip()][-25:], "note": "Reflects currently synced /etc/portage; run 'bloom portage' first if profile changed" if st["portage"] else None}
+        elif spec.provider == "portage":
+            env_fe = os.environ.get("LOCEZOS_PORTAGE_FRONTEND", "").strip().lower()
+            pref = env_fe if env_fe in ("auto", "mortis", "emerge") else grimoire.configured_portage_frontend(spec.host_dir)
+            if pref == "mortis" and not shutil.which("mortis"):
+                weave_res, weave_ok = {"ran": False, "ok": False, "frontend": "mortis", "error": "mortis not found on PATH"}, False
+            else:
+                fe = "mortis" if (pref in ("auto", "mortis") and shutil.which("mortis")) else "emerge"
+                if not shutil.which(fe):
+                    weave_res, weave_ok = {"ran": False, "ok": False, "frontend": fe, "error": f"{fe} not found on PATH"}, False
+                else:
+                    cmd = portage.build_verify_cmd(fe)
+                    cp = system.run(cmd, check=False, capture=True)
+                    weave_ok = cp.returncode == 0
+                    weave_res = {"ran": True, "ok": weave_ok, "frontend": fe, "returncode": cp.returncode, "command": " ".join(cmd), "output_tail": [l for l in (cp.stdout + "\n" + cp.stderr).splitlines() if l.strip()][-25:], "note": "Reflects currently synced /etc/portage; run 'bloom portage' first if profile changed" if st["portage"] else None}
     git_v2, _ = doctor.drain_probes(gprocs, None)
     return {"ok": lint_ok and weave_ok, "host": spec.host, "lint": {"ok": lint_ok, "strict": strict_lint, "errors": le, "warnings": lw, "issues": issues}, "bloom_plan": _drift_dict(ctx, st, hooks=True), "weave_check": weave_res, "git": _git_block(ctx, git_v2)}
 def cmd_context(ctx: Context, args: argparse.Namespace) -> None:
@@ -154,11 +161,12 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> None:
             for fn, msg in rows:
                 fn(msg)
         if (wc := rep["weave_check"]) is not None:
-            ui.heading("3. Portage @profile Dependency Check (emerge -p)")
+            wcmd = wc.get("command") or "emerge -p @profile"
+            ui.heading(f"3. Package Dependency Check ({wc.get('frontend', spec.provider)})")
             if wc["ok"]:
-                ui.ok("emerge -p @profile resolved cleanly")
+                ui.ok(f"{wcmd} resolved cleanly")
             else:
-                ui.fail(f"emerge -p @profile failed (rc={wc.get('returncode')})")
+                ui.fail(f"{wcmd} failed (rc={wc.get('returncode')})")
                 print("\n".join(f"    {l}" for l in wc.get("output_tail", [])[-10:]))
         if dirty := rep["git"]["garden"]["dirty_files"]:  # type: ignore[index]
             ui.heading(f"Git Review Summary ({ctx.garden_repo_name})")

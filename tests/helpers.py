@@ -28,7 +28,7 @@ DEFAULT_AMD64_VM_HW = hardware.HardwareProfile(
 def make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool = True) -> Path:
     if with_mixins:
         for name in (
-            "binpkg", "boot-uki", "base", "zram", "tools", "hardening", "tsshd",
+            "binpkg", "boot-uki", "base", "zram", "tools", "hardening", "tsshd", "mortis",
             "containers", "distrobox", "tailscale", "desktop-plasma",
             "desktop-niri", "desktop-hyprland", "flatpak", "dev", "media", "gaming",
         ):
@@ -65,6 +65,7 @@ def make_temp_repo(root: Path, *, repo_name: str = "locezos", with_mixins: bool 
             '[tools]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Tools"\n\n'
             '[hardening]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["nftables-load.service", "fail2ban.service"]\nsummary = "Hardening"\n\n'
             '[tsshd]\ntier = "extra"\narches = ["amd64", "arm64"]\noverlays = ["locez"]\nopen_udp = ["61001-61999"]\nsummary = "tsshd"\n\n'
+            '[mortis]\ntier = "extra"\narches = ["amd64", "arm64"]\nproviders = ["portage"]\noverlays = ["locez"]\nsummary = "Fast Rust Portage frontend (mortis-bin)"\n\n'
             '[containers]\ntier = "core"\narches = ["amd64", "arm64"]\nforward_policy = "accept"\nsummary = "Containers"\n\n'
             '[distrobox]\ntier = "core"\narches = ["amd64", "arm64"]\nsummary = "Distrobox"\n\n'
             '[tailscale]\ntier = "core"\narches = ["amd64", "arm64"]\nservices = ["tailscaled.service"]\nopen_udp = [41641]\nsummary = "Tailscale"\n\n'

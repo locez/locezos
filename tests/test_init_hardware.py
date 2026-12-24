@@ -121,7 +121,7 @@ class TestInitSeedAndGarden(unittest.TestCase):
             self.assertIn('COMMON_FLAGS="-march=x86-64-v3 -O2 -pipe"', (host_dir / "make.conf").read_text())
             self.assertIn("ssh_port = 2222", (host_dir / "host.toml").read_text())
             self.assertFalse((host_dir / "etc" / "nftables.conf").exists())
-            self.assertFalse((host_dir / "package.accept_keywords" / "00-overlays").exists())
+            self.assertTrue((host_dir / "package.accept_keywords" / "00-overlays").is_file())
 
             spec = system.resolve_host(ctx, "testvps")
             etc_map = system.collect_etc_map(spec)
@@ -471,7 +471,7 @@ class TestHardwareProbeAndSmartInit(unittest.TestCase):
             self.assertEqual(data["portage"]["mirror"], "ustc")
             self.assertEqual(data["portage"]["emerge_jobs"], 2)
             self.assertEqual(data["portage"]["v3"], False)
-            self.assertNotIn("keywords", data["portage"])
+            self.assertEqual(data["portage"]["keywords"]["*/*::locez"], "~amd64")
             self.assertEqual(data["network"]["ssh_port"], 2222)
             self.assertEqual(grimoire.lint_unified_manifest(data, all_mixins=avail, reserved_repos=ctx.reserved_repos), [])
             compiled = grimoire.compile_host_manifest(ctx, "univps", data)

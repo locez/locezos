@@ -23,11 +23,12 @@ _TOP_SECTIONS = ("host", "hardware", "portage", "pacman", "services", "system", 
 _KEYS = {k: frozenset(v.split()) for k, v in (
     ("top", " ".join(_TOP_SECTIONS)), ("host", "arch provider mixins"),
     ("hw", "cpu_flags video_cards input_devices make_jobs"),
-    ("portage", "base_profile binhost mirror emerge_jobs v3 l10n packages exclude overlays use keywords mask make_conf make_defaults crossdev eselect"),
+    ("portage", "base_profile binhost mirror emerge_jobs v3 l10n frontend packages exclude overlays use keywords mask make_conf make_defaults crossdev eselect"),
     ("pacman", "packages exclude aur aur_helper parallel_downloads color makepkg_conf"),
     ("svc", "enable disable user_enable user_disable"), ("etc", "content source mode"),
 )}
 _VALID_BINHOSTS, _VALID_MIRRORS = frozenset({"official", "ustc", "tuna", "none"}), frozenset({"official", "ustc", "tuna"})
+_VALID_PORTAGE_FRONTENDS = frozenset({"auto", "mortis", "emerge"})
 _VALID_AUR_HELPERS = frozenset({"auto", "paru", "yay", "none"})
 _HW_TOK_RE, _PROF_REF_RE = re.compile(r"^[A-Za-z0-9_+-]+\Z"), re.compile(r"^[A-Za-z0-9_./:-]+\Z")
 _MAKE_KEY_RE, _KW_TOK_RE = re.compile(r"^[A-Z][A-Z0-9_]*\Z"), re.compile(r"^-?(?:~?[A-Za-z0-9_-]+|\*\*|\*)\Z")
@@ -99,6 +100,18 @@ def unified_binhost_enabled(host_dir: Path) -> bool:
     mixins = [str(m) for m in raw_m] if isinstance(raw_m, list) else []
     binhost = str(pt["binhost"]) if "binhost" in pt else ("official" if "binpkg" in mixins else "none")
     return binhost != "none"
+
+def configured_portage_frontend(host_dir: Path) -> str:
+    """Return configured [portage].frontend ('auto' | 'mortis' | 'emerge'), defaulting to 'auto'."""
+    try:
+        data = load_host_toml(host_dir)
+    except (OSError, ValueError):
+        return "auto"
+    if not is_unified_data(data) or detect_host_provider(data) != "portage":
+        return "auto"
+    pt = data.get("portage") if isinstance(data.get("portage"), dict) else {}
+    val = pt.get("frontend")
+    return str(val) if isinstance(val, str) and val in _VALID_PORTAGE_FRONTENDS else "auto"
 
 def _is_safe_uri(v: object) -> bool:
     return isinstance(v, str) and "$(" not in v and bool(_URI_RE.match(v))
@@ -297,6 +310,8 @@ def lint_unified_manifest(
             add(("ERROR", "[portage] v3 = true is invalid on arm64" if isinstance(pt["v3"], bool) else f"[portage] invalid v3 {pt['v3']!r} (expected boolean)"))
         if "l10n" in pt and (not isinstance(lv := pt["l10n"], list) or any(not isinstance(x, str) or not _HW_TOK_RE.match(x) for x in lv)):
             add(("ERROR", f"[portage] invalid l10n {pt['l10n']!r}"))
+        if "frontend" in pt and (not isinstance(pt["frontend"], str) or pt["frontend"] not in _VALID_PORTAGE_FRONTENDS):
+            add(("ERROR", f"[portage] invalid frontend {pt['frontend']!r} (expected {', '.join(sorted(_VALID_PORTAGE_FRONTENDS))})"))
         if "packages" in pt and (pv := _check_strlist(pt["packages"], "[portage] packages", issues)) is not None:
             issues.extend(("ERROR", f"[portage] invalid package atom {it!r}") for it in pv for _, sep, ov in [it.partition("::")] if it.startswith("-") or "*" in it or not config.ATOM_RE.match(it) or (sep and not config.REPO_NAME_RE.match(ov)))
         for lk in ("exclude", "mask"):

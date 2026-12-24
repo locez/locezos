@@ -31,7 +31,7 @@ Use this skill when **designing, refactoring, or auditing** a LocezOS garden rep
 Whenever you add, move, or refactor a package, USE flag, `/etc` file, service, secret, or hardware rule, walk this decision tree from top to bottom and stop at the **first** layer that matches:
 
 ### Layer 1 — Upstream `locezos` Mixin (`<locezos>/profiles/mixins/<domain>/`)
-- **Put it here when**: The capability is **generic and reusable for any LocezOS user** (23 upstream mixins, e.g. `boot-uki`, `hardening`, `zram`, `containers`, `distrobox`, `tailscale`, `flatpak`, `desktop-plasma`, `desktop-niri`, `desktop-hyprland`, `gaming`), with zero personal preference baked in.
+- **Put it here when**: The capability is **generic and reusable for any LocezOS user** (24 upstream mixins, e.g. `mortis`, `boot-uki`, `hardening`, `zram`, `containers`, `distrobox`, `tailscale`, `flatpak`, `desktop-plasma`, `desktop-niri`, `desktop-hyprland`, `gaming`), with zero personal preference baked in.
 - **Strict rules & WHY**:
   - `core` and `desktop` tiers MUST stay **100% pure `::gentoo`** (no third-party overlays) so any fresh Gentoo install works out of the box without extra repos (`extra` tier mixins like `desktop-niri` (`+guru`) and `desktop-hyprland` (`+hyproverlay`) explicitly declare their overlays).
   - `core` mixins MUST stay **`binpkg_friendly = true`**: avoid global `USE` flags in `make.defaults` because global USE changes invalidate official Gentoo binary package hashes and trigger slow source rebuilds on small VPSes.

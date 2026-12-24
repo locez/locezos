@@ -44,7 +44,7 @@ You are operating a **LocezOS** system (modern declarative Gentoo — with plugg
 3. **Make clean declarative edits**:
    - **Both host layouts work natively**: `locezos mix`, `mix ui`, `bloom`, `weave`, `doctor verify`, and `garden export` support **single-file unified `hosts/<host>/host.toml`** (activated by `[host]`; default for `locezos wish` and `locezos seed host`) AND **classic multi-file** (`profiles/hosts/<host>/` + `hosts/<host>/`) identically. Never create scattered legacy `profiles/hosts/<host>/` files on a unified host; migrate a classic host anytime with `locezos garden migrate --dry-run --show-compiled` -> `locezos garden migrate [--prune-legacy]`.
    - Prefer `locezos mix` primitives for standard host mutations (they maintain sorted formatting, Portage profile syntax, and overlay keyword hygiene automatically, and losslessly update `host.toml` on unified hosts):
-     - Browse available presets & 23 upstream mixins (incl. `boot-uki`, `desktop-niri`, `desktop-hyprland`, `flatpak`, `distrobox`, `tailscale`): `locezos mix list`
+     - Browse available presets & 24 upstream mixins (incl. `mortis`, `boot-uki`, `desktop-niri`, `desktop-hyprland`, `flatpak`, `distrobox`, `tailscale`): `locezos mix list`
      - Mixins / packages: `locezos mix add <mixin | cat/pkg | cat/pkg::overlay>` / `locezos mix rm ...`
      - Cherry-pick 1 pkg (+ its USE & keywords) from an inactive mixin: `locezos mix pick <mixin> <pkg>`
      - Per-package USE flags: `locezos mix use <cat/pkg> <flag...> [--rm]` (check valid flags first via Portage `IUSE` or `locezos __complete bash "" -- mix use <cat/pkg>`)
